@@ -1,0 +1,948 @@
+//! Opt-in foreground selection through macOS Accessibility. The worker holds
+//! AX objects locally. Only a click on a current, validated selection can edit it.
+
+use crate::clipwatch::{self, PointerInfo};
+use crate::mac;
+use core_foundation::array::{CFArray, CFArrayRef};
+use core_foundation::base::{Boolean, CFRange, CFType, CFTypeID, CFTypeRef, TCFType};
+use core_foundation::boolean::CFBoolean;
+use core_foundation::number::CFNumber;
+use core_foundation::string::{kCFStringEncodingUTF8, CFString, CFStringGetBytes, CFStringRef};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ptr;
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(95);
+const PERMISSION_INTERVAL: Duration = Duration::from_millis(650);
+const MAX_UTF16: isize = 51_200;
+const AX_VALUE_RECT: u32 = 3;
+const AX_VALUE_RANGE: u32 = 4;
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> Boolean;
+    fn AXUIElementCreateSystemWide() -> CFTypeRef;
+    fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+    fn AXUIElementGetTypeID() -> CFTypeID;
+    fn AXUIElementGetPid(element: CFTypeRef, pid: *mut i32) -> i32;
+    fn AXUIElementSetMessagingTimeout(element: CFTypeRef, seconds: f32) -> i32;
+    fn AXUIElementCopyAttributeValue(
+        element: CFTypeRef,
+        attribute: CFStringRef,
+        value: *mut CFTypeRef,
+    ) -> i32;
+    fn AXUIElementCopyMultipleAttributeValues(
+        element: CFTypeRef,
+        names: CFArrayRef,
+        options: u32,
+        values: *mut CFArrayRef,
+    ) -> i32;
+    fn AXUIElementCopyAttributeValues(
+        element: CFTypeRef,
+        attribute: CFStringRef,
+        start: isize,
+        count: isize,
+        values: *mut CFArrayRef,
+    ) -> i32;
+    fn AXUIElementCopyParameterizedAttributeValue(
+        element: CFTypeRef,
+        attribute: CFStringRef,
+        parameter: CFTypeRef,
+        value: *mut CFTypeRef,
+    ) -> i32;
+    fn AXUIElementCopyElementAtPosition(
+        app: CFTypeRef,
+        x: f32,
+        y: f32,
+        element: *mut CFTypeRef,
+    ) -> i32;
+    fn AXUIElementIsAttributeSettable(
+        element: CFTypeRef,
+        attribute: CFStringRef,
+        settable: *mut Boolean,
+    ) -> i32;
+    fn AXUIElementSetAttributeValue(
+        element: CFTypeRef,
+        attribute: CFStringRef,
+        value: CFTypeRef,
+    ) -> i32;
+    fn AXUIElementPerformAction(element: CFTypeRef, action: CFStringRef) -> i32;
+    fn AXValueGetTypeID() -> CFTypeID;
+    fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut std::ffi::c_void) -> Boolean;
+}
+
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    fn IsSecureEventInputEnabled() -> Boolean;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub pid: u32,
+    pub token: u64,
+    pub editable: bool,
+    pub replaceable: bool,
+}
+
+pub enum Change {
+    Selected {
+        text: String,
+        anchor: PointerInfo,
+        source: Source,
+        at: Instant,
+    },
+    Cleared,
+}
+
+pub enum EditAction {
+    Cut,
+    Paste,
+    Replace(String),
+}
+
+impl EditAction {
+    fn menu_key(&self) -> Option<usize> {
+        match self {
+            Self::Cut => Some(0),
+            Self::Paste => Some(2),
+            Self::Replace(_) => None,
+        }
+    }
+
+    fn success(&self) -> &'static str {
+        match self {
+            Self::Cut => "已剪切",
+            Self::Paste => "已粘贴",
+            Self::Replace(_) => "已替换拼写",
+        }
+    }
+}
+
+struct Request {
+    source: Source,
+    expected: String,
+    action: EditAction,
+    deadline: Instant,
+    mouse_presses: u32,
+    clipboard_count: Option<i64>,
+}
+
+#[derive(Default)]
+pub struct Update {
+    pub authorized: bool,
+    pub change: Option<Change>,
+    pub reply: Option<(u64, &'static str, bool)>,
+}
+
+pub struct Watcher {
+    // Drop disconnects the command channel; at most one edit can be queued.
+    requests: SyncSender<Request>,
+    state: Arc<Mutex<Update>>,
+}
+
+impl Watcher {
+    pub fn spawn(ctx: egui::Context) -> Self {
+        let (requests, rx) = sync_channel(1);
+        let state = Arc::new(Mutex::new(Update::default()));
+        let worker_state = Arc::clone(&state);
+        std::thread::spawn(move || watch(ctx, &worker_state, rx));
+        Self { requests, state }
+    }
+
+    pub fn poll(&self) -> Update {
+        self.state
+            .lock()
+            .map(|mut state| Update {
+                authorized: state.authorized,
+                change: state.change.take(),
+                reply: state.reply.take(),
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn edit(&self, source: Source, expected: String, action: EditAction) -> bool {
+        let clipboard_count = action.menu_key().map(|_| mac::clipboard_count());
+        self.requests
+            .try_send(Request {
+                source,
+                expected,
+                action,
+                deadline: Instant::now() + Duration::from_millis(1500),
+                mouse_presses: clipwatch::mouse_presses(),
+                clipboard_count,
+            })
+            .is_ok()
+    }
+}
+
+pub fn authorized() -> bool {
+    unsafe { AXIsProcessTrusted() != 0 }
+}
+
+pub fn secure_input() -> bool {
+    unsafe { IsSecureEventInputEnabled() != 0 }
+}
+
+fn watch(ctx: egui::Context, state: &Mutex<Update>, requests: Receiver<Request>) {
+    let mut app = None;
+    let mut system = None;
+    let mut pid = None;
+    let mut tracker = Settled::default();
+    let mut token = 0u64;
+    let mut source = None;
+    let mut releases = clipwatch::left_releases();
+    // Keep the location where a gesture finished, not wherever the pointer
+    // happens to move while the user reaches for a button or reads the page.
+    let mut hit_point = None;
+    loop {
+        let allowed = authorized();
+        let next_pid = mac::foreground_pid().filter(|pid| *pid != std::process::id());
+        let interactive = allowed && next_pid.is_some() && !secure_input();
+        let mut change = None;
+        if !interactive || pid != next_pid {
+            if tracker.clear() {
+                change = Some(Change::Cleared);
+            }
+            app = None;
+            source = None;
+            hit_point = None;
+        }
+        if !allowed {
+            system = None;
+        }
+        pid = next_pid;
+        let now_releases = clipwatch::left_releases();
+        if interactive && releases != now_releases {
+            hit_point = clipwatch::pointer();
+            tracker.interrupt();
+        }
+        releases = now_releases;
+        if interactive && !clipwatch::is_selecting() && clipwatch::left_release_age() >= 0.075 {
+            let foreground = next_pid.expect("interactive means a known PID");
+            if system.is_none() {
+                system = Element::system_wide();
+            }
+            if app.is_none() {
+                app = Element::application(foreground);
+            }
+            let sample = app
+                .as_ref()
+                .and_then(|app| selected_text(app, system.as_ref(), foreground, hit_point));
+            if secure_input() || mac::foreground_pid() != Some(foreground) {
+                if tracker.clear() {
+                    change = Some(Change::Cleared);
+                }
+                source = None;
+            } else if clipwatch::is_selecting() || releases != clipwatch::left_releases() {
+                tracker.interrupt();
+            } else if tracker.observe(sample.as_ref().map(Sample::key)) {
+                source = None;
+                change = Some(Change::Cleared);
+                if let Some(sample) = sample {
+                    if let Some(anchor) = sample.anchor(clipwatch::pointer(), hit_point) {
+                        token = token.wrapping_add(1);
+                        let single_range = sample.focused
+                            && exact_range(sample.range, &sample.text)
+                            && !multiple_selection(&sample.element);
+                        let replaceable = single_range && sample.element.settable("AXSelectedText");
+                        let editable = single_range
+                            && (replaceable
+                                || sample.element.flag("AXEditable").unwrap_or(false)
+                                || sample.element.settable("AXValue"));
+                        let captured = Source {
+                            pid: foreground,
+                            token,
+                            editable,
+                            replaceable,
+                        };
+                        source = Some(captured);
+                        change = Some(Change::Selected {
+                            text: sample.text,
+                            anchor,
+                            source: captured,
+                            at: Instant::now(),
+                        });
+                    }
+                }
+            }
+        } else {
+            tracker.interrupt();
+        }
+
+        let repaint = if let Ok(mut state) = state.lock() {
+            let repaint = state.authorized != allowed || change.is_some();
+            state.authorized = allowed;
+            if change.is_some() {
+                state.change = change;
+            }
+            repaint
+        } else {
+            break;
+        };
+        if repaint {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        let interval = if interactive {
+            SAMPLE_INTERVAL
+        } else {
+            PERMISSION_INTERVAL
+        };
+        match requests.recv_timeout(interval) {
+            Ok(request) => {
+                let outcome = match (&app, &system, &tracker.last) {
+                    (Some(app), Some(system), Some(last)) if source == Some(request.source) => {
+                        apply_edit(app, system, last, &request)
+                    }
+                    _ => Err("选区已变化，请重新选择文字"),
+                };
+                if let Ok(mut state) = state.lock() {
+                    let (message, success) = match outcome {
+                        Ok(()) => (request.action.success(), true),
+                        Err(message) => (message, false),
+                    };
+                    state.reply = Some((request.source.token, message, success));
+                }
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+/// Require two matching observations, including clearing. Keep only a text
+/// fingerprint, not a history of what has been selected.
+struct Settled<K> {
+    last: Option<K>,
+    candidate: Option<Option<K>>,
+}
+
+impl<K> Default for Settled<K> {
+    fn default() -> Self {
+        Self {
+            last: None,
+            candidate: None,
+        }
+    }
+}
+
+impl<K: PartialEq> Settled<K> {
+    fn observe(&mut self, key: Option<K>) -> bool {
+        if self.last == key {
+            self.candidate = None;
+            false
+        } else if self.candidate.as_ref() == Some(&key) {
+            self.last = key;
+            self.candidate = None;
+            true
+        } else {
+            self.candidate = Some(key);
+            false
+        }
+    }
+
+    fn interrupt(&mut self) {
+        self.candidate = None;
+    }
+
+    fn clear(&mut self) -> bool {
+        self.interrupt();
+        self.last.take().is_some()
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct Element(CFType);
+
+impl Element {
+    fn from_value(value: CFType) -> Option<Self> {
+        (value.type_of() == unsafe { AXUIElementGetTypeID() }).then_some(Self(value))
+    }
+
+    fn system_wide() -> Option<Self> {
+        let system = Self::from_value(retained(unsafe { AXUIElementCreateSystemWide() })?)?;
+        // On the system object, this sets this client's default AX timeout.
+        unsafe { AXUIElementSetMessagingTimeout(system.raw(), 0.20) };
+        Some(system)
+    }
+
+    fn application(pid: u32) -> Option<Self> {
+        Self::from_value(retained(unsafe {
+            AXUIElementCreateApplication(pid as i32)
+        })?)
+    }
+
+    fn raw(&self) -> CFTypeRef {
+        self.0.as_CFTypeRef()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        let mut pid = 0;
+        (unsafe { AXUIElementGetPid(self.raw(), &mut pid) } == 0 && pid > 0).then_some(pid as u32)
+    }
+
+    fn attr(&self, name: &str) -> Option<CFType> {
+        let name = CFString::new(name);
+        let mut value = ptr::null();
+        (unsafe {
+            AXUIElementCopyAttributeValue(self.raw(), name.as_concrete_TypeRef(), &mut value)
+        } == 0)
+            .then(|| retained(value))?
+    }
+
+    fn attrs<const N: usize>(&self, names: [&str; N]) -> [Option<CFType>; N] {
+        let strings = names.map(CFString::new);
+        let names_array = CFArray::from_CFTypes(&strings);
+        let mut values = ptr::null();
+        let status = unsafe {
+            AXUIElementCopyMultipleAttributeValues(
+                self.raw(),
+                names_array.as_concrete_TypeRef(),
+                0,
+                &mut values,
+            )
+        };
+        if status != 0 || values.is_null() {
+            return names.map(|name| self.attr(name));
+        }
+        let array: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(values) };
+        std::array::from_fn(|index| {
+            array
+                .get(index as isize)
+                .map(|v| unsafe { CFType::wrap_under_get_rule(*v) })
+        })
+    }
+
+    fn element(&self, name: &str) -> Option<Self> {
+        Self::from_value(self.attr(name)?)
+    }
+
+    fn children(&self, count: isize) -> Vec<Self> {
+        let name = CFString::new("AXChildren");
+        let mut values = ptr::null();
+        let status = unsafe {
+            AXUIElementCopyAttributeValues(
+                self.raw(),
+                name.as_concrete_TypeRef(),
+                0,
+                count,
+                &mut values,
+            )
+        };
+        if status != 0 || values.is_null() {
+            return Vec::new();
+        }
+        let array: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(values) };
+        array
+            .iter()
+            .take(count as usize)
+            .filter_map(|v| Self::from_value(unsafe { CFType::wrap_under_get_rule(*v) }))
+            .collect()
+    }
+
+    fn parameterized(&self, name: &str, parameter: &CFType) -> Option<CFType> {
+        let name = CFString::new(name);
+        let mut value = ptr::null();
+        let status = unsafe {
+            AXUIElementCopyParameterizedAttributeValue(
+                self.raw(),
+                name.as_concrete_TypeRef(),
+                parameter.as_CFTypeRef(),
+                &mut value,
+            )
+        };
+        (status == 0).then(|| retained(value))?
+    }
+
+    fn flag(&self, name: &str) -> Option<bool> {
+        flag(self.attr(name)?)
+    }
+
+    fn settable(&self, name: &str) -> bool {
+        let name = CFString::new(name);
+        let mut settable = 0;
+        let status = unsafe {
+            AXUIElementIsAttributeSettable(self.raw(), name.as_concrete_TypeRef(), &mut settable)
+        };
+        status == 0 && settable != 0
+    }
+
+    fn hit_test(&self, point: PointerInfo) -> Option<Self> {
+        let mut value = ptr::null();
+        let status = unsafe {
+            AXUIElementCopyElementAtPosition(self.raw(), point.x as f32, point.y as f32, &mut value)
+        };
+        (status == 0).then(|| Self::from_value(retained(value)?))?
+    }
+}
+
+fn retained(value: CFTypeRef) -> Option<CFType> {
+    (!value.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(value) })
+}
+
+fn flag(value: CFType) -> Option<bool> {
+    value.downcast_into::<CFBoolean>().map(bool::from)
+}
+
+fn focused_el(app: &Element, system: Option<&Element>, pid: u32) -> Option<Element> {
+    app.element("AXFocusedUIElement")
+        .or_else(|| system?.element("AXFocusedUIElement"))
+        .filter(|element| element.pid() == Some(pid))
+}
+
+fn selected_text(
+    app: &Element,
+    system: Option<&Element>,
+    pid: u32,
+    hit: Option<PointerInfo>,
+) -> Option<Sample> {
+    if let Some(focused) = focused_el(app, system, pid) {
+        if let Some(role) = safe_role(&focused) {
+            if let Some(sample) = read_selection(&focused, &role, true) {
+                return Some(sample);
+            }
+            if is_text_editor(&role) || role == "AXWebArea" {
+                // An active editor with no selection must not resurrect an
+                // unrelated selection in the surrounding page.
+                return None;
+            }
+            if let Some(sample) = focused
+                .element("AXParent")
+                .and_then(|p| probe_ancestors(p, pid))
+            {
+                return Some(sample);
+            }
+        } else {
+            return None; // Secure or unknown focused role: fail closed.
+        }
+    }
+    // Some apps focus the window, not the selected element. Only inspect
+    // beneath the last mouse-up, in the same active app; never crawl the tree.
+    probe_ancestors(app.hit_test(hit?)?, pid)
+}
+
+fn safe_role(element: &Element) -> Option<CFString> {
+    let [role, subrole] = element.attrs(["AXRole", "AXSubrole"]);
+    let role = role?.downcast_into::<CFString>()?;
+    let secure = role == "AXSecureTextField"
+        || subrole
+            .and_then(CFType::downcast_into::<CFString>)
+            .is_some_and(|value| value == "AXSecureTextField");
+    (!secure).then_some(role)
+}
+
+fn is_text_editor(role: &CFString) -> bool {
+    *role == "AXTextField"
+        || *role == "AXTextArea"
+        || *role == "AXComboBox"
+        || *role == "AXSearchField"
+}
+
+fn probe_ancestors(mut element: Element, pid: u32) -> Option<Sample> {
+    for _ in 0..5 {
+        if element.pid() != Some(pid) {
+            return None;
+        }
+        let role = safe_role(&element)?;
+        if role == "AXWindow" || role == "AXApplication" {
+            return None;
+        }
+        if let Some(sample) = read_selection(&element, &role, false) {
+            return Some(sample);
+        }
+        if is_text_editor(&role) || role == "AXWebArea" {
+            break;
+        }
+        element = element.element("AXParent")?;
+    }
+    None
+}
+
+#[derive(PartialEq)]
+struct SelectionKey {
+    element: Element,
+    range: Option<CFRange>,
+    text_hash: u64,
+}
+
+struct Sample {
+    element: Element,
+    range: Option<CFRange>,
+    bounds_parameter: Option<(&'static str, CFType)>,
+    text: String,
+    focused: bool,
+}
+
+impl Sample {
+    fn key(&self) -> SelectionKey {
+        let mut hash = DefaultHasher::new();
+        self.text.hash(&mut hash);
+        SelectionKey {
+            element: self.element.clone(),
+            range: self.range,
+            text_hash: hash.finish(),
+        }
+    }
+
+    fn anchor(
+        &self,
+        pointer: Option<PointerInfo>,
+        hit: Option<PointerInfo>,
+    ) -> Option<PointerInfo> {
+        let pointer = if self.focused {
+            pointer.or(hit)
+        } else {
+            hit.or(pointer)
+        };
+        if let Some((attribute, parameter)) = &self.bounds_parameter {
+            if let Some(bounds) = self
+                .element
+                .parameterized(attribute, parameter)
+                .and_then(read_bounds)
+            {
+                if pointer.is_some_and(|p| {
+                    (bounds.x - 24.0..=bounds.x + bounds.width + 24.0).contains(&p.x)
+                        && (bounds.y - 24.0..=bounds.y + bounds.height + 24.0).contains(&p.y)
+                }) {
+                    return pointer;
+                }
+                return clipwatch::point_at(bounds.x + bounds.width / 2.0, bounds.y)
+                    .filter(|point| point.display.is_some())
+                    .or(pointer);
+            }
+        }
+        pointer
+    }
+}
+
+fn read_selection(element: &Element, role: &CFString, focused: bool) -> Option<Sample> {
+    let [text, range] = element.attrs(["AXSelectedText", "AXSelectedTextRange"]);
+    let range = range.and_then(|value| Some((read_range(&value)?, value)));
+    if range
+        .as_ref()
+        .is_some_and(|(range, _)| range.length > MAX_UTF16)
+    {
+        return None;
+    }
+    let range = range.filter(|(range, _)| range.length > 0);
+    // Some providers expose AXSelectedText but don't supply a useful range.
+    let direct = text
+        .and_then(read_text)
+        .or_else(|| read_text(element.parameterized("AXStringForRange", &range.as_ref()?.1)?));
+    if let Some(text) = direct {
+        let (range, bounds_parameter) = match range {
+            Some((range, value)) => (Some(range), Some(("AXBoundsForRange", value))),
+            None => (None, None),
+        };
+        return Some(Sample {
+            element: element.clone(),
+            range,
+            bounds_parameter,
+            text,
+            focused,
+        });
+    }
+    if *role != "AXWebArea" {
+        return None;
+    }
+    let markers = element.attr("AXSelectedTextMarkerRange")?;
+    let text = read_text(element.parameterized("AXStringForTextMarkerRange", &markers)?)?;
+    Some(Sample {
+        element: element.clone(),
+        range: None,
+        bounds_parameter: Some(("AXBoundsForTextMarkerRange", markers)),
+        text,
+        focused,
+    })
+}
+
+fn read_range(value: &CFType) -> Option<CFRange> {
+    let range: CFRange = ax_value(
+        value,
+        AX_VALUE_RANGE,
+        CFRange {
+            location: 0,
+            length: 0,
+        },
+    )?;
+    (range.location >= 0 && range.length >= 0 && range.location.checked_add(range.length).is_some())
+        .then_some(range)
+}
+
+fn ax_value<T>(value: &CFType, kind: u32, mut out: T) -> Option<T> {
+    (value.type_of() == unsafe { AXValueGetTypeID() }
+        && unsafe { AXValueGetValue(value.as_CFTypeRef(), kind, (&mut out as *mut T).cast()) != 0 })
+    .then_some(out)
+}
+
+fn read_text(value: CFType) -> Option<String> {
+    let text = value.downcast_into::<CFString>()?;
+    let length = text.char_len();
+    if !(1..=MAX_UTF16).contains(&length) {
+        return None;
+    }
+    // Refuse ill-formed UTF-16 from a foreign app rather than altering it.
+    let mut bytes = vec![0; length as usize * 3];
+    let mut written = 0;
+    let converted = unsafe {
+        CFStringGetBytes(
+            text.as_concrete_TypeRef(),
+            CFRange {
+                location: 0,
+                length,
+            },
+            kCFStringEncodingUTF8,
+            0,
+            0,
+            bytes.as_mut_ptr(),
+            bytes.len() as isize,
+            &mut written,
+        )
+    };
+    if converted != length || !(0..=bytes.len() as isize).contains(&written) {
+        return None;
+    }
+    bytes.truncate(written as usize);
+    let text = String::from_utf8(bytes).ok()?;
+    (!text.trim().is_empty() && !text.contains('\0')).then_some(text)
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Bounds {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+fn read_bounds(value: CFType) -> Option<Bounds> {
+    let bounds = ax_value(&value, AX_VALUE_RECT, Bounds::default())?;
+    ([bounds.x, bounds.y, bounds.width, bounds.height]
+        .iter()
+        .all(|n| n.is_finite())
+        && bounds.width > 0.0
+        && bounds.height > 0.0)
+        .then_some(bounds)
+}
+
+fn exact_range(range: Option<CFRange>, text: &str) -> bool {
+    range.is_some_and(|range| {
+        range.length > 0 && range.length as usize == text.encode_utf16().count()
+    })
+}
+
+fn multiple_selection(element: &Element) -> bool {
+    element
+        .attr("AXSelectedTextRanges")
+        .and_then(CFType::downcast_into::<CFArray>)
+        .is_some_and(|ranges| ranges.len() > 1)
+}
+
+fn still_active(system: &Element, request: &Request) -> bool {
+    Instant::now() < request.deadline
+        && authorized()
+        && !secure_input()
+        && !clipwatch::is_selecting()
+        && clipwatch::mouse_presses() == request.mouse_presses
+        && mac::foreground_pid() == Some(request.source.pid)
+        && system
+            .element("AXFocusedApplication")
+            .and_then(|app| app.pid())
+            == Some(request.source.pid)
+}
+
+fn apply_edit(
+    app: &Element,
+    system: &Element,
+    last: &SelectionKey,
+    request: &Request,
+) -> Result<(), &'static str> {
+    const STALE: &str = "选区已变化，请重新选择文字";
+    const UNAVAILABLE: &str = "原应用未提供可用的编辑操作";
+    if !request.source.editable || last.range.is_none() || !still_active(system, request) {
+        return Err(STALE);
+    }
+    let focused = focused_el(app, Some(system), request.source.pid)
+        .filter(|e| e == &last.element)
+        .ok_or(STALE)?;
+    let role = safe_role(&focused).ok_or(STALE)?;
+    let item = match request.action.menu_key() {
+        Some(key) => Some(
+            edit_menu_item(app, request.source.pid, key, request.deadline).ok_or(UNAVAILABLE)?,
+        ),
+        None if request.source.replaceable && focused.settable("AXSelectedText") => None,
+        None => return Err(UNAVAILABLE),
+    };
+    // The menu lookup can block. Verify exact text, nonempty range, focus and
+    // process again immediately before doing anything to the source app.
+    let current = read_selection(&focused, &role, true).ok_or(STALE)?;
+    if current.range != last.range
+        || current.text != request.expected
+        || multiple_selection(&focused)
+        || focused_el(app, Some(system), request.source.pid).as_ref() != Some(&focused)
+        || !still_active(system, request)
+        || Instant::now() >= request.deadline
+        || clipwatch::mouse_presses() != request.mouse_presses
+    {
+        return Err(STALE);
+    }
+    if request
+        .clipboard_count
+        .is_some_and(|count| mac::clipboard_count() != count)
+    {
+        return Err("剪贴板已变化，请重试");
+    }
+    let result = if let Some(item) = item {
+        let press = CFString::new("AXPress");
+        unsafe { AXUIElementPerformAction(item.raw(), press.as_concrete_TypeRef()) }
+    } else if let EditAction::Replace(text) = &request.action {
+        let selected_text = CFString::new("AXSelectedText");
+        let text = CFString::new(text);
+        unsafe {
+            AXUIElementSetAttributeValue(
+                focused.raw(),
+                selected_text.as_concrete_TypeRef(),
+                text.as_CFTypeRef(),
+            )
+        }
+    } else {
+        return Err(UNAVAILABLE);
+    };
+    (result == 0)
+        .then_some(())
+        .ok_or("原应用未完成操作，请在原应用里重试")
+}
+
+fn menu_key(value: &CFString, modifiers: i32) -> Option<usize> {
+    // AX reports zero bits for Command alone, not for an unmodified key.
+    if modifiers != 0 {
+        return None;
+    }
+    [["x", "X"], ["c", "C"], ["v", "V"]]
+        .iter()
+        .position(|[lower, upper]| *value == *lower || *value == *upper)
+}
+
+fn edit_menu_item(app: &Element, pid: u32, desired: usize, deadline: Instant) -> Option<Element> {
+    let bar = app.element("AXMenuBar")?;
+    let mut menus = bar.children(16);
+    // Try the normal Edit position before searching the other menus. Use the
+    // standard Cut/Copy/Paste group, not localized text or arbitrary submenus.
+    if menus.len() > 2 {
+        menus.swap(0, 2);
+    }
+    for heading in menus {
+        if Instant::now() >= deadline || mac::foreground_pid() != Some(pid) {
+            return None;
+        }
+        let Some(menu) = heading.children(1).into_iter().next() else {
+            continue;
+        };
+        let mut count = [0u8; 3];
+        let mut found = None;
+        for item in menu.children(48) {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let [key, modifiers, enabled] =
+                item.attrs(["AXMenuItemCmdChar", "AXMenuItemCmdModifiers", "AXEnabled"]);
+            let Some(key) = key.and_then(CFType::downcast_into::<CFString>) else {
+                continue;
+            };
+            let Some(modifiers) = modifiers
+                .and_then(CFType::downcast_into::<CFNumber>)
+                .and_then(|n| n.to_i32())
+            else {
+                continue;
+            };
+            let Some(index) = menu_key(&key, modifiers) else {
+                continue;
+            };
+            count[index] += 1;
+            if index == desired && enabled.and_then(flag) == Some(true) && item.pid() == Some(pid) {
+                found = Some(item);
+            }
+        }
+        if count == [1, 1, 1] {
+            return found;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_waits_for_the_selection_to_settle_and_does_not_repeat() {
+        let mut tracker = Settled::default();
+        assert!(!tracker.observe(Some("hel")));
+        assert!(!tracker.observe(Some("hello")));
+        tracker.interrupt();
+        assert!(!tracker.observe(Some("hello")));
+        assert!(tracker.observe(Some("hello")));
+        assert!(!tracker.observe(Some("hello")));
+    }
+
+    #[test]
+    fn a_clear_allows_reselecting_the_same_text() {
+        let mut tracker = Settled::default();
+        assert!(!tracker.observe(Some(1)));
+        assert!(tracker.observe(Some(1)));
+        assert!(!tracker.observe(None));
+        assert!(tracker.observe(None));
+        assert!(!tracker.observe(Some(1)));
+        assert!(tracker.observe(Some(1)));
+    }
+
+    #[test]
+    fn clearing_access_drops_the_active_selection_and_pending_sample() {
+        let mut tracker = Settled::default();
+        tracker.observe(Some(1));
+        tracker.observe(Some(1));
+        tracker.observe(Some(2));
+        assert!(tracker.clear());
+        assert!(!tracker.observe(Some(2)));
+        assert!(!tracker.clear());
+        assert!(!tracker.observe(Some(2)));
+    }
+
+    #[test]
+    fn selected_text_conversion_preserves_unicode_and_refuses_invalid_payloads() {
+        let convert = |text: &str| read_text(CFString::new(text).into_CFType());
+        assert_eq!(
+            convert("选中文字 🍎\n next"),
+            Some("选中文字 🍎\n next".into())
+        );
+        assert_eq!(convert(" \t\n"), None);
+        assert_eq!(convert("foo\0bar"), None);
+        assert_eq!(convert(&"x".repeat(MAX_UTF16 as usize + 1)), None);
+        assert_eq!(read_text(CFBoolean::true_value().into_CFType()), None);
+    }
+
+    #[test]
+    fn external_edits_require_a_range_matching_utf16_length() {
+        let range = |length| {
+            Some(CFRange {
+                location: 9,
+                length,
+            })
+        };
+        assert!(exact_range(range(3), "字🍎"));
+        assert!(!exact_range(range(2), "字🍎"));
+        assert!(!exact_range(range(0), ""));
+        assert!(!exact_range(None, "text"));
+    }
+
+    #[test]
+    fn menu_matching_refuses_paste_special_and_alt_shortcuts() {
+        assert_eq!(menu_key(&CFString::new("X"), 0), Some(0));
+        assert_eq!(menu_key(&CFString::new("v"), 0), Some(2));
+        assert_eq!(menu_key(&CFString::new("V"), 1), None);
+        assert_eq!(menu_key(&CFString::new("cc"), 0), None);
+    }
+}

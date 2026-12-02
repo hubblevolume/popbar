@@ -1,0 +1,397 @@
+use crate::bar::{BarColors, BarItem, RowLayout};
+use crate::model::PopupConfig;
+use core_foundation::array::{CFArray, CFArrayRef};
+use core_foundation::base::TCFType;
+use core_foundation::string::CFString;
+use egui::{Color32, Pos2, Rect, Vec2};
+use std::ffi::{c_char, c_void, CString};
+use std::marker::PhantomData;
+use std::ptr::NonNull;
+use std::rc::Rc;
+
+#[repr(C)]
+struct Item {
+    title: *const c_char,
+    symbol: *const c_char,
+    width: f64,
+    enabled: u32,
+}
+
+#[repr(C)]
+struct Style {
+    height: f64,
+    radius: f64,
+    font_size: f64,
+    icon_side: f64,
+    label_gap: f64,
+    padding: f64,
+    background: u32,
+    border: u32,
+    foreground: u32,
+    highlight: u32,
+    highlight_text: u32,
+    show_labels: u32,
+    passive: u32,
+}
+
+extern "C" {
+    fn pb_track_frontmost_app();
+    fn pb_foreground_pid() -> i32;
+    fn pb_pid_is_word(pid: u32) -> u32;
+    fn pb_prompt_accessibility();
+    fn pb_clipboard_count() -> i64;
+    fn pb_clipboard_has_public_text() -> u32;
+    fn pb_clipboard_has_bridged_text() -> u32;
+    fn pb_vm_host_active() -> u32;
+    fn pb_label_width(title: *const c_char, points: f64) -> f64;
+    fn pb_visible_frame(x: f64, y: f64, frame: *mut f64) -> u32;
+    fn pb_copy_spelling_guesses(utf8: *const c_char) -> CFArrayRef;
+    fn pb_reduce_motion() -> u32;
+    fn pb_status_create(
+        view: *mut c_void,
+        wake: extern "C" fn(*mut c_void),
+        context: *mut c_void,
+    ) -> *mut c_void;
+    fn pb_status_destroy(handle: *mut c_void);
+    fn pb_status_set_mode(handle: *mut c_void, only: u32) -> u32;
+    fn pb_status_placed(handle: *mut c_void) -> u32;
+    fn pb_status_take_command(handle: *mut c_void) -> i32;
+    fn pb_status_prepare_hidden_start(handle: *mut c_void);
+    fn pb_status_open_window(handle: *mut c_void);
+    fn pb_restore_regular_activation();
+    fn pb_panel_create() -> *mut c_void;
+    fn pb_panel_destroy(handle: *mut c_void);
+    fn pb_panel_hide(handle: *mut c_void);
+    fn pb_panel_dismiss(handle: *mut c_void);
+    fn pb_symbol_rgba(symbol: *const c_char, rgba: *mut u8, pixels: usize) -> u32;
+    fn pb_panel_show(
+        handle: *mut c_void,
+        x: f64,
+        y: f64,
+        style: *const Style,
+        items: *const Item,
+        count: usize,
+    );
+    fn pb_panel_take_click(handle: *mut c_void) -> i32;
+}
+
+pub fn track_foreground() {
+    // AppKit observer is installed once, on the application thread.
+    unsafe { pb_track_frontmost_app() }
+}
+
+pub fn foreground_pid() -> Option<u32> {
+    let pid = unsafe { pb_foreground_pid() };
+    (pid > 0).then_some(pid as u32)
+}
+
+pub fn is_word(pid: u32) -> bool {
+    unsafe { pb_pid_is_word(pid) != 0 }
+}
+
+pub fn prompt_accessibility() {
+    unsafe { pb_prompt_accessibility() }
+}
+
+pub fn open_accessibility_settings() {
+    let _ = std::process::Command::new("/usr/bin/open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        .spawn();
+}
+
+pub fn clipboard_count() -> i64 {
+    unsafe { pb_clipboard_count() }
+}
+
+pub fn clipboard_has_public_text() -> bool {
+    unsafe { pb_clipboard_has_public_text() != 0 }
+}
+
+/// Text marked transient or auto-generated, as VM clipboard bridges often do.
+pub fn clipboard_has_bridged_text() -> bool {
+    unsafe { pb_clipboard_has_bridged_text() != 0 }
+}
+
+/// Whether a VM or remote-desktop window is frontmost.
+pub fn vm_host_active() -> bool {
+    unsafe { pb_vm_host_active() != 0 }
+}
+
+#[derive(Clone)]
+pub struct Guess {
+    pub word: String,
+    pub replacement: String,
+}
+
+pub fn spelling_guesses(text: &str) -> Vec<Guess> {
+    let Ok(text) = CString::new(text) else {
+        return Vec::new();
+    };
+    let result = unsafe { pb_copy_spelling_guesses(text.as_ptr()) };
+    if result.is_null() {
+        return Vec::new();
+    }
+    // mac.m returns a retained array of NSStrings (toll-free CFStrings).
+    let pairs: CFArray = unsafe { CFArray::wrap_under_create_rule(result) };
+    let strings: Vec<String> = pairs
+        .iter()
+        .map(|value| unsafe { CFString::wrap_under_get_rule((*value).cast()) }.to_string())
+        .collect();
+    strings
+        .chunks_exact(2)
+        .map(|pair| Guess {
+            word: pair[0].clone(),
+            replacement: pair[1].clone(),
+        })
+        .collect()
+}
+
+pub fn work_area(at: Pos2) -> Option<Rect> {
+    let mut frame = [0.0f64; 4];
+    if unsafe { pb_visible_frame(f64::from(at.x), f64::from(at.y), frame.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    Some(Rect::from_min_size(
+        Pos2::new(frame[0] as f32, frame[1] as f32),
+        Vec2::new(frame[2] as f32, frame[3] as f32),
+    ))
+}
+
+pub fn reduce_motion() -> bool {
+    unsafe { pb_reduce_motion() != 0 }
+}
+
+#[derive(Clone, Copy)]
+pub enum StatusCommand {
+    Open,
+    Settings,
+    ToggleMode,
+    Quit,
+}
+
+pub struct StatusItem {
+    handle: NonNull<c_void>,
+    _context: Box<egui::Context>,
+    _main_thread: PhantomData<Rc<()>>,
+}
+
+impl StatusItem {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Option<Self> {
+        use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        extern "C" fn wake(context: *mut c_void) {
+            // The native item is removed before the boxed context is dropped.
+            let context = unsafe { &*context.cast::<egui::Context>() };
+            context.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        let RawWindowHandle::AppKit(window) = cc.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        let mut context = Box::new(cc.egui_ctx.clone());
+        let context_ptr = std::ptr::from_mut(context.as_mut()).cast();
+        let handle =
+            NonNull::new(unsafe { pb_status_create(window.ns_view.as_ptr(), wake, context_ptr) })?;
+        Some(Self {
+            handle,
+            _context: context,
+            _main_thread: PhantomData,
+        })
+    }
+
+    pub fn set_mode(&self, only: bool) -> bool {
+        unsafe { pb_status_set_mode(self.handle.as_ptr(), u32::from(only)) != 0 }
+    }
+
+    /// Whether macOS put the item in a menu bar. A full menu bar parks it
+    /// off screen, where it can neither be seen nor clicked.
+    pub fn placed(&self) -> bool {
+        unsafe { pb_status_placed(self.handle.as_ptr()) != 0 }
+    }
+
+    pub fn prepare_hidden_start(&self) {
+        unsafe { pb_status_prepare_hidden_start(self.handle.as_ptr()) }
+    }
+
+    pub fn open_window(&self) {
+        unsafe { pb_status_open_window(self.handle.as_ptr()) }
+    }
+
+    pub fn take_command(&self) -> Option<StatusCommand> {
+        match unsafe { pb_status_take_command(self.handle.as_ptr()) } {
+            1 => Some(StatusCommand::Open),
+            2 => Some(StatusCommand::Settings),
+            3 => Some(StatusCommand::ToggleMode),
+            4 => Some(StatusCommand::Quit),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for StatusItem {
+    fn drop(&mut self) {
+        unsafe { pb_status_destroy(self.handle.as_ptr()) }
+    }
+}
+
+pub fn restore_regular_activation() {
+    unsafe { pb_restore_regular_activation() }
+}
+
+pub struct Panel {
+    handle: NonNull<c_void>,
+    _main_thread: PhantomData<Rc<()>>,
+}
+
+pub struct PanelContent {
+    items: Vec<(CString, &'static std::ffi::CStr, f32, bool)>,
+    style: Style,
+    pub size: Vec2,
+}
+
+impl PanelContent {
+    pub fn actions(
+        items: &[BarItem],
+        cfg: &PopupConfig,
+        colors: BarColors,
+        labels: bool,
+        max_width: f32,
+    ) -> Self {
+        let titles: Vec<_> = items.iter().map(|item| cstring(&item.title)).collect();
+        let layout = RowLayout::new(cfg, items.len(), labels, max_width, |i| {
+            label_width(&titles[i], cfg.font_size)
+        });
+        let style = style(cfg, colors, layout.labels, false);
+        let items = items
+            .iter()
+            .zip(titles)
+            .zip(layout.widths)
+            .map(|((item, title), width)| (title, item.glyph.symbol(), width, item.enabled))
+            .collect();
+        Self {
+            items,
+            style,
+            size: layout.size,
+        }
+    }
+
+    pub fn words(
+        words: impl Iterator<Item = (String, bool)>,
+        cfg: &PopupConfig,
+        colors: BarColors,
+        max_width: f32,
+        passive: bool,
+    ) -> Self {
+        let style = style(cfg, colors, true, passive);
+        let items = words
+            .map(|(word, enabled)| {
+                let title = cstring(&word);
+                let width = (label_width(&title, cfg.font_size) + 28.0).clamp(48.0, 540.0);
+                (title, c"", width, enabled)
+            })
+            .collect();
+        Self::fit(items, style, max_width)
+    }
+
+    fn fit(
+        mut items: Vec<(CString, &'static std::ffi::CStr, f32, bool)>,
+        style: Style,
+        max_width: f32,
+    ) -> Self {
+        let width: f32 = items.iter().map(|item| item.2).sum();
+        if width > max_width {
+            for item in &mut items {
+                item.2 *= max_width / width;
+            }
+        }
+        Self {
+            items,
+            size: Vec2::new(width.min(max_width), style.height as f32),
+            style,
+        }
+    }
+}
+
+impl Panel {
+    pub fn new() -> Option<Self> {
+        Some(Self {
+            handle: NonNull::new(unsafe { pb_panel_create() })?,
+            _main_thread: PhantomData,
+        })
+    }
+
+    pub fn show(&mut self, at: Pos2, content: &PanelContent) {
+        let items: Vec<_> = content
+            .items
+            .iter()
+            .map(|(title, symbol, width, enabled)| Item {
+                title: title.as_ptr(),
+                symbol: symbol.as_ptr(),
+                width: f64::from(*width),
+                enabled: u32::from(*enabled),
+            })
+            .collect();
+        // The native view copies all labels and style values during this call.
+        unsafe {
+            pb_panel_show(
+                self.handle.as_ptr(),
+                f64::from(at.x),
+                f64::from(at.y),
+                &content.style,
+                items.as_ptr(),
+                items.len(),
+            )
+        }
+    }
+
+    pub fn hide(&mut self) {
+        unsafe { pb_panel_hide(self.handle.as_ptr()) }
+    }
+
+    pub fn dismiss(&mut self) {
+        unsafe { pb_panel_dismiss(self.handle.as_ptr()) }
+    }
+
+    pub fn take_click(&mut self) -> Option<usize> {
+        usize::try_from(unsafe { pb_panel_take_click(self.handle.as_ptr()) }).ok()
+    }
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        unsafe { pb_panel_destroy(self.handle.as_ptr()) }
+    }
+}
+
+fn style(cfg: &PopupConfig, colors: BarColors, labels: bool, passive: bool) -> Style {
+    Style {
+        height: f64::from(cfg.button_height),
+        radius: f64::from(cfg.corner_radius),
+        font_size: f64::from(cfg.font_size),
+        icon_side: f64::from(cfg.icon_side),
+        label_gap: f64::from(cfg.label_gap),
+        padding: f64::from(cfg.padding),
+        background: rgba(colors.fill),
+        border: rgba(colors.stroke),
+        foreground: rgba(colors.fg),
+        highlight: rgba(colors.accent),
+        highlight_text: rgba(colors.hover_fg),
+        show_labels: u32::from(labels),
+        passive: u32::from(passive),
+    }
+}
+
+fn label_width(label: &CString, points: f32) -> f32 {
+    unsafe { pb_label_width(label.as_ptr(), f64::from(points)) as f32 }
+}
+
+pub fn symbol_pixels(symbol: &std::ffi::CStr, side: usize) -> Option<Vec<u8>> {
+    let mut pixels = vec![0; side * side * 4];
+    (unsafe { pb_symbol_rgba(symbol.as_ptr(), pixels.as_mut_ptr(), side) } != 0).then_some(pixels)
+}
+
+fn cstring(text: &str) -> CString {
+    CString::new(text.replace(['\0', '\n', '\r'], " ")).unwrap_or_default()
+}
+
+fn rgba(color: Color32) -> u32 {
+    u32::from_be_bytes(color.to_srgba_unmultiplied())
+}

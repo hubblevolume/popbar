@@ -1,0 +1,11 @@
+# Cargo build output
+/target/
+/dist/
+
+# Local research notes kept out of the public repo
+MECHANICS.md
+mechanics.json
+/shots/
+
+# macOS junk
+.DS_Store

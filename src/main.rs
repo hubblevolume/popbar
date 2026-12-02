@@ -1,0 +1,108 @@
+mod anim;
+mod app;
+mod bar;
+mod clipwatch;
+mod extensions;
+mod icons;
+mod login;
+mod mac;
+mod model;
+mod prefs;
+mod selectionwatch;
+mod theme;
+mod widgets;
+mod word;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn main() -> eframe::Result<()> {
+    let mut screenshot: Option<PathBuf> = None;
+    let mut iconset: Option<PathBuf> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--screenshot" {
+            screenshot = args.next().map(PathBuf::from);
+        } else if let Some(rest) = arg.strip_prefix("--screenshot=") {
+            screenshot = Some(PathBuf::from(rest));
+        } else if arg == "--export-iconset" {
+            iconset = args.next().map(PathBuf::from);
+        } else if let Some(rest) = arg.strip_prefix("--export-iconset=") {
+            iconset = Some(PathBuf::from(rest));
+        }
+    }
+
+    // Packaging helper: write the app icon at the sizes `iconutil` expects.
+    if let Some(dir) = iconset {
+        if let Err(err) = export_iconset(&dir) {
+            eprintln!("popbar: could not write the icon set: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    let icon = egui::IconData {
+        rgba: icons::app_icon_rgba(128),
+        width: 128,
+        height: 128,
+    };
+
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("PopBar")
+        .with_inner_size([980.0, 640.0])
+        .with_min_inner_size([760.0, 540.0])
+        .with_icon(Arc::new(icon));
+
+    let mut options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    let settings = model::Settings::load();
+    let start_in_menu_bar = settings.menu_bar_only && screenshot.is_none();
+    // Set the activation policy before the first window is created so the Dock
+    // icon doesn't briefly appear during a menu-bar-only launch.
+    options.event_loop_builder = Some(Box::new(move |builder| {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS as _};
+        builder.with_activate_ignoring_other_apps(false);
+        if start_in_menu_bar {
+            builder.with_activation_policy(ActivationPolicy::Accessory);
+        }
+    }));
+
+    eframe::run_native(
+        "PopBar",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::PopBarApp::new(cc, settings, screenshot)))),
+    )
+}
+
+/// Write the drawn app icon as the ten PNGs an `.iconset` folder holds, so
+/// `iconutil` can turn it into the bundle's `AppIcon.icns`.
+fn export_iconset(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    const NAMES: [(&str, usize); 10] = [
+        ("icon_16x16.png", 16),
+        ("icon_16x16@2x.png", 32),
+        ("icon_32x32.png", 32),
+        ("icon_32x32@2x.png", 64),
+        ("icon_128x128.png", 128),
+        ("icon_128x128@2x.png", 256),
+        ("icon_256x256.png", 256),
+        ("icon_256x256@2x.png", 512),
+        ("icon_512x512.png", 512),
+        ("icon_512x512@2x.png", 1024),
+    ];
+    std::fs::create_dir_all(dir)?;
+    for (name, size) in NAMES {
+        let rgba = icons::app_icon_rgba(size);
+        let side = size as u32;
+        let image = image::RgbaImage::from_raw(side, side, rgba).ok_or_else(|| {
+            Error::new(ErrorKind::InvalidData, "icon pixels don't match their size")
+        })?;
+        image
+            .save(dir.join(name))
+            .map_err(|err| Error::new(ErrorKind::InvalidData, err))?;
+    }
+    Ok(())
+}

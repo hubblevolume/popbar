@@ -1,0 +1,499 @@
+use egui::Pos2;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionId {
+    Search,
+    OpenLink,
+    Cut,
+    Copy,
+    Paste,
+    RevealFile,
+    Lookup,
+    Mail,
+    Spelling,
+}
+
+impl ActionId {
+    pub const ALL: [ActionId; 9] = [
+        ActionId::Search,
+        ActionId::OpenLink,
+        ActionId::Cut,
+        ActionId::Copy,
+        ActionId::Paste,
+        ActionId::RevealFile,
+        ActionId::Lookup,
+        ActionId::Mail,
+        ActionId::Spelling,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            ActionId::Search => "搜索",
+            ActionId::OpenLink => "打开链接",
+            ActionId::Cut => "剪切",
+            ActionId::Copy => "拷贝",
+            ActionId::Paste => "粘贴",
+            ActionId::RevealFile => "在访达中显示",
+            ActionId::Lookup => "词典",
+            ActionId::Mail => "电子邮件",
+            ActionId::Spelling => "拼写",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn english(self) -> &'static str {
+        match self {
+            ActionId::Search => "Search",
+            ActionId::OpenLink => "Open Link",
+            ActionId::Cut => "Cut",
+            ActionId::Copy => "Copy",
+            ActionId::Paste => "Paste",
+            ActionId::RevealFile => "Reveal in Finder",
+            ActionId::Lookup => "Dictionary",
+            ActionId::Mail => "Email",
+            ActionId::Spelling => "Spelling",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            ActionId::Search => "用浏览器搜索选中的文字",
+            ActionId::OpenLink => "在浏览器中打开选中的链接",
+            ActionId::Cut => "剪切选中文字并放入剪贴板",
+            ActionId::Copy => "把选中文字拷进剪贴板",
+            ActionId::Paste => "用剪贴板内容替换选中文字",
+            ActionId::RevealFile => "在访达中显示选中的文件路径",
+            ActionId::Lookup => "在系统词典中查询选中的词语",
+            ActionId::Mail => "用邮件 App 给选中的地址写信",
+            ActionId::Spelling => "用 macOS 词典检查拼写并给出修改建议",
+        }
+    }
+
+    pub fn shortcut(self) -> Option<&'static str> {
+        match self {
+            ActionId::Cut => Some("⌘X"),
+            ActionId::Copy => Some("⌘C"),
+            ActionId::Paste => Some("⌘V"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActionSetting {
+    pub id: ActionId,
+    pub enabled: bool,
+}
+
+/// One entry of the operation bar: a built-in action or an extension the
+/// person installed (for example the Bob translation extension).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActionKey {
+    Builtin(ActionId),
+    Extension(String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExtensionSetting {
+    pub id: String,
+    pub enabled: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ColorMode {
+    #[default]
+    Auto,
+    AutoInverse,
+    Light,
+    Dark,
+    Custom,
+}
+
+impl ColorMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ColorMode::Auto => "自动",
+            ColorMode::AutoInverse => "自动（反向）",
+            ColorMode::Light => "浅色",
+            ColorMode::Dark => "深色",
+            ColorMode::Custom => "自定义",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub auto_show: bool,
+    pub popup_size: f32,
+    pub color_mode: ColorMode,
+    pub custom_bg: [u8; 4],
+    pub custom_fg: [u8; 4],
+    pub custom_accent: [u8; 4],
+    pub popup_opacity: f32,
+    pub popup_under: bool,
+    pub show_labels: bool,
+    /// Keep the status item, but hide the Dock icon and start without a window.
+    pub menu_bar_only: bool,
+    pub actions: Vec<ActionSetting>,
+    pub extensions: Vec<ExtensionSetting>,
+    pub auto_update: bool,
+    /// Show the bar for text copied in other apps (watched through the
+    /// clipboard, which needs no Accessibility permission).
+    pub external_clipboard: bool,
+    /// Opt in to reading selected text through macOS Accessibility.
+    pub external_selection: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            auto_show: true,
+            popup_size: 1.0 / 3.0,
+            color_mode: ColorMode::Auto,
+            custom_bg: [246, 246, 248, 255],
+            custom_fg: [28, 28, 30, 255],
+            custom_accent: [10, 132, 255, 255],
+            popup_opacity: 0.97,
+            popup_under: false,
+            show_labels: false,
+            menu_bar_only: false,
+            actions: ActionId::ALL
+                .iter()
+                .map(|id| ActionSetting {
+                    id: *id,
+                    enabled: true,
+                })
+                .collect(),
+            extensions: Vec::new(),
+            auto_update: true,
+            external_clipboard: true,
+            external_selection: false,
+        }
+    }
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        let Some(path) = settings_path() else {
+            return Self::default();
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut settings: Self = serde_json::from_str(&text).unwrap_or_default();
+        settings.sanitize();
+        settings
+    }
+
+    pub fn save(&self) {
+        let Some(path) = settings_path() else { return };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+
+    fn sanitize(&mut self) {
+        self.popup_size = self.popup_size.clamp(0.0, 1.0);
+        self.popup_opacity = self.popup_opacity.clamp(0.35, 1.0);
+        // Keep every built-in action exactly once, in the saved order, then
+        // append any that a newer build knows about.
+        let mut seen = Vec::new();
+        self.actions.retain(|a| {
+            if seen.contains(&a.id) {
+                false
+            } else {
+                seen.push(a.id);
+                true
+            }
+        });
+        for id in ActionId::ALL {
+            if !seen.contains(&id) {
+                self.actions.push(ActionSetting {
+                    id,
+                    enabled: id == ActionId::Spelling,
+                });
+            }
+        }
+        // Extensions keep their saved switch state; make sure every
+        // discovered extension has an entry, and drop duplicates.
+        let mut seen_extensions: Vec<String> = Vec::new();
+        self.extensions.retain(|e| {
+            if e.id.is_empty() || seen_extensions.contains(&e.id) {
+                false
+            } else {
+                seen_extensions.push(e.id.clone());
+                true
+            }
+        });
+    }
+
+    /// Adds a saved on/off entry for each newly discovered extension.
+    /// Returns true when anything was added.
+    pub fn sync_extensions(&mut self, ids: &[String]) -> bool {
+        let mut changed = false;
+        for id in ids {
+            if !self.extensions.iter().any(|e| &e.id == id) {
+                self.extensions.push(ExtensionSetting {
+                    id: id.clone(),
+                    enabled: true,
+                });
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn extension_enabled(&self, id: &str) -> bool {
+        self.extensions
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.enabled)
+            .unwrap_or(false)
+    }
+
+    pub fn set_extension_enabled(&mut self, id: &str, enabled: bool) {
+        if let Some(entry) = self.extensions.iter_mut().find(|e| e.id == id) {
+            entry.enabled = enabled;
+        } else {
+            self.extensions.push(ExtensionSetting {
+                id: id.to_owned(),
+                enabled,
+            });
+        }
+    }
+
+    pub fn ordered_actions(&self) -> Vec<(ActionId, bool)> {
+        self.actions.iter().map(|a| (a.id, a.enabled)).collect()
+    }
+
+    pub fn move_action(&mut self, index: usize, delta: isize) {
+        let new_index = index as isize + delta;
+        if new_index < 0 || new_index >= self.actions.len() as isize {
+            return;
+        }
+        self.actions.swap(index, new_index as usize);
+    }
+}
+
+fn settings_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("PopBar")
+            .join("settings.json"),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Popup geometry shared by the native panel and in-app preview.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub struct PopupConfig {
+    pub button_height: f32,
+    pub corner_radius: f32,
+    pub pointer_distance: f32,
+    pub font_size: f32,
+    pub icon_side: f32,
+    pub padding: f32,
+    pub label_gap: f32,
+}
+
+impl PopupConfig {
+    pub fn update(size: f32) -> Self {
+        let (button_height, corner_radius, pointer_distance, font_size, icon_side, padding) =
+            if size > 0.9 {
+                (42.0, 13.0, 23.0, 16.0, 22.0, 11.0)
+            } else if size > 0.6 {
+                (37.0, 11.5, 19.5, 14.0, 20.0, 9.0)
+            } else if size > 0.3 {
+                (32.0, 10.0, 15.5, 12.5, 17.0, 7.0)
+            } else {
+                (26.0, 8.5, 14.0, 11.0, 14.0, 6.0)
+            };
+        Self {
+            button_height,
+            corner_radius,
+            pointer_distance,
+            font_size,
+            icon_side,
+            padding,
+            label_gap: padding.min(6.0),
+        }
+    }
+
+    pub fn scaled(&self, k: f32) -> Self {
+        Self {
+            button_height: self.button_height * k,
+            corner_radius: self.corner_radius * k,
+            pointer_distance: self.pointer_distance,
+            font_size: self.font_size * k,
+            icon_side: self.icon_side * k,
+            padding: self.padding * k,
+            label_gap: self.label_gap * k,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tiny text helpers used by the actions
+// ---------------------------------------------------------------------------
+
+pub fn looks_like_url(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("www.")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("file://")
+    {
+        return true;
+    }
+    // A bare domain such as example.com
+    let Some((_, rest)) = t.split_once('.') else {
+        return false;
+    };
+    let tld = rest.rsplit('.').next().unwrap_or("");
+    (2..=24).contains(&tld.len()) && tld.chars().all(|c| c.is_ascii_alphabetic()) && t.contains('.')
+}
+
+pub fn looks_like_email(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((local, domain)) = t.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains('@')
+}
+
+pub fn looks_like_path(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.lines().count() > 1 {
+        return false;
+    }
+    if let Some(rest) = t.strip_prefix("file://") {
+        return !rest.is_empty();
+    }
+    let expanded = expand_tilde(t);
+    expanded.starts_with('/') && expanded.len() > 1
+}
+
+pub fn expand_tilde(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            let mut p = PathBuf::from(home);
+            p.push(rest);
+            return p.to_string_lossy().into_owned();
+        }
+    }
+    text.to_owned()
+}
+
+pub fn percent_encode(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+pub fn char_to_byte(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map(|(b, _)| b)
+        .unwrap_or(text.len())
+}
+
+pub fn selected_text(text: &str, start: usize, end: usize) -> String {
+    text.chars()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect()
+}
+
+/// Rects (in screen coordinates) covering a character range of a laid-out galley.
+pub fn selection_rects(
+    galley: &egui::Galley,
+    galley_pos: Pos2,
+    start: usize,
+    end: usize,
+) -> Vec<egui::Rect> {
+    let mut rects = Vec::new();
+    if start >= end {
+        return rects;
+    }
+    let mut row_start = 0usize;
+    for placed in &galley.rows {
+        let glyphs = &placed.row.glyphs;
+        let row_end = row_start + glyphs.len();
+        let lo = start.max(row_start);
+        let hi = end.min(row_end);
+        if lo < hi {
+            let first = &glyphs[lo - row_start];
+            let last = &glyphs[hi - row_start - 1];
+            let x0 = galley_pos.x + placed.pos.x + first.pos.x;
+            let x1 = galley_pos.x + placed.pos.x + last.pos.x + last.advance_width;
+            let y0 = galley_pos.y + placed.pos.y;
+            let y1 = y0 + placed.row.size.y;
+            rects.push(egui::Rect::from_min_max(
+                Pos2::new(x0, y0),
+                Pos2::new(x1.max(x0 + 1.0), y1),
+            ));
+        } else if start <= row_start && end > row_end && placed.ends_with_newline {
+            // Selection covers the line break itself.
+            let x = galley_pos.x + placed.pos.x + placed.row.size.x;
+            let y0 = galley_pos.y + placed.pos.y;
+            let y1 = y0 + placed.row.size.y;
+            rects.push(egui::Rect::from_min_max(
+                Pos2::new(x, y0),
+                Pos2::new(x + 6.0, y1),
+            ));
+        }
+        row_start = row_end + usize::from(placed.ends_with_newline);
+    }
+    rects
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn older_settings_keep_copy_mode_without_opting_in_to_accessibility() {
+        let settings: Settings = serde_json::from_str(r#"{"external_clipboard":true}"#).unwrap();
+        assert!(settings.external_clipboard);
+        assert!(!settings.external_selection);
+    }
+}
