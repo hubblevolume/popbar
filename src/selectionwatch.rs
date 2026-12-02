@@ -499,23 +499,21 @@ fn selected_text(
     hit: Option<PointerInfo>,
 ) -> Option<Sample> {
     if let Some(focused) = focused_el(app, system, pid) {
-        if let Some(role) = safe_role(&focused) {
-            if let Some(sample) = read_selection(&focused, &role, true) {
-                return Some(sample);
-            }
-            if is_text_editor(&role) || role == "AXWebArea" {
-                // An active editor with no selection must not resurrect an
-                // unrelated selection in the surrounding page.
-                return None;
-            }
-            if let Some(sample) = focused
-                .element("AXParent")
-                .and_then(|p| probe_ancestors(p, pid))
-            {
-                return Some(sample);
-            }
-        } else {
-            return None; // Secure or unknown focused role: fail closed.
+        // Secure or unknown focused roles fail closed.
+        let role = safe_role(&focused)?;
+        if let Some(sample) = read_selection(&focused, &role, true) {
+            return Some(sample);
+        }
+        if is_text_editor(&role) || role == "AXWebArea" {
+            // An active editor with no selection must not resurrect an
+            // unrelated selection in the surrounding page.
+            return None;
+        }
+        if let Some(sample) = focused
+            .element("AXParent")
+            .and_then(|p| probe_ancestors(p, pid))
+        {
+            return Some(sample);
         }
     }
     // Some apps focus the window, not the selected element. Only inspect

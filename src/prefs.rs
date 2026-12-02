@@ -976,11 +976,8 @@ fn actions_pane(
 
     let mut pending_move: Option<(usize, isize)> = None;
     let count = settings.actions.len();
-    for index in 0..count {
-        let (id, mut enabled) = {
-            let a = &settings.actions[index];
-            (a.id, a.enabled)
-        };
+    for (index, action) in settings.actions.iter_mut().enumerate().take(count) {
+        let (id, mut enabled) = (action.id, action.enabled);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             let on = if crate::mac::reduce_motion() {
@@ -1029,7 +1026,7 @@ fn actions_pane(
                 }
             });
         });
-        settings.actions[index].enabled = enabled;
+        action.enabled = enabled;
         if index + 1 < count {
             ui.add_space(6.0);
             let y = ui.cursor().top();

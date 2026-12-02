@@ -138,7 +138,9 @@ pub fn spelling_guesses(text: &str) -> Vec<Guess> {
         .map(|value| unsafe { CFString::wrap_under_get_rule((*value).cast()) }.to_string())
         .collect();
     strings
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| Guess {
             word: pair[0].clone(),
             replacement: pair[1].clone(),
