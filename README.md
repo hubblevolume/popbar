@@ -14,8 +14,10 @@ the menu-bar status item, Accessibility and clipboard APIs).
 
 > **Disclaimer** — PopBar is an independent project. It is not affiliated with,
 > endorsed by, or connected to PopClip or Pilotmoon Software. "PopClip" is a
-> trademark of its respective owner. PopBar reads `.popclipext` bundles only so
-> that existing extensions keep working. No PopClip code or artwork is included.
+> trademark of its respective owner, used here only to describe the extension
+> format. Extension support is an independent implementation: PopBar reads
+> `.popclipext` bundles at the file-format level so that existing extensions keep
+> working, and contains no PopClip code, artwork, fonts or other resources.
 
 ## Features
 
@@ -180,8 +182,9 @@ cargo run                  # 开发运行
 ### 声明
 
 PopBar 是独立项目，与 PopClip / Pilotmoon Software 没有关联，也未获其背书。
-“PopClip” 是其权利人的商标；兼容 `.popclipext` 只是为了已有扩展能继续使用。
-本项目不包含 PopClip 的代码或美术资源。
+“PopClip” 是其权利人的商标，此处只用于说明扩展格式。
+对 `.popclipext` 的支持是独立实现：只在文件格式层面读取扩展包，让已有扩展能继续使用；
+本项目不包含 PopClip 的任何代码、美术资源、字体或其他资源。
 
 ### 许可
 

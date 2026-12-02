@@ -2,7 +2,8 @@
 /target/
 /dist/
 
-# Local research notes kept out of the public repo
+# Local research notes — kept outside this repo (see ../internal/); these
+# patterns are a safety net in case a copy ever lands here again.
 MECHANICS.md
 mechanics.json
 /shots/

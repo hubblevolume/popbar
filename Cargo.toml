@@ -6,7 +6,7 @@ description = "A lightweight macOS selection toolbar, built with Rust and egui"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/hubblevolume/popbar"
-keywords = ["macos", "clipboard", "selection", "popclip", "egui"]
+keywords = ["macos", "clipboard", "selection", "selection-toolbar", "egui"]
 categories = ["gui"]
 
 [dependencies]
