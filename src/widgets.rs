@@ -1,5 +1,4 @@
-use crate::icons::{paint_glyph, Glyph};
-use crate::theme::{fade, mix, Palette};
+use crate::theme::{mix, Palette};
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Response, RichText,
     Sense, Stroke, StrokeKind, Ui, Vec2,
@@ -355,29 +354,4 @@ pub fn button(ui: &mut Ui, text: &str, primary: bool, pal: &Palette) -> Response
         label,
     );
     resp
-}
-
-pub fn icon_button(ui: &mut Ui, glyph: Glyph, tooltip: &str, pal: &Palette) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(34.0, 28.0), Sense::click());
-    let hover = ui.ctx().animate_bool_with_time_and_easing(
-        resp.id,
-        resp.hovered(),
-        0.12,
-        egui::emath::easing::cubic_out,
-    );
-    if hover > 0.01 {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(7), fade(pal.hover_bg, hover));
-    }
-    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(16.0));
-    paint_glyph(
-        ui.painter(),
-        icon_rect,
-        glyph,
-        mix(pal.text, pal.accent, hover),
-    );
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    resp.on_hover_text(tooltip)
 }

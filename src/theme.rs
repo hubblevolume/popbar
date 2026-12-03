@@ -57,16 +57,35 @@ pub fn palette(ctx: &Context) -> Palette {
     }
 }
 
-const DISPLAY: &str = "Display";
-const READING: &str = "Reading";
-const KEYCAP: &str = "Keycap";
-
-pub fn display_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(DISPLAY.into()))
+/// The demo window has its own palette; preferences retain the original chrome.
+pub fn main_palette(ctx: &Context) -> Palette {
+    let mut pal = palette(ctx);
+    let rgb = |r, g, b| Color32::from_rgb(r, g, b);
+    if pal.dark {
+        pal.window_bg = rgb(27, 36, 48);
+        pal.card_bg = rgb(35, 44, 57);
+        pal.card_stroke = rgb(54, 65, 81);
+        pal.text = rgb(236, 241, 248);
+        pal.weak = rgb(180, 192, 207);
+        pal.accent = rgb(156, 199, 255);
+        pal.hover_bg = rgb(48, 61, 77);
+    } else {
+        pal.window_bg = rgb(243, 246, 250);
+        pal.card_bg = rgb(253, 254, 255);
+        pal.card_stroke = rgb(214, 223, 235);
+        pal.text = rgb(26, 35, 49);
+        pal.weak = rgb(67, 80, 99);
+        pal.accent = rgb(24, 87, 167);
+        pal.hover_bg = rgb(233, 238, 246);
+    }
+    pal
 }
 
-pub fn reading_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(READING.into()))
+const KEYCAP: &str = "Keycap";
+const MAIN_EMPHASIS: &str = "PopBar Main Emphasis";
+
+pub fn main_emphasis_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(MAIN_EMPHASIS.into()))
 }
 
 /// Shortcut labels such as `⌘C`: SF carries both the command symbol and the
@@ -125,8 +144,7 @@ fn pingfang_path() -> Option<std::path::PathBuf> {
     None
 }
 
-/// System faces for a Claude-like mix of sans-serif controls and editorial
-/// serif text, including Simplified Chinese in both styles.
+/// System sans-serif faces for Simplified Chinese and shortcut symbols.
 pub fn install_fonts(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
 
@@ -155,13 +173,6 @@ pub fn install_fonts(ctx: &Context) {
         0,
     );
     let unicode = add("arial-unicode", "/Library/Fonts/Arial Unicode.ttf", 0);
-    let new_york = add("new-york", "/System/Library/Fonts/NewYork.ttf", 0);
-    let charter = add(
-        "charter",
-        "/System/Library/Fonts/Supplemental/Charter.ttc",
-        0,
-    );
-    let songti = add("songti", "/System/Library/Fonts/Supplemental/Songti.ttc", 6);
 
     if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
         // One face must supply both Latin and Chinese for their baselines to
@@ -201,35 +212,6 @@ pub fn install_fonts(ctx: &Context) {
     }
 
     let proportional = fonts.families[&FontFamily::Proportional].clone();
-    for (family, order) in [
-        (
-            DISPLAY,
-            [
-                ("new-york", new_york),
-                ("songti", songti),
-                ("charter", charter),
-            ],
-        ),
-        (
-            READING,
-            [
-                ("charter", charter),
-                ("songti", songti),
-                ("new-york", new_york),
-            ],
-        ),
-    ] {
-        let faces = order
-            .into_iter()
-            .filter(|(_, loaded)| *loaded)
-            .map(|(name, _)| name.to_owned())
-            .chain(proportional.iter().cloned())
-            .collect();
-        fonts
-            .families
-            .insert(FontFamily::Name(family.into()), faces);
-    }
-
     let mut keycap: Vec<String> = Vec::new();
     if sf {
         keycap.push("sf-pro".to_owned());
@@ -239,6 +221,22 @@ pub fn install_fonts(ctx: &Context) {
         .families
         .insert(FontFamily::Name(KEYCAP.into()), keycap);
 
+    let mut emphasis = proportional;
+    if let Some(regular) = fonts.font_data.get("pingfang") {
+        let bytes = regular.bytes();
+        // Four regional faces per weight in this collection: SC regular is 3,
+        // SC semibold is 11. Other system layouts keep the regular fallback.
+        if bytes.starts_with(b"ttcf") && bytes.get(8..12) == Some(&24u32.to_be_bytes()) {
+            let face = FontData::from_blob(regular.font.clone(), 11);
+            fonts
+                .font_data
+                .insert("pingfang-semibold".into(), std::sync::Arc::new(face));
+            emphasis.insert(0, "pingfang-semibold".into());
+        }
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name(MAIN_EMPHASIS.into()), emphasis);
     ctx.set_fonts(fonts);
 }
 

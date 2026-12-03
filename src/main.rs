@@ -19,12 +19,23 @@ use std::sync::Arc;
 fn main() -> eframe::Result<()> {
     let mut screenshot: Option<PathBuf> = None;
     let mut iconset: Option<PathBuf> = None;
+    let mut shot_theme = None;
+    let mut shot_small = false;
+    let mut shot_empty = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--screenshot" {
             screenshot = args.next().map(PathBuf::from);
         } else if let Some(rest) = arg.strip_prefix("--screenshot=") {
             screenshot = Some(PathBuf::from(rest));
+        } else if arg == "--screenshot-theme=light" {
+            shot_theme = Some(egui::Theme::Light);
+        } else if arg == "--screenshot-theme=dark" {
+            shot_theme = Some(egui::Theme::Dark);
+        } else if arg == "--screenshot-small" {
+            shot_small = true;
+        } else if arg == "--screenshot-empty" {
+            shot_empty = true;
         } else if arg == "--export-iconset" {
             iconset = args.next().map(PathBuf::from);
         } else if let Some(rest) = arg.strip_prefix("--export-iconset=") {
@@ -47,18 +58,33 @@ fn main() -> eframe::Result<()> {
         height: 128,
     };
 
+    let screenshot = screenshot.map(|path| app::Screenshot {
+        path,
+        select_text: !shot_empty,
+    });
+    let capturing = screenshot.is_some();
+    let normal_size = [980.0, 640.0];
+    let min_size = [760.0, 540.0];
     let viewport = egui::ViewportBuilder::default()
         .with_title("PopBar")
-        .with_inner_size([980.0, 640.0])
-        .with_min_inner_size([760.0, 540.0])
+        .with_inner_size(if capturing && shot_small {
+            min_size
+        } else {
+            normal_size
+        })
+        .with_min_inner_size(min_size)
         .with_icon(Arc::new(icon));
 
     let mut options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
-    let settings = model::Settings::load();
-    let start_in_menu_bar = settings.menu_bar_only && screenshot.is_none();
+    let settings = if capturing {
+        model::Settings::default()
+    } else {
+        model::Settings::load()
+    };
+    let start_in_menu_bar = settings.menu_bar_only && !capturing;
     // Set the activation policy before the first window is created so the Dock
     // icon doesn't briefly appear during a menu-bar-only launch.
     options.event_loop_builder = Some(Box::new(move |builder| {
@@ -72,7 +98,14 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "PopBar",
         options,
-        Box::new(move |cc| Ok(Box::new(app::PopBarApp::new(cc, settings, screenshot)))),
+        Box::new(move |cc| {
+            if capturing {
+                if let Some(theme) = shot_theme {
+                    cc.egui_ctx.set_theme(theme);
+                }
+            }
+            Ok(Box::new(app::PopBarApp::new(cc, settings, screenshot)))
+        }),
     )
 }
 

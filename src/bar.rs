@@ -2,8 +2,8 @@ use crate::icons::{paint_glyph, Glyph};
 use crate::model::{ColorMode, PopupConfig, Settings};
 use crate::theme::{fade, mix};
 use egui::{
-    Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Id, Order, Painter, Pos2, Rect,
-    Sense, Stroke, StrokeKind, Vec2,
+    Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Id, Painter, Pos2, Rect, Role,
+    Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
 };
 
 #[derive(Clone, Debug)]
@@ -17,7 +17,6 @@ pub struct BarItem {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BarResponse {
     pub clicked: Option<usize>,
-    pub hovered: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -254,96 +253,126 @@ fn paint_contents(
     }
 }
 
-/// Draw the demo bar. Its fading-out buttons stop accepting clicks immediately.
+pub const DEMO_TRACK_HEIGHT: f32 = 58.0;
+
+fn demo_row_rect(track: Rect, anchor_x: f32, size: Vec2) -> Rect {
+    let left =
+        (anchor_x - size.x / 2.0).clamp(track.left(), (track.right() - size.x).max(track.left()));
+    Rect::from_min_size(Pos2::new(left, track.center().y - size.y / 2.0), size)
+}
+
+/// Draw inside the reserved track. Inactive controls are never registered as
+/// interactive widgets, even if their last frame is still fading out.
 #[allow(clippy::too_many_arguments)]
-pub fn show(
-    ctx: &Context,
-    anchor: Pos2,
+pub fn show_demo(
+    ui: &mut Ui,
+    track: Rect,
+    anchor_x: f32,
     settings: &Settings,
     items: &[BarItem],
     system_dark: bool,
     alpha: f32,
-    scale: f32,
     interactive: bool,
+    id: Id,
 ) -> BarResponse {
-    if items.is_empty() {
+    if items.is_empty() || track.width() <= 8.0 || !ui.clip_rect().intersects(track) {
         return BarResponse::default();
     }
-    let cfg = PopupConfig::update(settings.popup_size).scaled(scale.clamp(0.5, 1.1));
-    let screen = ctx.viewport_rect().shrink(6.0);
-    let layout = RowLayout::for_preview(ctx, &cfg, items, settings.show_labels, screen.width());
-    let size = layout.size;
-    let above = anchor.y - cfg.pointer_distance - size.y;
-    let below = anchor.y + cfg.pointer_distance;
-    let mut top = if settings.popup_under { below } else { above };
-    if top < screen.top() {
-        top = below;
-    }
-    if top + size.y > screen.bottom() {
-        top = above;
-    }
-    top = top.clamp(screen.top(), (screen.bottom() - size.y).max(screen.top()));
-    let left = (anchor.x - size.x / 2.0)
-        .clamp(screen.left(), (screen.right() - size.x).max(screen.left()));
-    let colors = colors(settings, system_dark);
-    egui::Area::new(Id::unique("popbar-popup"))
-        .order(Order::Foreground)
-        .fixed_pos(Pos2::new(left, top))
-        .interactable(interactive)
-        .show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            let hovered = interactive
-                && ui
-                    .ctx()
-                    .pointer_hover_pos()
-                    .is_some_and(|p| rect.contains(p));
-            let mut hover_index = None;
-            let mut clicked = None;
-            let mut x = rect.left();
-            for (index, (item, &width)) in items.iter().zip(&layout.widths).enumerate() {
-                if !interactive {
-                    break;
-                }
-                let button =
-                    Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(width, size.y));
-                let resp = ui.interact(
-                    button,
-                    ui.scope_id().with(("popbar-btn", index)),
-                    Sense::click(),
-                );
-                if resp.hovered() {
-                    if item.enabled {
-                        hover_index = Some(index);
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    let mut tooltip = item.title.clone();
-                    if let Some(shortcut) = item.shortcut {
-                        tooltip.push_str("  ");
-                        tooltip.push_str(shortcut);
-                    }
-                    if !item.enabled {
-                        tooltip.push_str("\n此操作暂时不可用");
-                    }
-                    resp.clone().on_hover_text(tooltip);
-                }
-                if resp.clicked() && item.enabled {
-                    clicked = Some(index);
-                }
-                x += width;
+    let mut cfg = PopupConfig::update(settings.popup_size);
+    // The practice toolbar has room for larger targets than the pointer panel.
+    cfg.button_height += 12.0;
+    cfg.corner_radius = 12.0;
+    let layout = RowLayout::for_preview(ui.ctx(), &cfg, items, true, track.width() - 8.0);
+    let rect = demo_row_rect(track.shrink2(Vec2::new(4.0, 0.0)), anchor_x, layout.size);
+    let (fill, fg, accent, stroke) = if system_dark {
+        (
+            Color32::from_rgb(229, 236, 246),
+            Color32::from_rgb(24, 35, 51),
+            Color32::from_rgb(203, 219, 238),
+            Color32::from_black_alpha(32),
+        )
+    } else {
+        (
+            Color32::from_rgb(36, 46, 61),
+            Color32::from_rgb(244, 247, 251),
+            Color32::from_rgb(70, 84, 103),
+            Color32::from_white_alpha(26),
+        )
+    };
+    let colors = BarColors {
+        fill,
+        stroke,
+        fg,
+        accent,
+        hover_fg: fg,
+    };
+    let painter = ui.painter().with_clip_rect(track);
+    let mut hover_index = None;
+    let mut focused = None;
+    let mut clicked = None;
+    let mut x = rect.left();
+    if interactive {
+        for (index, (item, &width)) in items.iter().zip(&layout.widths).enumerate() {
+            let button =
+                Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(width, rect.height()));
+            x += width;
+            if !ui.is_rect_visible(button) {
+                continue;
             }
-            paint_contents(
-                ui.painter(),
-                rect,
-                &cfg,
-                items,
-                &colors,
-                &layout,
-                alpha,
-                hover_index,
-            );
-            BarResponse { clicked, hovered }
-        })
-        .inner
+            let sense = if item.enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            let resp = ui.interact(button, id.with(index), sense);
+            resp.widget_info(|| WidgetInfo::labeled(Role::Button, item.enabled, &item.title));
+            if resp.hovered() && item.enabled {
+                hover_index = Some(index);
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if item.enabled && resp.has_focus() {
+                focused = Some(button);
+            }
+            if item.enabled && resp.clicked() {
+                clicked = Some(index);
+            }
+            if resp.hovered() {
+                let mut tooltip = item.title.clone();
+                if let Some(shortcut) = item.shortcut {
+                    tooltip.push_str("  ");
+                    tooltip.push_str(shortcut);
+                }
+                if !item.enabled {
+                    tooltip.push_str("\n此操作暂时不可用");
+                }
+                resp.on_hover_text(tooltip);
+            }
+        }
+    }
+    paint_contents(
+        &painter,
+        rect,
+        &cfg,
+        items,
+        &colors,
+        &layout,
+        alpha,
+        hover_index,
+    );
+    if let Some(button) = focused {
+        let ink = if system_dark {
+            Color32::from_rgb(137, 184, 255)
+        } else {
+            Color32::from_rgb(25, 83, 165)
+        };
+        painter.rect_stroke(
+            button.shrink(2.0),
+            CornerRadius::same(6),
+            Stroke::new(1.5, ink),
+            StrokeKind::Inside,
+        );
+    }
+    BarResponse { clicked }
 }
 
 /// Center the settings preview in its well without spilling outside it.
@@ -382,6 +411,81 @@ pub fn paint_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demo_row_stays_in_track_at_minimum_width_and_both_positions() {
+        let cfg = PopupConfig::update(1.0);
+        let editor = Rect::from_min_size(Pos2::new(24.0, 120.0), Vec2::new(676.0, 96.0));
+        for y in [editor.top() - DEMO_TRACK_HEIGHT, editor.bottom()] {
+            let track = Rect::from_min_size(
+                Pos2::new(editor.left(), y),
+                Vec2::new(editor.width(), DEMO_TRACK_HEIGHT),
+            );
+            for count in [2, 36] {
+                let layout = RowLayout::new(&cfg, count, true, track.width(), |_| 240.0);
+                for anchor_x in [0.0, track.center().x, 760.0] {
+                    let row = demo_row_rect(track, anchor_x, layout.size);
+                    assert!(track.contains_rect(row));
+                    assert!(!editor.intersects(row));
+                    assert_eq!(layout.widths.len(), count);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn demo_controls_skip_disabled_buttons_and_accept_keyboard_activation() {
+        let ctx = Context::default();
+        let id = Id::unique("keyboard-test-toolbar");
+        let items = [false, true, true].map(|enabled| BarItem {
+            title: "Copy".to_owned(),
+            glyph: Glyph::Spelling,
+            enabled,
+            shortcut: None,
+        });
+        let run = |key: Option<egui::Key>, interactive| {
+            let mut clicked = None;
+            let events = key
+                .into_iter()
+                .map(|key| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .collect();
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let track = Rect::from_min_size(Pos2::new(16.0, 16.0), Vec2::new(400.0, 58.0));
+                    clicked = show_demo(
+                        ui,
+                        track,
+                        track.center().x,
+                        &Settings::default(),
+                        &items,
+                        true,
+                        1.0,
+                        interactive,
+                        id,
+                    )
+                    .clicked;
+                },
+            );
+            frame.textures_delta.clear();
+            clicked
+        };
+        assert_eq!(run(None, true), None);
+        assert_eq!(run(Some(egui::Key::Tab), true), None);
+        assert!(ctx.memory(|mem| mem.has_focus(id.with(1))));
+        assert_eq!(run(Some(egui::Key::Enter), true), Some(1));
+        assert_eq!(run(Some(egui::Key::Space), true), Some(1));
+        assert_eq!(run(Some(egui::Key::Enter), false), None);
+    }
 
     #[test]
     fn row_preserves_order_and_fits_narrow_displays() {

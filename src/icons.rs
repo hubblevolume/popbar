@@ -15,6 +15,8 @@ pub enum Glyph {
     Mail,
     Spelling,
     Gear,
+    Restore,
+    TextSelection,
 }
 
 impl From<ActionId> for Glyph {
@@ -56,6 +58,8 @@ impl Glyph {
             Self::Mail => c"envelope",
             Self::Spelling => c"textformat.abc",
             Self::Gear => c"gearshape",
+            Self::Restore => c"arrow.counterclockwise",
+            Self::TextSelection => c"text.viewfinder",
         }
     }
 }
@@ -204,6 +208,28 @@ pub fn paint_glyph(painter: &Painter, rect: Rect, glyph: Glyph, color: Color32) 
             seg((0.26, 0.49), (0.50, 0.49));
             seg((0.55, 0.73), (0.67, 0.85));
             seg((0.67, 0.85), (0.87, 0.59));
+        }
+        Glyph::Restore => {
+            let arc = (0..=20)
+                .map(|i| {
+                    let a = -2.45 + std::f32::consts::TAU * 0.77 * i as f32 / 20.0;
+                    let (sin, cos) = a.sin_cos();
+                    p(0.5 + 0.31 * cos, 0.5 + 0.31 * sin)
+                })
+                .collect();
+            painter.add(egui::Shape::line(arc, stroke));
+            seg((0.25, 0.19), (0.25, 0.36));
+            seg((0.25, 0.36), (0.42, 0.36));
+        }
+        Glyph::TextSelection => {
+            for (x, dx) in [(0.14, 0.2), (0.86, -0.2)] {
+                for (y, dy) in [(0.2, 0.2), (0.8, -0.2)] {
+                    seg((x, y + dy), (x, y));
+                    seg((x, y), (x + dx, y));
+                }
+            }
+            seg((0.37, 0.43), (0.63, 0.43));
+            seg((0.37, 0.57), (0.56, 0.57));
         }
         Glyph::Gear => {
             painter.circle_stroke(p(0.5, 0.5), s * 0.17, stroke);
