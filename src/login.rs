@@ -11,6 +11,9 @@ use std::path::PathBuf;
 const LABEL: &str = "com.popbar.app";
 
 pub fn plist_path() -> Option<PathBuf> {
+    if crate::PREVIEW_BUILD {
+        return None;
+    }
     std::env::var_os("HOME").map(|home| {
         PathBuf::from(home)
             .join("Library")
@@ -24,6 +27,9 @@ pub fn is_enabled() -> bool {
 }
 
 pub fn set_enabled(enabled: bool) -> Result<(), String> {
+    if crate::PREVIEW_BUILD {
+        return Err("预览版不会修改登录项".to_owned());
+    }
     let path = plist_path().ok_or_else(|| "找不到用户目录".to_owned())?;
     if !enabled {
         match fs::remove_file(&path) {
@@ -94,6 +100,11 @@ mod tests {
 
     #[test]
     fn writes_and_removes_the_agent_under_a_temporary_home() {
+        if crate::PREVIEW_BUILD {
+            assert!(plist_path().is_none());
+            assert_eq!(set_enabled(true).unwrap_err(), "预览版不会修改登录项");
+            return;
+        }
         let dir = std::env::temp_dir().join(format!(
             "popbar-login-test-{}-{}",
             std::process::id(),

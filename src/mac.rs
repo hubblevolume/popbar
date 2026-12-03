@@ -63,7 +63,12 @@ extern "C" {
     fn pb_panel_destroy(handle: *mut c_void);
     fn pb_panel_hide(handle: *mut c_void);
     fn pb_panel_dismiss(handle: *mut c_void);
-    fn pb_symbol_rgba(symbol: *const c_char, rgba: *mut u8, pixels: usize) -> u32;
+    fn pb_symbol_rgba_at_size(
+        symbol: *const c_char,
+        rgba: *mut u8,
+        pixels: usize,
+        points: f64,
+    ) -> u32;
     fn pb_panel_show(
         handle: *mut c_void,
         x: f64,
@@ -385,9 +390,20 @@ fn label_width(label: &CString, points: f32) -> f32 {
     unsafe { pb_label_width(label.as_ptr(), f64::from(points)) as f32 }
 }
 
-pub fn symbol_pixels(symbol: &std::ffi::CStr, side: usize) -> Option<Vec<u8>> {
+pub fn symbol_pixels(symbol: &std::ffi::CStr, side: usize, points: f32) -> Option<Vec<u8>> {
+    if !(2..=128).contains(&side) || !points.is_finite() || points <= 0.0 {
+        return None;
+    }
     let mut pixels = vec![0; side * side * 4];
-    (unsafe { pb_symbol_rgba(symbol.as_ptr(), pixels.as_mut_ptr(), side) } != 0).then_some(pixels)
+    (unsafe {
+        pb_symbol_rgba_at_size(
+            symbol.as_ptr(),
+            pixels.as_mut_ptr(),
+            side,
+            f64::from(points),
+        )
+    } != 0)
+        .then_some(pixels)
 }
 
 fn cstring(text: &str) -> CString {

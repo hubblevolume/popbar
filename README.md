@@ -21,6 +21,7 @@ the menu-bar status item, Accessibility and clipboard APIs).
 
 ## Features
 
+- **Compact home window** — nine commands stay in a fixed grid. Jump to Actions, Extensions, Triggers & Permissions, Appearance, or Software without leaving the page.
 - **Selection toolbar** — appears next to the cursor when you select text.
 - **Nine built-in actions** — Search, Open Link, Cut, Copy, Paste, Reveal in
   Finder, Dictionary, Email, Spelling.
@@ -31,7 +32,7 @@ the menu-bar status item, Accessibility and clipboard APIs).
 - **PopClip-style extensions** — discovers `.popclipext` bundles and runs their
   AppleScript or shell scripts. Drop a `.popclipext` folder or a
   `.popclipextz`/`.zip` onto the window to install one.
-- **Appearance** — four sizes, automatic/light/dark/custom colours, opacity,
+- **Appearance** — adjustable size and opacity, automatic/light/dark/custom colours,
   bar above or below the selection, optional labels.
 - **Menu-bar mode** — hide the Dock icon and live in the menu bar; launch at
   login is one switch.
@@ -111,7 +112,7 @@ src/
   main.rs            app entry point, icon export, activation policy
   app.rs             main window, selection handling, action execution
   bar.rs             the floating action bar and its layout
-  prefs.rs           settings window
+  prefs.rs           inline settings sections
   theme.rs           palette and fonts
   widgets.rs         custom drawing helpers
   model.rs           settings and action definitions
@@ -143,13 +144,14 @@ is a macOS-only project, so the CI runs on macOS.
 
 ### 功能
 
+- **紧凑主窗口**：九个命令固定排列，顶部可直接定位到操作、扩展、触发与权限、外观或软件，所有功能都在同一页。
 - 内置 9 个操作：搜索、打开链接、剪切、拷贝、粘贴、在访达中显示、词典、电子邮件、拼写。
 - **两种唤起方式**
   - 剪贴板模式（默认，**无需授权**）：在任意 App 里按 ⌘C，操作栏就会出现在光标旁。
   - 辅助功能模式（可选开启）：直接监听其他 App 的选区，选中即出现。
 - **兼容 PopClip 扩展**：自动读取 `.popclipext`，运行其中的 AppleScript 或 shell 脚本；
   把 `.popclipext` 文件夹或 `.popclipextz`/`.zip` 拖进窗口即可安装。
-- **外观可调**：四档大小、自动/浅色/深色/自定义配色、不透明度、在选区上方或下方、是否显示文字。
+- **外观可调**：可输入或微调大小与不透明度，支持自动/浅色/深色/自定义配色、在选区上方或下方、是否显示文字。
 - **菜单栏模式**：可隐藏 Dock 图标，只驻留菜单栏；支持开机自启。
 - 针对 Word 做了适配：跨页选中时通过 Apple Events 取回完整选区。
 

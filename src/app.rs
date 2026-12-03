@@ -4,13 +4,14 @@ use crate::extensions::{self, Extension};
 use crate::icons::{paint_app_mark, paint_glyph, Glyph};
 use crate::mac::{self, Guess, Panel, PanelContent, StatusCommand, StatusItem};
 use crate::model::{self, ActionId, ActionKey, Settings};
-use crate::prefs::{self, Prefs};
+use crate::prefs::{self, Prefs, Section};
 use crate::selectionwatch::{self, Change as SelectionChange, EditAction, Source};
 use crate::theme::{self, fade, Palette};
 use crate::word;
 use eframe::egui::{
     self, Align, Align2, Color32, Context, CornerRadius, FontId, Id, Key, Layout, Margin,
-    Modifiers, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand,
+    Modifiers, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    ViewportCommand,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -28,6 +29,8 @@ const SAMPLE: &str = "选中几个字，试试 PopBar。\nhttps://example.com";
 pub struct Screenshot {
     pub path: PathBuf,
     pub select_text: bool,
+    pub select_link: bool,
+    pub section: Option<Section>,
 }
 
 #[derive(Clone)]
@@ -79,9 +82,14 @@ pub struct PopBarApp {
     selection: Option<Selection>,
     bar_items: Vec<bar::BarItem>,
     bar_keys: Vec<ActionKey>,
-    demo_anchor_x: Option<f32>,
     demo_feedback: Option<(String, bool)>,
     demo_keyboard: bool,
+    current_section: Section,
+    styled_dark: bool,
+    permission_check: Option<Instant>,
+    window_focused: bool,
+    copied_until: f64,
+    manual_commands: bool,
     demo_scroll_reset: bool,
     dismissed: bool,
     toast: Option<Toast>,
@@ -151,23 +159,25 @@ impl PopBarApp {
             extensions
         };
 
-        cc.egui_ctx.animate_bool_with_time_and_easing(
-            Id::unique("popbar-prefs-open"),
-            false,
-            0.2,
-            egui::emath::easing::cubic_out,
-        );
-
+        let mut prefs = Prefs::default();
+        if screenshot.is_none() {
+            prefs.check_on_launch(&cc.egui_ctx, &settings);
+        }
         Self {
             settings,
-            prefs: Prefs::default(),
+            prefs,
             document: SAMPLE.to_owned(),
             selection: None,
             bar_items: Vec::new(),
             bar_keys: Vec::new(),
-            demo_anchor_x: None,
             demo_feedback: None,
             demo_keyboard: false,
+            current_section: Section::Actions,
+            styled_dark: cc.egui_ctx.theme() == egui::Theme::Dark,
+            permission_check: None,
+            window_focused: false,
+            copied_until: 0.0,
+            manual_commands: false,
             demo_scroll_reset: false,
             dismissed: false,
             toast: None,
@@ -195,7 +205,11 @@ impl PopBarApp {
     }
 
     fn open_window(&mut self, ctx: &Context, settings: bool) {
-        self.prefs.open = settings;
+        self.prefs.pending = Some(if settings {
+            Section::Trigger
+        } else {
+            Section::Actions
+        });
         self.menu_window_hidden = false;
         // Opening a window must not bring the Dock icon back in menu-bar mode.
         if self.settings.menu_bar_only {
@@ -234,11 +248,11 @@ impl PopBarApp {
         self.status_checked_at = Some(Instant::now());
         self.status_unplaced = 0;
         if only {
-            self.prefs.open = false;
+            self.prefs.pending = None;
             self.menu_window_hidden = true;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         } else {
-            self.open_window(ctx, self.prefs.open);
+            self.open_window(ctx, false);
         }
         true
     }
@@ -312,7 +326,15 @@ impl PopBarApp {
         if self.frames < 4 {
             return;
         }
-        let needle = SAMPLE_SELECTION;
+        let needle = if self
+            .screenshot
+            .as_ref()
+            .is_some_and(|shot| shot.select_link)
+        {
+            "https://example.com"
+        } else {
+            SAMPLE_SELECTION
+        };
         if let Some(byte) = self.document.find(needle) {
             let start = self.document[..byte].chars().count();
             let end = start + needle.chars().count();
@@ -336,7 +358,6 @@ impl PopBarApp {
         self.spelling = None;
         self.pending_caret = None;
         self.pending_restore = None;
-        self.demo_anchor_x = None;
         self.demo_scroll_reset = true;
         self.dismissed = true;
         egui::TextEdit::store_state(ctx, doc_id(), egui::text_edit::TextEditState::default());
@@ -379,7 +400,6 @@ impl PopBarApp {
             Arc::clone(&self.action_status),
             ctx,
         );
-        self.dismissed = true;
         self.demo_feedback = message;
     }
 
@@ -402,6 +422,8 @@ impl PopBarApp {
                         self.own_clipboard = Some(count);
                         if let Some((start, end)) = edit {
                             self.pending_restore = Some((start, end));
+                            self.copied_until = ctx.input(|i| i.time) + 0.85;
+                            ctx.request_repaint_after(Duration::from_millis(850));
                         }
                         message = Some(("已拷贝".to_owned(), true));
                     }
@@ -517,72 +539,158 @@ impl PopBarApp {
     }
 
     fn draw_header(&mut self, ui: &mut Ui, pal: &Palette) {
-        let chrome = egui::Frame::new()
+        let bar = egui::Frame::new()
             .fill(pal.card_bg)
-            .inner_margin(Margin::symmetric(24, 0))
+            .inner_margin(Margin::symmetric(15, 0))
             .show(ui, |ui| {
                 ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 55.0),
+                    Vec2::new(ui.available_width(), 42.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        let (mark, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                        let (mark, _) = ui.allocate_exact_size(Vec2::splat(21.0), Sense::hover());
                         paint_app_mark(ui.painter(), mark);
                         ui.label(main_emphasis("PopBar", 15.0, pal.text));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if main_button(ui, "设置", "⌘,", Some(Glyph::Gear), pal.text, pal)
-                                .clicked()
-                                && self.screenshot.is_none()
-                            {
-                                self.prefs.open = true;
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            for (section, label) in [
+                                (Section::Software, "软件"),
+                                (Section::Appearance, "外观"),
+                                (Section::Trigger, "触发与权限"),
+                                (Section::Extensions, "扩展"),
+                                (Section::Actions, "操作"),
+                            ] {
+                                let selected = self.current_section == section;
+                                let ink = if selected { pal.accent } else { pal.weak };
+                                let font = if selected {
+                                    theme::label_font(13.0)
+                                } else {
+                                    FontId::proportional(13.0)
+                                };
+                                // Reserve the same width for both weights so the other
+                                // destinations never shift as scrollspy changes the selection.
+                                let slot = if section == Section::Trigger {
+                                    80.0
+                                } else {
+                                    46.0
+                                };
+                                let resp = ui.add(
+                                    egui::Button::new(RichText::new(label).font(font).color(ink))
+                                        .min_size(egui::vec2(slot, 27.0))
+                                        .fill(if selected {
+                                            pal.group_bg
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        })
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(7.0),
+                                );
+                                if resp.clicked() {
+                                    self.prefs.pending = Some(section);
+                                }
+                                if selected {
+                                    let r = resp.rect;
+                                    ui.painter().line_segment(
+                                        [
+                                            egui::pos2(r.center().x - 6.0, r.bottom() - 2.0),
+                                            egui::pos2(r.center().x + 6.0, r.bottom() - 2.0),
+                                        ],
+                                        Stroke::new(2.0, pal.accent),
+                                    );
+                                }
                             }
                         });
                     },
                 );
             });
-        let bottom = chrome.response.rect;
         ui.painter().hline(
-            bottom.x_range(),
-            bottom.bottom(),
+            bar.response.rect.x_range(),
+            bar.response.rect.bottom(),
             Stroke::new(1.0, pal.card_stroke),
         );
     }
 
     fn draw_document(&mut self, ui: &mut Ui, pal: &Palette) {
-        egui::Frame::new()
-            .fill(pal.card_bg)
-            .stroke(Stroke::new(1.0, pal.card_stroke))
-            .corner_radius(CornerRadius::same(14))
-            .shadow(egui::epaint::Shadow {
-                offset: [0, 6],
-                blur: 18,
-                spread: 0,
-                color: Color32::from_black_alpha(if pal.dark { 26 } else { 8 }),
-            })
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let has_bar = egui::Frame::new()
-                    .inner_margin(Margin::symmetric(24, 14))
-                    .show(ui, |ui| self.draw_editor(ui, pal))
-                    .inner;
-                self.draw_demo_footer(ui, pal, has_bar);
+        ui.horizontal(|ui| {
+            ui.label(main_emphasis("选区操作", 19.0, pal.text));
+            if self.selection.is_some()
+                && (!self.settings.auto_show && !self.manual_commands || self.dismissed)
+                && ui.small_button("激活命令").clicked()
+            {
+                self.manual_commands = true;
+                self.dismissed = false;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if main_button(ui, "恢复示例", "", Some(Glyph::Restore), pal.weak, pal).clicked()
+                {
+                    self.restore_demo(ui.ctx());
+                }
             });
+        });
+        let field = ui.allocate_space(egui::vec2(ui.available_width(), 62.0)).1;
+        ui.painter().rect_filled(field, 9.0, pal.card_bg);
+        ui.painter().rect_stroke(
+            field,
+            9.0,
+            Stroke::new(1.0, pal.card_stroke),
+            StrokeKind::Inside,
+        );
+        let dragging = ui
+            .scope_builder(
+                UiBuilder::new().max_rect(field.shrink2(egui::vec2(12.0, 7.0))),
+                |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(field.shrink(2.0)));
+                    self.draw_editor(ui, pal)
+                },
+            )
+            .inner;
+        if self.demo_keyboard && ui.memory(|m| m.has_focus(doc_id())) {
+            ui.painter()
+                .rect_stroke(field, 9.0, Stroke::new(1.4, pal.accent), StrokeKind::Inside);
+        }
+        ui.add_space(4.0);
+        let lane = ui
+            .allocate_space(egui::vec2(ui.available_width(), bar::DEMO_TRACK_HEIGHT))
+            .1;
+        self.draw_demo_bar(ui, lane, dragging, pal);
+        if let Some(spelling) = &self.spelling {
+            let start = spelling.selection.start;
+            let end = spelling.selection.end;
+            let clicked = ui
+                .horizontal_wrapped(|ui| {
+                    ui.label("拼写建议");
+                    let mut picked = None;
+                    for guess in &spelling.guesses {
+                        if ui.button(&guess.word).clicked() {
+                            picked = Some(guess.replacement.clone());
+                        }
+                    }
+                    picked
+                })
+                .inner;
+            if let Some(word) = clicked {
+                self.replace_selection(start, end, &word);
+                self.spelling = None;
+            }
+        }
+        let msg = self
+            .demo_feedback
+            .as_ref()
+            .map(|(text, _)| text.as_str())
+            .unwrap_or(if self.selection.is_some() {
+                "可用命令已点亮 · Tab 或方向键选择，回车执行"
+            } else {
+                "选中一段文字，适用的命令就会点亮。"
+            });
+        ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(pal.weak)).truncate())
+            .on_hover_text(msg);
     }
 
     fn draw_editor(&mut self, ui: &mut Ui, pal: &Palette) -> bool {
-        let width = ui.available_width();
-        ui.set_width(width);
-        let track = |ui: &mut Ui| {
-            ui.allocate_exact_size(Vec2::new(width, bar::DEMO_TRACK_HEIGHT), Sense::hover())
-                .0
-        };
-        let above = (!self.settings.popup_under).then(|| track(ui));
-        let height = if ui.ctx().viewport_rect().height() >= 600.0 {
-            96.0
-        } else {
-            84.0
-        };
+        let height = ui.available_height();
         let mut doc_scroll = egui::ScrollArea::vertical()
             .id_salt("popbar-doc-scroll")
+            .animated(false)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .auto_shrink([false, false])
             .max_height(height);
         if std::mem::take(&mut self.demo_scroll_reset) {
@@ -597,11 +705,12 @@ impl PopBarApp {
             ui.visuals_mut().selection.bg_fill = selected;
             egui::TextEdit::multiline(&mut self.document)
                 .id(doc_id())
-                .font(FontId::proportional(24.0))
+                .desired_rows(2)
+                .font(FontId::proportional(16.0))
                 .text_color(pal.text)
                 .hint_text(RichText::new("输入一段文字试试").color(pal.weak))
                 .frame(egui::Frame::NONE)
-                .margin(Margin::symmetric(4, 3))
+                .margin(Margin::ZERO)
                 .desired_width(ui.available_width())
                 .min_size(Vec2::new(0.0, height))
                 .align(Align2::LEFT_TOP)
@@ -643,6 +752,7 @@ impl PopBarApp {
         });
         if !same_selection(self.selection.as_ref(), new_selection.as_ref()) {
             self.dismissed = false;
+            self.manual_commands = false;
             self.spelling = None;
             if new_selection.is_some() {
                 self.demo_feedback = None;
@@ -664,81 +774,8 @@ impl PopBarApp {
                 }
             }
         }
-        let anchor_x = new_selection
-            .as_ref()
-            .and_then(|s| visible_anchor(&s.rects, clip));
-        if self.demo_keyboard && output.response.has_focus() {
-            ui.painter().rect_stroke(
-                scroll.inner_rect,
-                CornerRadius::same(5),
-                Stroke::new(1.0, pal.accent),
-                StrokeKind::Inside,
-            );
-        }
         self.selection = new_selection;
-        let lane = above.unwrap_or_else(|| track(ui));
-        self.draw_demo_bar(
-            ui,
-            lane,
-            anchor_x,
-            output.response.is_pointer_button_down_on(),
-            pal,
-        )
-    }
-
-    fn draw_demo_footer(&mut self, ui: &mut Ui, pal: &Palette, has_bar: bool) {
-        let rect = ui.available_rect_before_wrap();
-        ui.painter().hline(
-            rect.x_range(),
-            rect.top(),
-            Stroke::new(1.0, pal.card_stroke),
-        );
-        egui::Frame::new()
-            .inner_margin(Margin {
-                left: 22,
-                right: 12,
-                top: 1,
-                bottom: 1,
-            })
-            .show(ui, |ui| {
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 44.0),
-                    Layout::right_to_left(Align::Center),
-                    |ui| {
-                        if main_button(ui, "恢复示例", "", Some(Glyph::Restore), pal.weak, pal)
-                            .clicked()
-                            && self.screenshot.is_none()
-                        {
-                            self.restore_demo(ui.ctx());
-                        }
-                        let has_bar = has_bar && !self.dismissed;
-                        let (label, ink) = match &self.demo_feedback {
-                            Some((text, false)) => {
-                                (text.as_str(), status_ink(TriggerBadge::Pending, pal))
-                            }
-                            Some((text, true)) => (text.as_str(), pal.weak),
-                            None if self.spelling.is_some() && has_bar => {
-                                ("选择一个拼写建议。", pal.weak)
-                            }
-                            None if self.selection.is_some() && has_bar => {
-                                ("选择工具条里的一个操作。", pal.weak)
-                            }
-                            None if !self.settings.auto_show => {
-                                ("可在设置中开启自动显示工具条。", pal.weak)
-                            }
-                            None => ("可在这里输入自己的文字。", pal.weak),
-                        };
-                        // Keep the message left-aligned, independently of the trailing button.
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(label).size(14.0).color(ink))
-                                    .truncate(),
-                            )
-                            .on_hover_text(label);
-                        });
-                    },
-                );
-            });
+        output.response.is_pointer_button_down_on()
     }
 
     fn build_bar(&self, text: &str, editable: bool) -> (Vec<ActionKey>, Vec<bar::BarItem>) {
@@ -778,102 +815,46 @@ impl PopBarApp {
     }
 
     fn build_demo_actions(&self, text: &str) -> (Vec<ActionKey>, Vec<bar::BarItem>) {
-        let (keys, items) = self.build_bar(text, true);
-        // The practice surface teaches applicable actions first. Keep the
-        // real cross-app bar's disabled slots and preferred ordering intact.
-        keys.into_iter()
-            .zip(items)
-            .filter(|(_, item)| item.enabled)
+        ActionId::ALL
+            .into_iter()
+            .map(|id| {
+                (
+                    ActionKey::Builtin(id),
+                    bar::BarItem {
+                        title: id.title().into(),
+                        glyph: Glyph::from(id),
+                        enabled: !text.trim().is_empty() && applies(id, text, true),
+                        shortcut: id.shortcut(),
+                    },
+                )
+            })
             .unzip()
     }
 
-    fn draw_demo_bar(
-        &mut self,
-        ui: &mut Ui,
-        lane: Rect,
-        anchor_x: Option<f32>,
-        dragging: bool,
-        pal: &Palette,
-    ) -> bool {
-        let ctx = ui.ctx().clone();
-        let id = ui.scope_id().with("demo-bar");
-        let may_show = !self.prefs.open
-            && !self.dismissed
+    fn draw_demo_bar(&mut self, ui: &mut Ui, lane: Rect, dragging: bool, pal: &Palette) {
+        let text = self.selection.as_ref().map_or("", |s| s.text.as_str());
+        (self.bar_keys, self.bar_items) = self.build_demo_actions(text);
+        let active = (self.settings.auto_show || self.manual_commands)
             && !dragging
-            && anchor_x.is_some()
-            && ui.clip_rect().intersects(lane);
-        let visible = may_show && self.settings.auto_show;
-        if visible {
-            if let Some(selection) = &self.selection {
-                (self.bar_keys, self.bar_items) = self.build_demo_actions(&selection.text);
-                self.demo_anchor_x = anchor_x;
+            && !self.dismissed
+            && !text.is_empty();
+        let copied = (ui.ctx().input(|i| i.time) < self.copied_until)
+            .then(|| ActionId::ALL.iter().position(|i| *i == ActionId::Copy))
+            .flatten();
+        let outcome = bar::show_demo(
+            ui,
+            lane,
+            &self.bar_items,
+            pal,
+            active,
+            Id::unique("home-commands"),
+            copied,
+        );
+        if self.screenshot.is_none() {
+            if let Some(key) = outcome.clicked.and_then(|i| self.bar_keys.get(i).cloned()) {
+                self.perform_action(ui.ctx(), key);
             }
         }
-        let has_spelling = self.spelling.is_some();
-        let show_actions = visible && !has_spelling && !self.bar_items.is_empty();
-        let immediate =
-            mac::reduce_motion() || has_spelling || self.prefs.open || anchor_x.is_none();
-        let anim = ctx.animate_bool_with_time(id, show_actions, if immediate { 0.0 } else { 0.13 });
-        let alpha = if immediate {
-            f32::from(show_actions)
-        } else {
-            anim
-        };
-        if has_spelling && may_show {
-            let Some(spelling) = self.spelling.as_ref() else {
-                return false;
-            };
-            let items: Vec<_> = spelling
-                .guesses
-                .iter()
-                .map(|guess| bar::BarItem {
-                    title: guess.word.clone(),
-                    glyph: Glyph::Spelling,
-                    enabled: true,
-                    shortcut: None,
-                })
-                .collect();
-            let outcome = bar::show_demo(
-                ui,
-                lane,
-                anchor_x.unwrap_or(lane.center().x),
-                &self.settings,
-                &items,
-                pal.dark,
-                1.0,
-                self.screenshot.is_none(),
-                id.with("suggestions"),
-            );
-            if let Some(guess) = outcome
-                .clicked
-                .and_then(|index| spelling.guesses.get(index))
-            {
-                let (start, end) = (spelling.selection.start, spelling.selection.end);
-                let replacement = guess.replacement.clone();
-                self.spelling = None;
-                self.replace_selection(start, end, &replacement);
-                self.dismissed = true;
-            }
-        } else if alpha > 0.004 {
-            let outcome = bar::show_demo(
-                ui,
-                lane,
-                self.demo_anchor_x.unwrap_or(lane.center().x),
-                &self.settings,
-                &self.bar_items,
-                pal.dark,
-                alpha,
-                show_actions && self.screenshot.is_none(),
-                id.with("actions"),
-            );
-            if let Some(key) = outcome
-                .clicked
-                .and_then(|index| self.bar_keys.get(index).cloned())
-            {
-                self.perform_action(&ctx, key);
-            }
-        }
-        (show_actions || has_spelling && may_show) && !self.dismissed
     }
 
     fn update_external_bar(&mut self, ctx: &Context, active_pid: Option<u32>, now: Instant) {
@@ -882,7 +863,9 @@ impl PopBarApp {
             .as_ref()
             .map(|w| w.poll())
             .unwrap_or_default();
-        self.selection_authorized = update.authorized;
+        if self.selection_watch.is_some() {
+            self.selection_authorized = update.authorized;
+        }
         let copied = self.clip_watch.as_ref().and_then(|w| w.poll());
         // Secure input (a password field, or a VM capturing the keyboard) only
         // rules out the Accessibility selection route; an explicit copy is
@@ -1277,67 +1260,6 @@ impl PopBarApp {
         }
     }
 
-    fn draw_cross_app(&mut self, ui: &mut Ui, pal: &Palette, authorized: bool) {
-        ui.label(
-            RichText::new("在其他 App 中使用")
-                .size(14.0)
-                .strong()
-                .color(pal.text),
-        );
-        let copy = clipboard_status(self.settings.external_clipboard);
-        let direct = DirectStatus::new(self.settings.external_selection, authorized);
-        let (badge, hint, action) = direct.presentation();
-        let mut open_copy_settings = false;
-        let mut direct_clicked = false;
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 22.0;
-            ui.columns(2, |columns| {
-                let copy_hint = if copy.0 == TriggerBadge::On {
-                    shortcut_text("按 ", "⌘C", "，无需辅助功能权限", 14.0, pal.weak)
-                } else {
-                    shortcut_text(copy.1, "", "", 14.0, pal.weak)
-                };
-                open_copy_settings = trigger_column(
-                    &mut columns[0],
-                    Glyph::Copy,
-                    "复制触发",
-                    copy.0,
-                    copy_hint,
-                    copy.2,
-                    pal,
-                );
-                let hint = shortcut_text(hint, "", "", 14.0, pal.weak);
-                direct_clicked = trigger_column(
-                    &mut columns[1],
-                    Glyph::TextSelection,
-                    "直接划词",
-                    badge,
-                    hint,
-                    action,
-                    pal,
-                );
-            });
-        });
-
-        if self.screenshot.is_none() && open_copy_settings {
-            self.prefs.tab = prefs::Tab::General;
-            self.prefs.open = true;
-        }
-        if self.screenshot.is_none() && direct_clicked {
-            match direct {
-                DirectStatus::OffNeedsGrant | DirectStatus::OffAuthorized => {
-                    self.settings.external_selection = true;
-                    self.settings.save();
-                    if direct == DirectStatus::OffNeedsGrant {
-                        mac::prompt_accessibility();
-                    }
-                }
-                DirectStatus::OnNeedsGrant => mac::open_accessibility_settings(),
-                DirectStatus::OnAuthorized => {}
-            }
-        }
-    }
-
     fn draw_toast(&mut self, ctx: &Context, pal: &Palette) {
         let Some(toast) = &self.toast else { return };
         let now = ctx.input(|i| i.time);
@@ -1346,18 +1268,14 @@ impl PopBarApp {
             self.toast = None;
             return;
         }
-        let alpha = if age < 0.18 {
-            egui::emath::easing::cubic_out((age / 0.18).clamp(0.0, 1.0))
-        } else if age > 1.9 {
-            egui::emath::easing::cubic_out(((2.5 - age) / 0.6).clamp(0.0, 1.0))
-        } else {
+        let alpha = if mac::reduce_motion() || age < 2.38 {
             1.0
+        } else {
+            crate::anim::cubic_out((2.5 - age) / 0.12)
         };
         if alpha <= 0.01 {
             return;
         }
-        // Rise the last few points while fading in, the way macOS banners do.
-        let rise = (1.0 - alpha) * 6.0;
 
         let font = FontId::proportional(12.0);
         let galley =
@@ -1378,10 +1296,7 @@ impl PopBarApp {
         };
         egui::Area::new(Id::unique("popbar-toast"))
             .order(egui::Order::Tooltip)
-            .fixed_pos(Pos2::new(
-                center.x - size.x / 2.0,
-                center.y - size.y / 2.0 + rise,
-            ))
+            .fixed_pos(Pos2::new(center.x - size.x / 2.0, center.y - size.y / 2.0))
             .interactable(false)
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -1402,13 +1317,21 @@ impl PopBarApp {
                     fade(Color32::WHITE, alpha),
                 );
             });
-        ctx.request_repaint();
+        if age < 2.38 {
+            ctx.request_repaint_after(Duration::from_secs_f32(2.38 - age));
+        } else {
+            ctx.request_repaint();
+        }
     }
 
     fn maybe_screenshot(&mut self, ctx: &Context) {
         let Some(path) = self.screenshot.as_ref().map(|shot| shot.path.clone()) else {
             return;
         };
+        ctx.request_repaint(); // Captures intentionally wait for a settled native frame.
+        if self.frames == 8 {
+            self.prefs.pending = self.screenshot.as_ref().and_then(|s| s.section);
+        }
         if !self.screenshot_requested && self.frames >= 110 {
             self.screenshot_requested = true;
             let ctx_after = ctx.clone();
@@ -1464,7 +1387,7 @@ impl eframe::App for PopBarApp {
             return;
         }
         // Keep the Dock icon away for as long as menu-bar mode is on, even
-        // when a window (or the settings sheet) is open. AppKit only changes
+        // when the home window is open. AppKit only changes
         // the policy when it differs, so this is a cheap property check.
         if self.settings.menu_bar_only {
             let due = match self.status_checked_at {
@@ -1503,7 +1426,7 @@ impl eframe::App for PopBarApp {
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             if self.settings.menu_bar_only {
-                self.prefs.open = false;
+                self.prefs.pending = None;
                 self.menu_window_hidden = true;
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             } else {
@@ -1539,7 +1462,11 @@ impl eframe::App for PopBarApp {
             return;
         }
         let ctx = ui.ctx().clone();
-        configure_style(&ctx);
+        let dark = ctx.theme() == egui::Theme::Dark;
+        if dark != self.styled_dark {
+            configure_style(&ctx);
+            self.styled_dark = dark;
+        }
         let now = ctx.input(|i| i.time);
         self.frames += 1;
 
@@ -1599,97 +1526,116 @@ impl eframe::App for PopBarApp {
         if self.screenshot.is_none()
             && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma))
         {
-            self.prefs.open = !self.prefs.open;
+            self.prefs.pending = Some(Section::Trigger);
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            if self.spelling.take().is_some() {
-                self.dismissed = true;
-            } else if self.prefs.open {
-                self.prefs.open = false;
-            } else if self.selection.is_some() {
-                self.dismissed = true;
-                self.toast = None;
-            }
+            self.spelling = None;
+            self.toast = None;
+            self.dismissed = true;
         }
-
         let pal = theme::main_palette(&ctx);
-        let authorized = self.screenshot.is_none() && selectionwatch::authorized();
-        ui.painter()
-            .rect_filled(ctx.viewport_rect(), CornerRadius::ZERO, pal.window_bg);
-        ui.add_enabled_ui(!self.prefs.open, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            self.draw_header(ui, &pal);
-            egui::ScrollArea::vertical()
-                .id_salt("popbar-page-scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let available = ui.available_width();
-                    let width = (available - 48.0).clamp(1.0, 682.0);
-                    let top = ((ui.available_height() - 384.0) * 0.34).clamp(34.0, 84.0);
-                    ui.add_space(top);
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.add_space((available - width) / 2.0);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(width, 0.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.set_width(width);
-                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 14.0;
-                                    ui.label(main_emphasis("试一下划词", 20.0, pal.text));
-                                    let (divider, _) = ui
-                                        .allocate_exact_size(Vec2::new(1.0, 21.0), Sense::hover());
-                                    ui.painter().vline(
-                                        divider.center().x,
-                                        divider.y_range(),
-                                        Stroke::new(1.0, pal.card_stroke),
-                                    );
-                                    ui.label(
-                                        RichText::new("拖选一段文字，工具条就会出现。")
-                                            .size(14.0)
-                                            .color(pal.weak),
-                                    );
-                                });
-                                ui.add_space(9.0);
-                                self.draw_document(ui, &pal);
-                                ui.add_space(18.0);
-                                self.draw_cross_app(ui, &pal, authorized);
-                            },
-                        );
-                    });
-                    ui.add_space(16.0);
-                });
-        });
-
-        // Settings sheet
-        let previous_mode = self.settings.menu_bar_only;
+        let focused = ctx.input(|i| i.focused);
         if self.screenshot.is_none()
-            && prefs::show(
-                &ctx,
-                &mut self.prefs,
-                &mut self.settings,
-                &self.extensions,
-                &self.action_status,
-                authorized,
-                self.status_item.is_some(),
-            )
+            && self.selection_watch.is_none()
+            && (self.permission_check.is_none()
+                || focused && !self.window_focused
+                || self.current_section == Section::Trigger
+                    && self
+                        .permission_check
+                        .is_some_and(|t| t.elapsed() > Duration::from_secs(2)))
         {
-            let requested = self.settings.menu_bar_only;
-            if requested != previous_mode {
-                self.settings.menu_bar_only = previous_mode;
-                self.apply_display_mode(&ctx, requested);
-            }
-            self.settings.save();
+            self.selection_authorized = selectionwatch::authorized();
+            self.permission_check = Some(Instant::now());
         }
-
+        self.window_focused = focused;
+        let previous_mode = self.settings.menu_bar_only;
+        ui.painter()
+            .rect_filled(ctx.viewport_rect(), 0.0, pal.window_bg);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        self.draw_header(ui, &pal);
+        let viewport = ui.available_rect_before_wrap();
+        let home = egui::ScrollArea::vertical()
+            .id_salt("compact-home")
+            .animated(!mac::reduce_motion())
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(18, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        if self.prefs.pending == Some(Section::Actions) {
+                            ui.scroll_to_rect(
+                                Rect::from_min_size(
+                                    ui.next_widget_position() - egui::vec2(0.0, 10.0),
+                                    Vec2::ZERO,
+                                ),
+                                Some(Align::Min),
+                            );
+                            self.prefs.pending = None;
+                        }
+                        self.draw_document(ui, &pal);
+                        ui.add_space(8.0);
+                        prefs::inline(
+                            ui,
+                            &mut self.prefs,
+                            &mut self.settings,
+                            &self.extensions,
+                            self.selection_authorized,
+                            self.status_item.is_some(),
+                            self.selection.is_some(),
+                            &pal,
+                        )
+                    })
+                    .inner
+            });
+        let response = home.inner;
+        let current = if home.state.clamped_offset().y > 0.0
+            && home.state.clamped_offset().y + home.inner_rect.height() >= home.content_size.y - 2.0
+        {
+            Section::Software
+        } else {
+            response
+                .sections
+                .iter()
+                .rev()
+                .find(|(_, y)| *y <= viewport.top() + 16.0)
+                .map_or(Section::Actions, |(s, _)| *s)
+        };
+        if current != self.current_section {
+            self.current_section = current;
+            ctx.request_repaint();
+        }
+        if self.screenshot.is_none() {
+            if response.changed {
+                let requested = self.settings.menu_bar_only;
+                if requested != previous_mode {
+                    self.settings.menu_bar_only = previous_mode;
+                    self.apply_display_mode(&ctx, requested);
+                }
+                self.settings.save();
+            }
+            if let Some(key) = response.run {
+                self.perform_action(&ctx, key);
+            }
+            if response.add_extension {
+                let status = self.action_status.clone();
+                let wake = ctx.clone();
+                std::thread::spawn(move || {
+                    let result = extensions::pick_and_install();
+                    if let Ok(mut slot) = status.lock() {
+                        *slot = Some(result);
+                    }
+                    wake.request_repaint_of(egui::ViewportId::ROOT);
+                });
+            }
+        }
         self.draw_toast(&ctx, &pal);
 
         self.maybe_screenshot(&ctx);
 
-        // Keep drawing even when the app is not the active application.
-        ctx.request_repaint_after(Duration::from_millis(16));
+        // Watchers, animation deadlines and native input drive subsequent frames.
     }
 }
 
@@ -1751,88 +1697,6 @@ fn same_selection(a: Option<&Selection>, b: Option<&Selection>) -> bool {
     }
 }
 
-fn visible_anchor(rects: &[Rect], clip: Rect) -> Option<f32> {
-    rects
-        .iter()
-        .rev()
-        .map(|rect| rect.intersect(clip))
-        .find(|rect| rect.is_positive())
-        .map(|rect| rect.center().x)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DirectStatus {
-    OffNeedsGrant,
-    OffAuthorized,
-    OnNeedsGrant,
-    OnAuthorized,
-}
-
-impl DirectStatus {
-    fn new(enabled: bool, authorized: bool) -> Self {
-        match (enabled, authorized) {
-            (false, false) => Self::OffNeedsGrant,
-            (false, true) => Self::OffAuthorized,
-            (true, false) => Self::OnNeedsGrant,
-            (true, true) => Self::OnAuthorized,
-        }
-    }
-
-    fn presentation(self) -> TriggerPresentation {
-        match self {
-            Self::OffNeedsGrant => (
-                TriggerBadge::Off,
-                "开启时需要辅助功能权限",
-                Some("授权并开启…"),
-            ),
-            Self::OffAuthorized => (TriggerBadge::Off, "已获得辅助功能权限", Some("开启")),
-            Self::OnNeedsGrant => (
-                TriggerBadge::Pending,
-                "请在系统设置中允许 PopBar",
-                Some("打开系统设置…"),
-            ),
-            Self::OnAuthorized => (TriggerBadge::On, "选中文字即可呼出工具条", None),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TriggerBadge {
-    On,
-    Off,
-    Pending,
-}
-
-impl TriggerBadge {
-    fn label(self) -> &'static str {
-        match self {
-            Self::On => "已开启",
-            Self::Off => "已关闭",
-            Self::Pending => "待授权",
-        }
-    }
-}
-
-type TriggerPresentation = (TriggerBadge, &'static str, Option<&'static str>);
-
-fn clipboard_status(enabled: bool) -> TriggerPresentation {
-    if enabled {
-        (TriggerBadge::On, "按 ⌘C，无需辅助功能权限", None)
-    } else {
-        (TriggerBadge::Off, "可在设置中重新开启", Some("去设置"))
-    }
-}
-
-fn status_ink(badge: TriggerBadge, pal: &Palette) -> Color32 {
-    match (badge, pal.dark) {
-        (TriggerBadge::On, false) => Color32::from_rgb(27, 96, 74),
-        (TriggerBadge::On, true) => Color32::from_rgb(145, 220, 190),
-        (TriggerBadge::Pending, false) => Color32::from_rgb(130, 68, 10),
-        (TriggerBadge::Pending, true) => Color32::from_rgb(248, 192, 126),
-        (TriggerBadge::Off, _) => pal.weak,
-    }
-}
-
 fn main_emphasis(label: &str, size: f32, color: Color32) -> RichText {
     RichText::new(label)
         .font(theme::main_emphasis_font(size))
@@ -1874,14 +1738,24 @@ fn main_button(
         .painter()
         .layout_job(shortcut_text(&prefix, shortcut, "", 13.0, ink));
     let icon_space = if glyph.is_some() { 22.0 } else { 0.0 };
-    let size = Vec2::new((galley.size().x + icon_space + 16.0).max(44.0), 44.0);
+    let size = Vec2::new((galley.size().x + icon_space + 16.0).max(44.0), 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     let paint_rect = rect.shrink2(Vec2::new(0.0, 4.0));
+    if !shortcut.is_empty() {
+        ui.painter()
+            .rect_filled(paint_rect, CornerRadius::same(8), pal.card_bg);
+        ui.painter().rect_stroke(
+            paint_rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0, pal.card_stroke),
+            StrokeKind::Inside,
+        );
+    }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui.painter()
-            .rect_filled(paint_rect, CornerRadius::same(7), pal.hover_bg);
+            .rect_filled(paint_rect, CornerRadius::same(8), pal.hover_bg);
     }
     if resp.has_focus() {
         ui.painter().rect_stroke(
@@ -1900,59 +1774,6 @@ fn main_button(
     let pos = Pos2::new(left + icon_space, rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(pos, galley, ink);
     resp
-}
-
-fn trigger_column(
-    ui: &mut Ui,
-    glyph: Glyph,
-    title: &str,
-    badge: TriggerBadge,
-    hint: egui::text::LayoutJob,
-    action: Option<&str>,
-    pal: &Palette,
-) -> bool {
-    let rect = ui.available_rect_before_wrap();
-    ui.painter().hline(
-        rect.x_range(),
-        rect.top(),
-        Stroke::new(1.0, pal.card_stroke),
-    );
-    ui.add_space(10.0);
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        let (tile, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
-        ui.painter().rect_stroke(
-            tile,
-            CornerRadius::same(8),
-            Stroke::new(1.0, pal.card_stroke),
-            StrokeKind::Inside,
-        );
-        paint_glyph(ui.painter(), tile.shrink(7.0), glyph, pal.accent);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.horizontal(|ui| {
-                ui.label(main_emphasis(title, 14.0, pal.text));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    egui::Frame::new()
-                        .stroke(Stroke::new(1.0, pal.card_stroke))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(7, 3))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(badge.label())
-                                    .size(12.0)
-                                    .strong()
-                                    .color(status_ink(badge, pal)),
-                            );
-                        });
-                });
-            });
-            ui.label(hint);
-            action.is_some_and(|label| main_button(ui, label, "", None, pal.accent, pal).clicked())
-        })
-        .inner
-    })
-    .inner
 }
 
 fn configure_style(ctx: &Context) {
@@ -2008,10 +1829,7 @@ fn open_argv(args: &[&str]) -> Result<(), String> {
 }
 #[cfg(test)]
 mod tests {
-    use super::{
-        applies, clipboard_status, float_window_pos, visible_anchor, ActionId, DirectStatus,
-        TriggerBadge,
-    };
+    use super::{applies, float_window_pos, ActionId};
     use egui::{pos2, vec2, Pos2, Rect};
 
     #[test]
@@ -2028,6 +1846,8 @@ mod tests {
             Some(Screenshot {
                 path: Default::default(),
                 select_text: false,
+                select_link: false,
+                section: None,
             }),
         );
         // Skip native setup and watchers; run the actual interactive UI.
@@ -2061,17 +1881,14 @@ mod tests {
             super::SAMPLE_SELECTION
         );
         assert!(ctx.memory(|mem| mem.has_focus(doc_id())));
-        assert!(!app.bar_items.is_empty());
-        assert!(app.bar_items.iter().all(|item| item.enabled));
-        assert!(!app
-            .bar_keys
-            .contains(&super::ActionKey::Builtin(ActionId::OpenLink)));
-        let (url_keys, url_items) = app.build_demo_actions("https://example.com");
-        let link = url_keys
+        assert_eq!(app.bar_items.len(), 9);
+        let link = ActionId::ALL
             .iter()
-            .position(|key| *key == super::ActionKey::Builtin(ActionId::OpenLink))
+            .position(|id| *id == ActionId::OpenLink)
             .unwrap();
-        assert_eq!(url_items[link].title, ActionId::OpenLink.title());
+        assert!(!app.bar_items[link].enabled);
+        let (_, url_items) = app.build_demo_actions("https://example.com");
+        assert!(url_items[link].enabled && url_items[0].enabled);
         let (external_keys, external_items) = app.build_bar(super::SAMPLE_SELECTION, false);
         let external_link = external_keys
             .iter()
@@ -2087,56 +1904,63 @@ mod tests {
         run(&mut app, Some(Key::Escape), Modifiers::NONE);
         assert!(app.dismissed);
         run(&mut app, Some(Key::Comma), Modifiers::COMMAND);
-        assert!(app.prefs.open);
-        run(&mut app, Some(Key::Escape), Modifiers::NONE);
-        assert!(!app.prefs.open);
+        // Shortcut requests an in-page anchor; no modal intercepts Tab/Escape.
+        assert!(app.prefs.pending.is_none());
+        assert_eq!(
+            app.build_demo_actions("")
+                .1
+                .iter()
+                .filter(|i| i.enabled)
+                .count(),
+            0
+        );
     }
 
     #[test]
-    fn trigger_statuses_distinguish_setting_from_permission() {
-        for (enabled, authorized, state, action) in [
-            (
-                false,
-                false,
-                DirectStatus::OffNeedsGrant,
-                Some("授权并开启…"),
-            ),
-            (false, true, DirectStatus::OffAuthorized, Some("开启")),
-            (
-                true,
-                false,
-                DirectStatus::OnNeedsGrant,
-                Some("打开系统设置…"),
-            ),
-            (true, true, DirectStatus::OnAuthorized, None),
+    fn compact_home_anchor_tracks_every_section_at_minimum_width() {
+        use super::{PopBarApp, Screenshot, Section, Settings};
+        use eframe::App as _;
+        use egui::{Context, RawInput};
+        let ctx = Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = PopBarApp::new(
+            &cc,
+            Settings::default(),
+            Some(Screenshot {
+                path: Default::default(),
+                select_text: false,
+                select_link: false,
+                section: None,
+            }),
+        );
+        app.screenshot_requested = true;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut n = 0;
+        let mut settle = |app: &mut PopBarApp| {
+            for _ in 0..70 {
+                n += 1;
+                let input = RawInput {
+                    time: Some(n as f64 / 60.0),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(560.0, 360.0))),
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| app.ui(ui, &mut frame))
+                    .textures_delta
+                    .clear();
+            }
+        };
+        settle(&mut app);
+        for section in [
+            Section::Extensions,
+            Section::Trigger,
+            Section::Appearance,
+            Section::Software,
+            Section::Actions,
         ] {
-            assert_eq!(DirectStatus::new(enabled, authorized), state);
-            let (badge, _, control) = state.presentation();
-            assert_eq!(control, action);
-            let expected = match (enabled, authorized) {
-                (false, _) => TriggerBadge::Off,
-                (true, false) => TriggerBadge::Pending,
-                (true, true) => TriggerBadge::On,
-            };
-            assert_eq!(badge, expected);
+            app.prefs.pending = Some(section);
+            settle(&mut app);
+            assert_eq!(app.current_section, section);
         }
-        assert_eq!(clipboard_status(true).0, TriggerBadge::On);
-        assert!(clipboard_status(true).1.contains("无需辅助功能权限"));
-        assert_eq!(clipboard_status(true).2, None);
-        assert_eq!(clipboard_status(false).0, TriggerBadge::Off);
-        assert_eq!(clipboard_status(false).2, Some("去设置"));
-    }
-
-    #[test]
-    fn selection_anchor_follows_only_the_last_visible_part() {
-        let clip = Rect::from_min_max(pos2(20.0, 10.0), pos2(90.0, 50.0));
-        let rows = [
-            Rect::from_min_max(pos2(25.0, 15.0), pos2(55.0, 25.0)),
-            Rect::from_min_max(pos2(60.0, 45.0), pos2(110.0, 55.0)),
-            Rect::from_min_max(pos2(54.0, 59.0), pos2(60.0, 66.0)),
-        ];
-        assert_eq!(visible_anchor(&rows, clip), Some(75.0));
-        assert_eq!(visible_anchor(&rows[2..], clip), None);
     }
 
     fn screen() -> Rect {

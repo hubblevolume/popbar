@@ -7,10 +7,8 @@ pub struct Palette {
     pub card_bg: Color32,
     pub card_stroke: Color32,
     pub group_bg: Color32,
-    pub group_stroke: Color32,
     pub text: Color32,
     pub weak: Color32,
-    pub faint: Color32,
     pub accent: Color32,
     pub control_bg: Color32,
     pub control_stroke: Color32,
@@ -27,10 +25,8 @@ pub fn palette(ctx: &Context) -> Palette {
             card_bg: Color32::from_rgb(44, 44, 46),
             card_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
             group_bg: Color32::from_rgb(38, 38, 40),
-            group_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 14),
             text: Color32::from_rgb(245, 245, 247),
             weak: Color32::from_rgb(152, 152, 157),
-            faint: Color32::from_rgb(110, 110, 115),
             accent: Color32::from_rgb(10, 132, 255),
             control_bg: Color32::from_rgb(58, 58, 60),
             control_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
@@ -44,10 +40,8 @@ pub fn palette(ctx: &Context) -> Palette {
             card_bg: Color32::from_rgb(252, 252, 253),
             card_stroke: Color32::from_rgba_unmultiplied(0, 0, 0, 26),
             group_bg: Color32::from_rgb(248, 248, 250),
-            group_stroke: Color32::from_rgba_unmultiplied(0, 0, 0, 20),
             text: Color32::from_rgb(29, 29, 31),
             weak: Color32::from_rgb(120, 120, 128),
-            faint: Color32::from_rgb(160, 160, 168),
             accent: Color32::from_rgb(0, 122, 255),
             control_bg: Color32::from_rgb(234, 234, 237),
             control_stroke: Color32::from_rgba_unmultiplied(0, 0, 0, 16),
@@ -57,24 +51,28 @@ pub fn palette(ctx: &Context) -> Palette {
     }
 }
 
-/// The demo window has its own palette; preferences retain the original chrome.
+/// Shared palette for the editor, category navigation, and inline preferences.
 pub fn main_palette(ctx: &Context) -> Palette {
     let mut pal = palette(ctx);
     let rgb = |r, g, b| Color32::from_rgb(r, g, b);
     if pal.dark {
-        pal.window_bg = rgb(27, 36, 48);
-        pal.card_bg = rgb(35, 44, 57);
-        pal.card_stroke = rgb(54, 65, 81);
-        pal.text = rgb(236, 241, 248);
-        pal.weak = rgb(180, 192, 207);
-        pal.accent = rgb(156, 199, 255);
-        pal.hover_bg = rgb(48, 61, 77);
+        pal.window_bg = rgb(24, 26, 30);
+        pal.card_bg = rgb(37, 41, 50);
+        pal.card_stroke = rgb(57, 64, 77);
+        pal.group_bg = rgb(30, 33, 40);
+        pal.control_bg = rgb(35, 39, 47);
+        pal.text = rgb(240, 243, 248);
+        pal.weak = rgb(180, 189, 203);
+        pal.accent = rgb(152, 194, 252);
+        pal.hover_bg = rgb(53, 62, 76);
     } else {
-        pal.window_bg = rgb(243, 246, 250);
-        pal.card_bg = rgb(253, 254, 255);
-        pal.card_stroke = rgb(214, 223, 235);
-        pal.text = rgb(26, 35, 49);
-        pal.weak = rgb(67, 80, 99);
+        pal.window_bg = rgb(240, 241, 243);
+        pal.card_bg = rgb(253, 253, 254);
+        pal.card_stroke = rgb(211, 218, 228);
+        pal.group_bg = rgb(239, 242, 247);
+        pal.control_bg = rgb(246, 247, 249);
+        pal.text = rgb(31, 38, 51);
+        pal.weak = rgb(70, 82, 101);
         pal.accent = rgb(24, 87, 167);
         pal.hover_bg = rgb(233, 238, 246);
     }
@@ -83,6 +81,11 @@ pub fn main_palette(ctx: &Context) -> Palette {
 
 const KEYCAP: &str = "Keycap";
 const MAIN_EMPHASIS: &str = "PopBar Main Emphasis";
+const LABEL: &str = "PopBar Label";
+
+pub fn label_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(LABEL.into()))
+}
 
 pub fn main_emphasis_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(MAIN_EMPHASIS.into()))
@@ -102,7 +105,6 @@ fn pingfang_path() -> Option<std::path::PathBuf> {
     for candidate in [
         "/System/Library/Fonts/PingFang.ttc",
         "/System/Library/Fonts/Supplemental/PingFang.ttc",
-        "/System/Library/AssetsV2/com_apple_MobileAsset_Font8/86ba2c91f017a3749571a82f2c6d890ac7ffb2fb.asset/AssetData/PingFang.ttc",
     ] {
         let path = std::path::Path::new(candidate);
         if path.is_file() {
@@ -144,100 +146,115 @@ fn pingfang_path() -> Option<std::path::PathBuf> {
     None
 }
 
-/// System sans-serif faces for Simplified Chinese and shortcut symbols.
-pub fn install_fonts(ctx: &Context) {
-    let mut fonts = FontDefinitions::default();
+/// System-provided collections vary between macOS versions. Never assume a
+/// region or weight from its numeric position (the first face can be HK/TC).
+fn face_index(bytes: &[u8], postscript: &str) -> Option<u32> {
+    (0..ttf_parser::fonts_in_collection(bytes).unwrap_or(1)).find(|&index| {
+        ttf_parser::Face::parse(bytes, index).is_ok_and(|face| {
+            face.names().into_iter().any(|n| {
+                n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME
+                    && (n.name == postscript.as_bytes()
+                        || n.to_string().as_deref() == Some(postscript))
+            })
+        })
+    })
+}
 
-    let mut add = |name: &str, path: &str, index: u32| -> bool {
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                let mut data = FontData::from_owned(bytes);
-                data.index = index;
-                fonts
-                    .font_data
-                    .insert(name.to_owned(), std::sync::Arc::new(data));
-                true
-            }
-            Err(_) => false,
-        }
+/// Share one immutable blob across weights; never ship system font bytes.
+fn add_collection(fonts: &mut FontDefinitions, path: &std::path::Path, names: &[(&str, &str)]) {
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
     };
-
-    let pingfang = pingfang_path()
-        .and_then(|path| path.to_str().map(str::to_owned))
-        .is_some_and(|path| add("pingfang", &path, 3));
-    let sf = add("sf-pro", "/System/Library/Fonts/SFNS.ttf", 0);
-    let avenir = add("avenir", "/System/Library/Fonts/Avenir Next.ttc", 7);
-    let cjk = add(
-        "hiragino-gb",
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        0,
-    );
-    let unicode = add("arial-unicode", "/Library/Fonts/Arial Unicode.ttf", 0);
-
-    if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
-        // One face must supply both Latin and Chinese for their baselines to
-        // agree. PingFang does that; if it is unavailable, Hiragino Sans GB
-        // (which also carries Latin) becomes the first face instead.
-        let mut order: Vec<&str> = Vec::new();
-        if pingfang {
-            order.push("pingfang");
-        } else if cjk {
-            order.push("hiragino-gb");
-        }
-        if sf {
-            order.push("sf-pro");
-        }
-        if avenir {
-            order.push("avenir");
-        }
-        if cjk && pingfang {
-            order.push("hiragino-gb");
-        }
-        if unicode {
-            order.push("arial-unicode");
-        }
-        for (index, name) in order.into_iter().enumerate() {
-            list.insert(index, name.to_owned());
-        }
-    }
-    if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
-        let mut at = 0;
-        if cjk {
-            list.insert(at, "hiragino-gb".to_owned());
-            at += 1;
-        }
-        if unicode {
-            list.insert(at, "arial-unicode".to_owned());
-        }
-    }
-
-    let proportional = fonts.families[&FontFamily::Proportional].clone();
-    let mut keycap: Vec<String> = Vec::new();
-    if sf {
-        keycap.push("sf-pro".to_owned());
-    }
-    keycap.extend(proportional.iter().cloned());
-    fonts
-        .families
-        .insert(FontFamily::Name(KEYCAP.into()), keycap);
-
-    let mut emphasis = proportional;
-    if let Some(regular) = fonts.font_data.get("pingfang") {
-        let bytes = regular.bytes();
-        // Four regional faces per weight in this collection: SC regular is 3,
-        // SC semibold is 11. Other system layouts keep the regular fallback.
-        if bytes.starts_with(b"ttcf") && bytes.get(8..12) == Some(&24u32.to_be_bytes()) {
-            let face = FontData::from_blob(regular.font.clone(), 11);
+    let blob = FontData::from_owned(bytes);
+    for &(key, ps) in names {
+        if let Some(index) = face_index(blob.bytes(), ps) {
+            let data = FontData::from_blob(blob.font.clone(), index);
             fonts
                 .font_data
-                .insert("pingfang-semibold".into(), std::sync::Arc::new(face));
-            emphasis.insert(0, "pingfang-semibold".into());
+                .insert(key.into(), std::sync::Arc::new(data));
+        }
+    }
+}
+
+fn system_fonts() -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+    if let Some(path) = pingfang_path() {
+        add_collection(
+            &mut fonts,
+            &path,
+            &[
+                ("pf-regular", "PingFangSC-Regular"),
+                ("pf-medium", "PingFangSC-Medium"),
+                ("pf-semibold", "PingFangSC-Semibold"),
+            ],
+        );
+    }
+    add_collection(
+        &mut fonts,
+        "/System/Library/Fonts/Hiragino Sans GB.ttc".as_ref(),
+        &[
+            ("gb-regular", "HiraginoSansGB-W3"),
+            ("gb-bold", "HiraginoSansGB-W6"),
+        ],
+    );
+    for (key, path) in [
+        ("sf-pro", "/System/Library/Fonts/SFNS.ttf"),
+        ("arial-unicode", "/Library/Fonts/Arial Unicode.ttf"),
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert(key.into(), std::sync::Arc::new(FontData::from_owned(bytes)));
+        }
+    }
+    let fallback = fonts.families[&FontFamily::Proportional].clone();
+    let stack = |first: &[&str]| -> Vec<String> {
+        first
+            .iter()
+            .filter(|k| fonts.font_data.contains_key(**k))
+            .map(|k| k.to_string())
+            .chain(fallback.iter().cloned())
+            .collect()
+    };
+    let body = stack(&["pf-regular", "gb-regular", "sf-pro", "arial-unicode"]);
+    // Prefer the same family's regular over switching to a different family
+    // just for medium. Headings can fall back to a genuine Hiragino W6.
+    let label = stack(&[
+        "pf-medium",
+        "pf-regular",
+        "gb-regular",
+        "sf-pro",
+        "arial-unicode",
+    ]);
+    let heading = stack(&[
+        "pf-semibold",
+        "pf-medium",
+        "pf-regular",
+        "gb-bold",
+        "gb-regular",
+        "sf-pro",
+        "arial-unicode",
+    ]);
+    let keycaps = stack(&["sf-pro", "pf-regular", "gb-regular", "arial-unicode"]);
+    fonts.families.insert(FontFamily::Proportional, body);
+    for (name, family) in [(LABEL, label), (MAIN_EMPHASIS, heading), (KEYCAP, keycaps)] {
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
+    for key in ["pf-regular", "gb-regular", "arial-unicode"] {
+        if fonts.font_data.contains_key(key) {
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .push(key.into());
         }
     }
     fonts
-        .families
-        .insert(FontFamily::Name(MAIN_EMPHASIS.into()), emphasis);
-    ctx.set_fonts(fonts);
+}
+
+pub fn install_fonts(ctx: &Context) {
+    static BASE: std::sync::OnceLock<FontDefinitions> = std::sync::OnceLock::new();
+    ctx.set_fonts(BASE.get_or_init(system_fonts).clone());
 }
 
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -254,4 +271,32 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 pub fn fade(c: Color32, alpha: f32) -> Color32 {
     let a = (c.a() as f32 * alpha).clamp(0.0, 255.0) as u8;
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semantic_fonts_resolve_and_weight_names_match_installed_faces() {
+        let fonts = system_fonts();
+        for name in [LABEL, MAIN_EMPHASIS, KEYCAP] {
+            let family = &fonts.families[&FontFamily::Name(name.into())];
+            assert!(!family.is_empty() && family.iter().all(|k| fonts.font_data.contains_key(k)));
+        }
+        assert_eq!(face_index(b"not a font", "PingFangSC-Regular"), None);
+        if let Some(path) = pingfang_path() {
+            let bytes = std::fs::read(path).unwrap();
+            for (key, ps) in [
+                ("pf-regular", "PingFangSC-Regular"),
+                ("pf-medium", "PingFangSC-Medium"),
+                ("pf-semibold", "PingFangSC-Semibold"),
+            ] {
+                assert_eq!(
+                    fonts.font_data.get(key).map(|f| f.index),
+                    face_index(&bytes, ps)
+                );
+            }
+        }
+    }
 }

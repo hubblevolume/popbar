@@ -47,13 +47,8 @@ pub fn home() -> Option<PathBuf> {
 /// folders the original app uses.
 pub fn search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    dirs.extend(install_dir());
     if let Some(home) = home() {
-        dirs.push(
-            home.join("Library")
-                .join("Application Support")
-                .join("PopBar")
-                .join("Extensions"),
-        );
         dirs.push(
             home.join("Library")
                 .join("Application Support")
@@ -68,13 +63,7 @@ pub fn search_dirs() -> Vec<PathBuf> {
 }
 
 pub fn install_dir() -> Option<PathBuf> {
-    Some(
-        home()?
-            .join("Library")
-            .join("Application Support")
-            .join("PopBar")
-            .join("Extensions"),
-    )
+    Some(crate::model::support_dir()?.join("Extensions"))
 }
 
 pub fn discover() -> Vec<Extension> {

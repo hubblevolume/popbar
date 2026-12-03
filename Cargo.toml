@@ -1,6 +1,6 @@
 [package]
 name = "popbar"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2021"
 description = "A lightweight macOS selection toolbar, built with Rust and egui"
 license = "MIT"
@@ -9,9 +9,14 @@ repository = "https://github.com/hubblevolume/popbar"
 keywords = ["macos", "clipboard", "selection", "selection-toolbar", "egui"]
 categories = ["gui"]
 
+[features]
+preview-b = []
+
 [dependencies]
 eframe = "0.37"
 egui = "0.37"
+# Already in Cargo.lock via ab_glyph. Look up system TTC faces by PostScript name.
+ttf-parser = "0.25"
 image = { version = "0.25", default-features = false, features = ["png"] }
 arboard = { version = "3", default-features = false }
 core-foundation = "0.9.4"

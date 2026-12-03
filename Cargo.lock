@@ -2517,7 +2517,7 @@ dependencies = [
 
 [[package]]
 name = "popbar"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "arboard",
  "core-foundation",
@@ -2526,6 +2526,7 @@ dependencies = [
  "image",
  "serde",
  "serde_json",
+ "ttf-parser",
  "winit",
 ]
 

@@ -184,14 +184,26 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn fresh() -> Self {
+        if crate::PREVIEW_BUILD {
+            Self {
+                external_clipboard: false,
+                auto_update: false,
+                ..Self::default()
+            }
+        } else {
+            Self::default()
+        }
+    }
+
     pub fn load() -> Self {
         let Some(path) = settings_path() else {
-            return Self::default();
+            return Self::fresh();
         };
         let Ok(text) = std::fs::read_to_string(path) else {
-            return Self::default();
+            return Self::fresh();
         };
-        let mut settings: Self = serde_json::from_str(&text).unwrap_or_default();
+        let mut settings: Self = serde_json::from_str(&text).unwrap_or_else(|_| Self::fresh());
         settings.sanitize();
         settings
     }
@@ -289,15 +301,18 @@ impl Settings {
     }
 }
 
-fn settings_path() -> Option<PathBuf> {
+pub fn support_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(
         PathBuf::from(home)
             .join("Library")
             .join("Application Support")
-            .join("PopBar")
-            .join("settings.json"),
+            .join(crate::APP_TITLE),
     )
+}
+
+fn settings_path() -> Option<PathBuf> {
+    Some(support_dir()?.join("settings.json"))
 }
 
 // ---------------------------------------------------------------------------

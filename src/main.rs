@@ -16,12 +16,21 @@ mod word;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+const PREVIEW_BUILD: bool = cfg!(feature = "preview-b");
+const APP_TITLE: &str = if PREVIEW_BUILD {
+    "PopBar Compact Preview"
+} else {
+    "PopBar"
+};
+
 fn main() -> eframe::Result<()> {
     let mut screenshot: Option<PathBuf> = None;
     let mut iconset: Option<PathBuf> = None;
     let mut shot_theme = None;
     let mut shot_small = false;
     let mut shot_empty = false;
+    let mut shot_link = false;
+    let mut shot_section = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--screenshot" {
@@ -36,6 +45,19 @@ fn main() -> eframe::Result<()> {
             shot_small = true;
         } else if arg == "--screenshot-empty" {
             shot_empty = true;
+        } else if arg == "--screenshot-link" {
+            shot_link = true;
+        } else if arg == "--screenshot-settings" {
+            shot_section = Some(prefs::Section::Appearance);
+        } else if let Some(rest) = arg.strip_prefix("--screenshot-section=") {
+            shot_section = match rest {
+                "actions" => Some(prefs::Section::Actions),
+                "extensions" => Some(prefs::Section::Extensions),
+                "trigger" => Some(prefs::Section::Trigger),
+                "appearance" => Some(prefs::Section::Appearance),
+                "software" => Some(prefs::Section::Software),
+                _ => None,
+            };
         } else if arg == "--export-iconset" {
             iconset = args.next().map(PathBuf::from);
         } else if let Some(rest) = arg.strip_prefix("--export-iconset=") {
@@ -61,12 +83,14 @@ fn main() -> eframe::Result<()> {
     let screenshot = screenshot.map(|path| app::Screenshot {
         path,
         select_text: !shot_empty,
+        select_link: shot_link,
+        section: shot_section,
     });
     let capturing = screenshot.is_some();
-    let normal_size = [980.0, 640.0];
-    let min_size = [760.0, 540.0];
+    let normal_size = [640.0, 400.0];
+    let min_size = [560.0, 360.0];
     let viewport = egui::ViewportBuilder::default()
-        .with_title("PopBar")
+        .with_title(APP_TITLE)
         .with_inner_size(if capturing && shot_small {
             min_size
         } else {
@@ -80,7 +104,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     let settings = if capturing {
-        model::Settings::default()
+        model::Settings::fresh()
     } else {
         model::Settings::load()
     };
@@ -96,7 +120,7 @@ fn main() -> eframe::Result<()> {
     }));
 
     eframe::run_native(
-        "PopBar",
+        APP_TITLE,
         options,
         Box::new(move |cc| {
             if capturing {
