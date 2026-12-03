@@ -257,65 +257,19 @@ fn paint_contents(
 pub const DEMO_TRACK_HEIGHT: f32 = 108.0;
 const COLS: usize = 3;
 const CELLS: usize = COLS * COLS;
-const HOVER_SECONDS: f64 = 0.090;
-const LINE_SECONDS: f64 = 0.140;
 
-fn slot(index: usize) -> Vec2 {
-    Vec2::new((index % COLS) as f32, (index / COLS) as f32)
-}
-
-/// Fractional slots are paint-only. Hit rectangles always use integer slots.
-fn cell_rect(track: Rect, slot: Vec2) -> Rect {
+fn cell_rect(track: Rect, index: usize) -> Rect {
+    let slot = Vec2::new((index % COLS) as f32, (index / COLS) as f32);
     let gap = Vec2::new(7.0, 5.0);
     let inset = Vec2::new(0.0, 2.0);
     let size = ((track.size() - 2.0 * inset - 2.0 * gap) / COLS as f32).max(Vec2::ZERO);
     Rect::from_min_size(track.min + inset + slot * (size + gap), size)
 }
 
-#[derive(Clone, Default)]
-struct GridMotion {
-    target: Option<usize>,
-    from: Vec2,
-    moved_at: f64,
-    active: bool,
-    line_at: Option<f64>,
-}
-
-impl GridMotion {
-    fn position(&self, now: f64) -> Option<(Vec2, bool)> {
-        let to = slot(self.target?);
-        let t = ((now - self.moved_at) / HOVER_SECONDS).clamp(0.0, 1.0) as f32;
-        if t >= 1.0 || self.from == to {
-            Some((to, false))
-        } else {
-            Some((
-                self.from + (to - self.from) * crate::anim::cubic_out(t),
-                true,
-            ))
-        }
-    }
-
-    fn update(&mut self, hover: Option<usize>, active: bool, now: f64, reduced: bool) {
-        if hover != self.target || reduced {
-            // Start from the sampled in-flight position, never from last frame's
-            // destination. Slot coordinates survive scrolling and resizing.
-            self.from = self
-                .position(now)
-                .filter(|_| !reduced)
-                .map(|p| p.0)
-                .or_else(|| hover.map(slot))
-                .unwrap_or_default();
-            self.target = hover;
-            self.moved_at = now;
-        }
-        if active && !self.active && !reduced {
-            self.line_at = Some(now);
-        }
-        if reduced || !active || self.line_at.is_some_and(|at| now - at >= LINE_SECONDS) {
-            self.line_at = None;
-        }
-        self.active = active;
-    }
+// Animate only opacity, independently for each fixed hit rectangle. Zero
+// duration also synchronizes egui's cached value when Reduce Motion changes.
+fn hover_opacity(ctx: &Context, id: Id, hovered: bool, instant: bool) -> f32 {
+    ctx.animate_bool_with_time(id, hovered, if instant { 0.0 } else { 0.090 })
 }
 
 fn navigate(ui: &Ui, items: &[BarItem], id: Id) {
@@ -361,7 +315,7 @@ pub fn show_demo(
     let items = &items[..items.len().min(CELLS)];
     let interactive = active && ui.is_enabled();
     let reduced = crate::mac::reduce_motion();
-    let (now, pointer) = ui.input(|i| (i.time, i.pointer.hover_pos()));
+    let pointer = ui.input(|i| i.pointer.hover_pos());
     let painter = ui.painter().with_clip_rect(track);
     let clip = painter.clip_rect();
     if interactive {
@@ -369,11 +323,8 @@ pub fn show_demo(
     }
 
     let mut result = BarResponse::default();
-    let mut hover = None;
-    let mut focus = None;
-    let mut pressed = false;
     for (index, item) in items.iter().enumerate() {
-        let button = cell_rect(track, slot(index));
+        let button = cell_rect(track, index);
         let ready = interactive && item.enabled;
         // Register even completely clipped buttons for Tab traversal. egui keeps
         // the full response.rect for scrolling, but clips response.interact_rect.
@@ -387,11 +338,9 @@ pub fn show_demo(
             },
         );
         response.widget_info(|| WidgetInfo::labeled(Role::Button, ready, &item.title));
-        if ready && response.has_focus() {
-            focus = Some(index);
-            if response.gained_focus() && !clip.contains_rect(button) {
-                response.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
-            }
+        let focused = ready && response.has_focus();
+        if focused && response.gained_focus() && !clip.contains_rect(button) {
+            response.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
         }
         let hit = button.intersect(clip);
         // egui's hit slop/previous-frame hit test must not reach into a sibling
@@ -405,108 +354,76 @@ pub fn show_demo(
         {
             result.clicked = Some(index);
         }
-        if response.hovered() && pointer.is_some_and(|pos| hit.contains(pos)) {
-            if ready {
-                hover = Some(index);
-                pressed = response.is_pointer_button_down_on();
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if let Some(shortcut) = item.shortcut.filter(|_| ready) {
+        if !hit.is_positive() {
+            continue;
+        }
+        let painter = painter.with_clip_rect(button);
+        let hovered = ready && response.hovered() && pointer.is_some_and(|pos| hit.contains(pos));
+        let pressed = hovered && response.is_pointer_button_down_on();
+        let opacity = hover_opacity(
+            ui.ctx(),
+            id.with((index, "tint")),
+            hovered,
+            reduced || pressed || !ready,
+        );
+        if opacity > 0.0 {
+            let tint = if pressed {
+                mix(pal.hover_bg, pal.accent, 0.16)
+            } else {
+                pal.hover_bg
+            };
+            painter.rect_filled(button, 7, fade(tint, opacity));
+        }
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            if let Some(shortcut) = item.shortcut {
                 response.on_hover_text(shortcut);
             }
         }
-        if hit.is_positive() {
-            painter.rect(
-                button,
-                7,
-                if ready {
-                    pal.control_bg
-                } else {
-                    mix(pal.control_bg, pal.card_bg, 0.45)
-                },
-                Stroke::new(0.7, pal.card_stroke),
-                StrokeKind::Inside,
-            );
-        }
-    }
-
-    let (highlight, pulse_age) = ui.data_mut(|data| {
-        let motion = data.get_temp_mut_or_default::<GridMotion>(id.with("motion"));
-        motion.update(hover, interactive, now, reduced);
-        (
-            motion.position(now),
-            motion.line_at.map(|at| ((now - at) / LINE_SECONDS) as f32),
-        )
-    });
-    if let Some((position, moving)) = highlight {
-        let highlight = cell_rect(track, position);
-        painter.rect(
-            highlight,
-            7,
-            mix(pal.hover_bg, pal.accent, if pressed { 0.20 } else { 0.09 }),
-            Stroke::new(1.0, mix(pal.card_stroke, pal.accent, 0.36)),
-            StrokeKind::Inside,
-        );
-        if moving && clip.intersects(track) {
-            ui.ctx().request_repaint();
-        }
-    }
-    if let Some(t) = pulse_age {
-        let y = track.top() + 0.75;
-        let rail = Rect::from_min_max(
-            Pos2::new(track.left(), y - 0.6),
-            Pos2::new(track.right(), y + 0.6),
-        );
-        if clip.intersects(rail) {
-            painter.hline(
-                track.x_range(),
-                y,
-                Stroke::new(1.2, fade(pal.accent, (1.0 - t) * 0.75)),
-            );
-            ui.ctx().request_repaint();
-        }
-    }
-
-    for (index, item) in items.iter().enumerate() {
-        let cell = cell_rect(track, slot(index));
-        if !cell.intersect(clip).is_positive() {
-            continue;
-        }
-        let ink = if interactive && item.enabled {
-            pal.text
-        } else {
-            pal.weak
-        };
-        let painter = painter.with_clip_rect(cell);
-        if focus == Some(index) {
+        if focused {
             painter.rect_stroke(
-                cell.shrink(1.0),
+                button.shrink(1.0),
                 6,
                 Stroke::new(2.0, pal.accent),
                 StrokeKind::Inside,
             );
         }
-        let icon = Rect::from_center_size(
-            Pos2::new(cell.left() + 19.0, cell.center().y),
-            Vec2::splat(16.0),
+
+        // Reserve the same leading slot in every row. Tight gutters keep the
+        // six-character Finder command intact on a narrow preview track.
+        let (inset, side, gap, font_size) = if button.width() < 134.0 {
+            (5.0, 16.0, 5.0, 14.0)
+        } else {
+            (10.0, 19.0, 7.0, 15.0)
+        };
+        let icon = Rect::from_min_size(
+            Pos2::new(button.left() + inset, button.center().y - side * 0.5),
+            Vec2::splat(side),
         );
-        if copied == Some(index) {
-            let p = |x, y| icon.min + Vec2::new(x, y);
+        let ink = if ready {
+            pal.text
+        } else {
+            mix(pal.weak, pal.window_bg, 0.16)
+        };
+        let title = if copied == Some(index) {
+            let p = |x, y| icon.min + Vec2::new(x, y) * side;
             painter.add(egui::Shape::line(
-                vec![p(1.5, 8.0), p(6.0, 12.5), p(14.5, 3.0)],
+                vec![p(0.10, 0.50), p(0.38, 0.78), p(0.90, 0.20)],
                 Stroke::new(2.0, pal.accent),
             ));
+            "已拷贝"
         } else {
             paint_glyph(&painter, icon, item.glyph, ink);
-        }
+            &item.title
+        };
         painter.text(
-            Pos2::new(icon.right() + 8.0, cell.center().y),
+            Pos2::new(icon.right() + gap, button.center().y),
             Align2::LEFT_CENTER,
-            &item.title,
-            if interactive && item.enabled {
-                crate::theme::label_font(14.0)
+            title,
+            if ready {
+                crate::theme::label_font(font_size)
             } else {
-                FontId::proportional(14.0)
+                FontId::proportional(font_size)
             },
             ink,
         );
@@ -603,13 +520,13 @@ mod tests {
         assert_eq!(labels.len(), CELLS);
         for (i, (label, clip)) in labels.into_iter().enumerate() {
             let rect = ctx.read_response(id.with(i)).unwrap().rect;
-            assert_eq!(rect, cell_rect(track, slot(i)));
+            assert_eq!(rect, cell_rect(track, i));
             assert!(track.contains_rect(rect));
             if i % COLS != 0 {
-                assert!(cell_rect(track, slot(i - 1)).right() < rect.left());
+                assert!(cell_rect(track, i - 1).right() < rect.left());
             }
             if i >= COLS {
-                assert!(cell_rect(track, slot(i - COLS)).bottom() < rect.top());
+                assert!(cell_rect(track, i - COLS).bottom() < rect.top());
             }
             assert_eq!(label.galley.text(), items[i].title);
             assert!(clip.contains_rect(Rect::from_min_size(label.pos, label.galley.size())));
@@ -675,18 +592,81 @@ mod tests {
     }
 
     #[test]
-    fn moving_tint_does_not_move_hits_and_copied_replaces_the_icon() {
+    fn focus_is_an_outline_and_disabled_ink_stays_legible_in_both_themes() {
+        let track = Rect::from_min_size(Pos2::new(16.0, 16.0), Vec2::new(360.0, DEMO_TRACK_HEIGHT));
+        let mut items = commands();
+        items[1].enabled = false;
+        let id = Id::unique("grid-contrast");
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let ctx = Context::default();
+            ctx.set_theme(theme);
+            crate::theme::install_fonts(&ctx);
+            let pal = crate::theme::main_palette(&ctx);
+            let mut frame = ctx.run_ui(Default::default(), |ui| {
+                ui.memory_mut(|m| m.request_focus(id.with(0usize)));
+                show_demo(ui, track, &items, &pal, true, id, None);
+            });
+            frame.textures_delta.clear();
+            let cell = cell_rect(track, 0);
+            let surfaces: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if track.contains_rect(r.rect) && r.rect.width() > cell.width() / 2.0 =>
+                    {
+                        Some(r)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(surfaces.len(), 1); // no resting tiles or activation strip
+            assert_eq!(surfaces[0].rect, cell.shrink(1.0));
+            assert_eq!(surfaces[0].fill, Color32::TRANSPARENT);
+            assert_eq!(surfaces[0].stroke, Stroke::new(2.0, pal.accent));
+            let ink = |index: usize| {
+                frame
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == items[index].title => {
+                            Some(t.galley.job.sections[0].format.color)
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let luminance = |color: Color32| {
+                let c = egui::Rgba::from(color);
+                0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+            };
+            let contrast = |fg: Color32| {
+                let a = luminance(fg);
+                let b = luminance(pal.window_bg);
+                (a.max(b) + 0.05) / (a.min(b) + 0.05)
+            };
+            assert_eq!(ink(0), pal.text);
+            let disabled = contrast(ink(1));
+            assert!(
+                disabled >= 4.5 && contrast(ink(0)) > disabled * 1.5,
+                "{theme:?}: disabled contrast = {disabled}"
+            );
+        }
+    }
+
+    #[test]
+    fn hover_and_press_tint_only_the_current_hit_without_moving_it() {
         let ctx = Context::default();
         crate::theme::install_fonts(&ctx);
         let id = Id::unique("pointer-grid");
         let mut items = commands();
         items[2].enabled = false;
         let track = Rect::from_min_size(Pos2::new(20.0, 42.0), Vec2::new(510.0, DEMO_TRACK_HEIGHT));
-        let a = cell_rect(track, slot(0));
-        let b = cell_rect(track, slot(1));
-        let disabled = cell_rect(track, slot(2)).center();
+        let a = cell_rect(track, 0);
+        let b = cell_rect(track, 1);
+        let disabled = cell_rect(track, 2).center();
         let gap = Pos2::new((a.right() + b.left()) * 0.5, a.center().y);
-        let run = |time, pos, pressed: Option<bool>, copied| {
+        let run = |time, pos, pressed: Option<bool>| {
             let mut clicked = None;
             let mut events = vec![egui::Event::PointerMoved(pos)];
             if let Some(pressed) = pressed {
@@ -711,53 +691,138 @@ mod tests {
                         &crate::theme::main_palette(&ctx),
                         true,
                         id,
-                        copied,
+                        None,
                     )
                     .clicked;
                 },
             );
             frame.textures_delta.clear();
-            let has_check = frame.shapes.iter().any(|s| {
-                s.clip_rect == b
-                    && matches!(&s.shape, egui::Shape::Path(path) if path.points.len() == 3)
-            });
-            let target = ctx.data(|d| d.get_temp::<GridMotion>(id.with("motion")).unwrap().target);
-            (clicked, target, has_check)
+            let tints: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if track.contains_rect(r.rect)
+                            && r.rect.width() > a.width() / 2.0
+                            && r.fill != Color32::TRANSPARENT =>
+                    {
+                        Some((r.rect, r.fill))
+                    }
+                    _ => None,
+                })
+                .collect();
+            (clicked, tints)
         };
-        run(0.0, a.center(), None, None); // prime the widget hit map
-        assert_eq!(run(0.01, a.center(), None, None), (None, Some(0), false));
-        assert_eq!(run(0.02, gap, None, None), (None, None, false));
-        assert_eq!(run(0.025, a.center(), None, None), (None, Some(0), false));
-        assert_eq!(
-            run(0.03, b.center(), Some(true), None),
-            (None, Some(1), false)
-        );
-        assert_eq!(run(0.04, b.center(), Some(false), None).0, Some(1));
-        assert_eq!(run(0.05, disabled, Some(true), Some(1)), (None, None, true));
-        assert_eq!(run(0.06, disabled, Some(false), None), (None, None, false));
+        assert_eq!(run(0.0, gap, None), (None, vec![])); // active, no static tiles
+        let pal = crate::theme::main_palette(&ctx);
+        let (_, tints) = run(0.01, a.center(), None);
+        assert_eq!(tints.len(), 1);
+        assert_eq!(tints[0].0, a);
+        let (clicked, tints) = run(0.02, b.center(), Some(true));
+        assert_eq!(clicked, None);
+        assert!(tints.contains(&(b, mix(pal.hover_bg, pal.accent, 0.16))));
+        assert!(tints.iter().all(|(rect, _)| *rect == a || *rect == b)); // no sliding tint
+        assert_eq!(run(0.03, b.center(), Some(false)).0, Some(1));
+        assert_eq!(run(0.04, disabled, Some(true)).0, None);
+        assert_eq!(run(0.05, disabled, Some(false)).0, None);
+        for i in 1..=10 {
+            run(0.05 + f64::from(i) * 0.02, gap, None);
+        }
+        assert_eq!(run(0.3, gap, None), (None, vec![]));
     }
 
     #[test]
-    fn motion_reverses_in_place_finishes_and_honors_reduce_motion() {
-        let mut motion = GridMotion::default();
-        motion.update(Some(0), true, 1.0, false);
-        assert_eq!(motion.position(1.0), Some((slot(0), false)));
-        motion.update(Some(8), true, 1.01, false);
-        let (mid, moving) = motion.position(1.04).unwrap();
-        assert!(moving && mid.x > 0.0 && mid.x < 2.0);
-        motion.update(Some(0), true, 1.04, false);
-        assert_eq!(motion.position(1.04), Some((mid, true)));
-        assert_eq!(motion.position(1.14), Some((slot(0), false)));
-        motion.update(Some(0), true, 1.15, false);
-        assert_eq!(motion.line_at, None); // sustained activation does not replay the line
-        motion.update(None, false, 2.0, false);
-        motion.update(Some(8), true, 3.0, false);
-        assert_eq!(motion.line_at, Some(3.0));
-        motion.update(Some(0), true, 3.01, true);
-        assert_eq!(
-            (motion.position(3.01), motion.line_at),
-            (Some((slot(0), false)), None)
-        );
+    fn reduce_motion_snaps_an_in_flight_tint_both_ways() {
+        let ctx = Context::default();
+        let id = Id::unique("hover-alpha");
+        let sample = |time, hovered, reduced| {
+            let mut opacity = 0.0;
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |_| {
+                    opacity = hover_opacity(&ctx, id, hovered, reduced);
+                },
+            );
+            frame.textures_delta.clear();
+            opacity
+        };
+        assert_eq!(sample(0.0, false, false), 0.0);
+        let mid = sample(0.016, true, false);
+        assert!(mid > 0.0 && mid < 1.0);
+        assert_eq!(sample(0.032, true, true), 1.0);
+        assert_eq!(sample(0.048, false, true), 0.0);
+    }
+
+    #[test]
+    fn narrow_chinese_labels_fit_and_only_copy_changes_then_restores() {
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let items = commands();
+        let copy = items
+            .iter()
+            .position(|i| matches!(i.glyph, Glyph::Copy))
+            .unwrap();
+        let track = Rect::from_min_size(Pos2::new(16.0, 16.0), Vec2::new(360.0, DEMO_TRACK_HEIGHT));
+        let paint = |copied| {
+            let mut frame = ctx.run_ui(Default::default(), |ui| {
+                show_demo(
+                    ui,
+                    track,
+                    &items,
+                    &crate::theme::main_palette(&ctx),
+                    true,
+                    Id::unique("copied-test"),
+                    copied,
+                );
+            });
+            frame.textures_delta.clear();
+            frame.shapes
+        };
+        let before = paint(None);
+        let after = paint(Some(copy));
+        let restored = paint(None);
+        for (i, item) in items.iter().enumerate() {
+            let cell = cell_rect(track, i);
+            let in_cell = |shapes: &[egui::epaint::ClippedShape]| {
+                shapes
+                    .iter()
+                    .filter(|s| cell.contains(s.clip_rect.center()))
+                    .map(|s| s.shape.clone())
+                    .collect::<Vec<_>>()
+            };
+            let original = in_cell(&before);
+            let copied = in_cell(&after);
+            let label = |shapes: &[egui::Shape]| {
+                shapes
+                    .iter()
+                    .find_map(|s| match s {
+                        egui::Shape::Text(t) => Some((
+                            t.galley.text().to_owned(),
+                            Rect::from_min_size(t.pos, t.galley.size()),
+                        )),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let (title, rect) = label(&original);
+            assert_eq!(title, item.title);
+            assert!(cell.contains_rect(rect), "{title} exceeds its cell"); // includes 在访达中显示
+            if i == copy {
+                let (title, rect_after) = label(&copied);
+                assert_eq!(title, "已拷贝");
+                assert_eq!(rect.min, rect_after.min);
+                assert!(cell.contains_rect(rect_after));
+                assert!(copied
+                    .iter()
+                    .any(|s| matches!(s, egui::Shape::Path(p) if p.points.len() == 3)));
+            } else {
+                assert_eq!(original, copied, "unrelated command changed: {title}");
+            }
+            assert_eq!(original, in_cell(&restored));
+        }
     }
 
     #[test]
@@ -810,10 +875,7 @@ mod tests {
         };
         run(vec![egui::Event::PointerMoved(pos), button(true)]);
         assert_eq!(run(vec![button(false)]).0, None);
-        assert_eq!(
-            ctx.data(|d| d.get_temp::<GridMotion>(id.with("motion")).unwrap().target),
-            None
-        );
+        assert!(!ctx.read_response(id.with(6usize)).unwrap().hovered());
         run(vec![key_event(egui::Key::Tab)]);
         run(vec![key_event(egui::Key::ArrowDown)]);
         let (_, offset) = run(vec![key_event(egui::Key::ArrowDown)]);

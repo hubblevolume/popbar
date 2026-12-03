@@ -23,8 +23,16 @@ fn doc_id() -> Id {
     Id::unique("popbar-document")
 }
 
-const SAMPLE_SELECTION: &str = "选中几个字";
-const SAMPLE: &str = "选中几个字，试试 PopBar。\nhttps://example.com";
+const SAMPLE_SELECTION: &str = "书店";
+const SAMPLE: &str = "周末去看海，顺路逛一家书店。";
+const LINK_SAMPLE: &str = "https://example.com";
+
+// egui cursors count Unicode scalar values, not UTF-8 bytes.
+fn selection_range(document: &str, word: &str) -> Option<(usize, usize)> {
+    let byte = document.find(word)?;
+    let start = document[..byte].chars().count();
+    Some((start, start + word.chars().count()))
+}
 
 pub struct Screenshot {
     pub path: PathBuf,
@@ -166,7 +174,12 @@ impl PopBarApp {
         Self {
             settings,
             prefs,
-            document: SAMPLE.to_owned(),
+            document: if screenshot.as_ref().is_some_and(|shot| shot.select_link) {
+                LINK_SAMPLE
+            } else {
+                SAMPLE
+            }
+            .to_owned(),
             selection: None,
             bar_items: Vec::new(),
             bar_keys: Vec::new(),
@@ -182,7 +195,11 @@ impl PopBarApp {
             dismissed: false,
             toast: None,
             pending_caret: None,
-            pending_restore: None,
+            pending_restore: if screenshot.is_none() {
+                selection_range(SAMPLE, SAMPLE_SELECTION)
+            } else {
+                None
+            },
             screenshot,
             frames: 0,
             screenshot_requested: false,
@@ -331,13 +348,11 @@ impl PopBarApp {
             .as_ref()
             .is_some_and(|shot| shot.select_link)
         {
-            "https://example.com"
+            LINK_SAMPLE
         } else {
             SAMPLE_SELECTION
         };
-        if let Some(byte) = self.document.find(needle) {
-            let start = self.document[..byte].chars().count();
-            let end = start + needle.chars().count();
+        if let Some((start, end)) = selection_range(&self.document, needle) {
             let mut state = egui::TextEdit::load_state(ctx, doc_id()).unwrap_or_default();
             state
                 .cursor
@@ -357,11 +372,12 @@ impl PopBarApp {
         self.selection = None;
         self.spelling = None;
         self.pending_caret = None;
-        self.pending_restore = None;
+        self.pending_restore = selection_range(SAMPLE, SAMPLE_SELECTION);
         self.demo_scroll_reset = true;
-        self.dismissed = true;
+        self.copied_until = 0.0;
+        self.dismissed = false;
         egui::TextEdit::store_state(ctx, doc_id(), egui::text_edit::TextEditState::default());
-        self.demo_feedback = Some(("已恢复示例。".into(), true));
+        self.demo_feedback = None;
         ctx.request_repaint();
     }
 
@@ -423,9 +439,13 @@ impl PopBarApp {
                         if let Some((start, end)) = edit {
                             self.pending_restore = Some((start, end));
                             self.copied_until = ctx.input(|i| i.time) + 0.85;
+                            // The grid has already been painted for this input event.
+                            ctx.request_repaint();
                             ctx.request_repaint_after(Duration::from_millis(850));
                         }
-                        message = Some(("已拷贝".to_owned(), true));
+                        if edit.is_none() {
+                            message = Some(("已拷贝".to_owned(), true));
+                        }
                     }
                     Err(err) => message = Some((format!("无法访问剪贴板：{err}"), false)),
                 },
@@ -560,29 +580,41 @@ impl PopBarApp {
                                 (Section::Actions, "操作"),
                             ] {
                                 let selected = self.current_section == section;
-                                let ink = if selected { pal.accent } else { pal.weak };
-                                let font = if selected {
-                                    theme::label_font(13.0)
-                                } else {
-                                    FontId::proportional(13.0)
-                                };
-                                // Reserve the same width for both weights so the other
-                                // destinations never shift as scrollspy changes the selection.
+                                let ink = if selected { pal.text } else { pal.weak };
+                                let font = FontId::proportional(13.0);
                                 let slot = if section == Section::Trigger {
                                     80.0
                                 } else {
                                     46.0
                                 };
-                                let resp = ui.add(
-                                    egui::Button::new(RichText::new(label).font(font).color(ink))
-                                        .min_size(egui::vec2(slot, 27.0))
-                                        .fill(if selected {
-                                            pal.group_bg
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        })
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(7.0),
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(egui::vec2(slot, 27.0), Sense::click());
+                                resp.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::Role::Button,
+                                        ui.is_enabled(),
+                                        selected,
+                                        label,
+                                    )
+                                });
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(rect, 5.0, pal.hover_bg);
+                                }
+                                if self.demo_keyboard && resp.has_focus() {
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        5.0,
+                                        Stroke::new(1.5, pal.accent),
+                                        StrokeKind::Inside,
+                                    );
+                                }
+                                ui.painter().text(
+                                    rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    label,
+                                    font,
+                                    ink,
                                 );
                                 if resp.clicked() {
                                     self.prefs.pending = Some(section);
@@ -611,7 +643,7 @@ impl PopBarApp {
 
     fn draw_document(&mut self, ui: &mut Ui, pal: &Palette) {
         ui.horizontal(|ui| {
-            ui.label(main_emphasis("选区操作", 19.0, pal.text));
+            ui.label(main_emphasis("试一试划词", 14.0, pal.weak));
             if self.selection.is_some()
                 && (!self.settings.auto_show && !self.manual_commands || self.dismissed)
                 && ui.small_button("激活命令").clicked()
@@ -626,28 +658,16 @@ impl PopBarApp {
                 }
             });
         });
-        let field = ui.allocate_space(egui::vec2(ui.available_width(), 62.0)).1;
-        ui.painter().rect_filled(field, 9.0, pal.card_bg);
-        ui.painter().rect_stroke(
-            field,
-            9.0,
-            Stroke::new(1.0, pal.card_stroke),
-            StrokeKind::Inside,
-        );
-        let dragging = ui
-            .scope_builder(
-                UiBuilder::new().max_rect(field.shrink2(egui::vec2(12.0, 7.0))),
-                |ui| {
-                    ui.set_clip_rect(ui.clip_rect().intersect(field.shrink(2.0)));
-                    self.draw_editor(ui, pal)
-                },
-            )
-            .inner;
+        // The selected sentence and the commands belong to one surface.
+        let field = ui.allocate_space(egui::vec2(ui.available_width(), 39.0)).1;
+        let mut editor =
+            ui.new_child(UiBuilder::new().max_rect(field.shrink2(egui::vec2(2.0, 3.0))));
+        editor.set_clip_rect(ui.clip_rect().intersect(field));
+        let dragging = self.draw_editor(&mut editor, pal);
         if self.demo_keyboard && ui.memory(|m| m.has_focus(doc_id())) {
             ui.painter()
-                .rect_stroke(field, 9.0, Stroke::new(1.4, pal.accent), StrokeKind::Inside);
+                .rect_stroke(field, 4.0, Stroke::new(1.4, pal.accent), StrokeKind::Inside);
         }
-        ui.add_space(4.0);
         let lane = ui
             .allocate_space(egui::vec2(ui.available_width(), bar::DEMO_TRACK_HEIGHT))
             .1;
@@ -672,17 +692,25 @@ impl PopBarApp {
                 self.spelling = None;
             }
         }
-        let msg = self
+        let message = self
             .demo_feedback
             .as_ref()
             .map(|(text, _)| text.as_str())
-            .unwrap_or(if self.selection.is_some() {
-                "可用命令已点亮 · Tab 或方向键选择，回车执行"
-            } else {
-                "选中一段文字，适用的命令就会点亮。"
-            });
-        ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(pal.weak)).truncate())
-            .on_hover_text(msg);
+            .or_else(|| self.selection.is_none().then_some("选几个字试试"));
+        // Reserve this line even when empty, so the settings below never jump.
+        let status = ui.add_sized(
+            [ui.available_width(), 16.0],
+            egui::Label::new(
+                RichText::new(message.unwrap_or(""))
+                    .size(12.0)
+                    .color(pal.weak),
+            )
+            .halign(Align::Min)
+            .truncate(),
+        );
+        if let Some(message) = message {
+            status.on_hover_text(message);
+        }
     }
 
     fn draw_editor(&mut self, ui: &mut Ui, pal: &Palette) -> bool {
@@ -706,7 +734,7 @@ impl PopBarApp {
             egui::TextEdit::multiline(&mut self.document)
                 .id(doc_id())
                 .desired_rows(2)
-                .font(FontId::proportional(16.0))
+                .font(FontId::proportional(21.0))
                 .text_color(pal.text)
                 .hint_text(RichText::new("输入一段文字试试").color(pal.weak))
                 .frame(egui::Frame::NONE)
@@ -1560,23 +1588,37 @@ impl eframe::App for PopBarApp {
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if self.prefs.pending == Some(Section::Actions) {
+                    ui.scroll_to_rect(
+                        Rect::from_min_size(ui.next_widget_position(), Vec2::ZERO),
+                        Some(Align::Min),
+                    );
+                    self.prefs.pending = None;
+                }
+                let desk = egui::Frame::new()
+                    .fill(pal.card_bg)
+                    .inner_margin(Margin {
+                        left: 22,
+                        right: 22,
+                        top: 12,
+                        bottom: 4,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        self.draw_document(ui, &pal);
+                    });
+                ui.painter().hline(
+                    desk.response.rect.x_range(),
+                    desk.response.rect.bottom(),
+                    Stroke::new(1.0, pal.card_stroke),
+                );
                 egui::Frame::new()
-                    .inner_margin(Margin::symmetric(18, 10))
+                    .inner_margin(Margin::symmetric(22, 12))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 5.0;
-                        if self.prefs.pending == Some(Section::Actions) {
-                            ui.scroll_to_rect(
-                                Rect::from_min_size(
-                                    ui.next_widget_position() - egui::vec2(0.0, 10.0),
-                                    Vec2::ZERO,
-                                ),
-                                Some(Align::Min),
-                            );
-                            self.prefs.pending = None;
-                        }
-                        self.draw_document(ui, &pal);
-                        ui.add_space(8.0);
                         prefs::inline(
                             ui,
                             &mut self.prefs,
@@ -1874,7 +1916,7 @@ mod tests {
                 .clear();
         };
         run(&mut app, None, Modifiers::NONE);
-        app.pending_restore = Some((0, super::SAMPLE_SELECTION.chars().count()));
+        app.restore_demo(&ctx);
         run(&mut app, None, Modifiers::NONE);
         assert_eq!(
             app.selection.as_ref().unwrap().text,
@@ -1895,6 +1937,23 @@ mod tests {
             .position(|key| *key == super::ActionKey::Builtin(ActionId::OpenLink))
             .unwrap();
         assert!(!external_items[external_link].enabled);
+        // The customization list belongs to the cross-app popup, not this grid.
+        let copy = super::ActionKey::Builtin(ActionId::Copy);
+        let home_order = app.bar_keys.clone();
+        let before = app.settings.ordered_actions();
+        let copy_index = before
+            .iter()
+            .position(|(id, _)| *id == ActionId::Copy)
+            .unwrap();
+        app.settings.move_action(copy_index, -(copy_index as isize));
+        assert_eq!(
+            app.build_bar(super::SAMPLE_SELECTION, false).0.first(),
+            Some(&copy)
+        );
+        assert_eq!(
+            app.build_demo_actions(super::SAMPLE_SELECTION).0,
+            home_order
+        );
         run(&mut app, Some(Key::Tab), Modifiers::NONE);
         assert!(!ctx.memory(|mem| mem.has_focus(doc_id())));
         assert_eq!(

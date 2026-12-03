@@ -21,7 +21,8 @@ the menu-bar status item, Accessibility and clipboard APIs).
 
 ## Features
 
-- **Compact home window** — nine commands stay in a fixed grid. Jump to Actions, Extensions, Triggers & Permissions, Appearance, or Software without leaving the page.
+- **Try a selection** — the home window opens with “书店” selected in an editable sentence. Copy it for in-place confirmation, or change the selection to see which of the nine fixed commands apply.
+- **Customize the cross-app toolbar** — switch commands on or off and change their order in the numbered list below. The Appearance preview follows that order; the practice grid stays put.
 - **Selection toolbar** — appears next to the cursor when you select text.
 - **Nine built-in actions** — Search, Open Link, Cut, Copy, Paste, Reveal in
   Finder, Dictionary, Email, Spelling.
@@ -144,7 +145,8 @@ is a macOS-only project, so the CI runs on macOS.
 
 ### 功能
 
-- **紧凑主窗口**：九个命令固定排列，顶部可直接定位到操作、扩展、触发与权限、外观或软件，所有功能都在同一页。
+- **试一试划词**：打开主窗口，例句里的「书店」已被选中。点「拷贝」，原位会显示「已拷贝」；换一段选区，可用命令随之改变，九格位置不动。
+- **自定义跨 App 浮条**：在下方编号列表中开关命令、调整顺序。「外观」里的预览跟着更新，不会打乱首页的练习九格。
 - 内置 9 个操作：搜索、打开链接、剪切、拷贝、粘贴、在访达中显示、词典、电子邮件、拼写。
 - **两种唤起方式**
   - 剪贴板模式（默认，**无需授权**）：在任意 App 里按 ⌘C，操作栏就会出现在光标旁。

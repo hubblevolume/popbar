@@ -6,8 +6,8 @@ use crate::model::{ActionKey, ColorMode, Settings};
 use crate::theme::{main_emphasis_font, Palette};
 use crate::widgets;
 use egui::{
-    Align, Align2, Color32, Context, FontId, Layout, Margin, Rect, Response, RichText, Sense,
-    Stroke, Ui, Vec2,
+    Align, Align2, Color32, Context, FontId, Layout, Rect, Response, RichText, Sense, Stroke, Ui,
+    Vec2,
 };
 use std::borrow::Cow;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -177,13 +177,26 @@ pub fn inline(
     prefs.poll_check();
     let mut out = InlineResponse::default();
     ui.push_id("inline-preferences", |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
         let mut heading = |ui: &mut Ui, which, title, pending: &mut Option<Section>| {
-            ui.add_space(9.0);
+            // One document, with a shared leading edge from heading through controls.
+            // The command panel already draws the first divider.
+            if which != Section::Actions {
+                ui.add_space(14.0);
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    ui.cursor().top(),
+                    Stroke::new(1.0, pal.card_stroke),
+                );
+            }
+            ui.add_space(8.0);
             let title = ui.label(
                 RichText::new(title)
-                    .font(main_emphasis_font(15.0))
+                    .font(main_emphasis_font(16.0))
                     .color(pal.text),
             );
+            ui.add_space(3.0);
             out.sections.push((which, title.rect.top()));
             if *pending == Some(which) {
                 *pending = None;
@@ -198,42 +211,21 @@ pub fn inline(
                 }
             }
         };
-        heading(ui, Section::Actions, "操作栏管理", &mut prefs.pending);
-        card(ui, pal, |ui| out.changed |= actions(ui, settings, pal));
+        heading(ui, Section::Actions, "自定义浮条", &mut prefs.pending);
+        out.changed |= actions(ui, settings, pal);
         heading(ui, Section::Extensions, "扩展", &mut prefs.pending);
-        card(ui, pal, |ui| {
-            let (changed, run, add) = extension_list(ui, settings, extensions, has_text, pal);
-            out.changed |= changed;
-            out.run = run;
-            out.add_extension = add;
-        });
+        let (changed, run, add) = extension_list(ui, settings, extensions, has_text, pal);
+        out.changed |= changed;
+        out.run = run;
+        out.add_extension = add;
         heading(ui, Section::Trigger, "触发与权限", &mut prefs.pending);
-        card(ui, pal, |ui| {
-            out.changed |= trigger(ui, settings, selection_authorized, status_available, pal)
-        });
+        out.changed |= trigger(ui, settings, selection_authorized, status_available, pal);
         heading(ui, Section::Appearance, "外观", &mut prefs.pending);
-        card(ui, pal, |ui| {
-            out.changed |= appearance(ui, prefs, settings, extensions, pal)
-        });
+        out.changed |= appearance(ui, prefs, settings, extensions, pal);
         heading(ui, Section::Software, "软件", &mut prefs.pending);
-        card(ui, pal, |ui| {
-            out.changed |= software(ui, prefs, settings, extensions, pal)
-        });
+        out.changed |= software(ui, prefs, settings, extensions, pal);
     });
     out
-}
-
-fn card(ui: &mut Ui, pal: &Palette, contents: impl FnOnce(&mut Ui)) {
-    egui::Frame::new()
-        .fill(pal.card_bg)
-        .stroke(Stroke::new(0.8, pal.card_stroke))
-        .corner_radius(9)
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = egui::vec2(7.0, 4.0);
-            contents(ui);
-        });
 }
 
 fn minor(ui: &mut Ui, text: impl Into<String>, pal: &Palette) -> Response {
@@ -265,7 +257,7 @@ fn small_button(
     let resp = ui.add_enabled(
         enabled,
         egui::Button::new(RichText::new(text).size(13.0).color(pal.text))
-            .min_size(egui::vec2(22.0, 22.0))
+            .min_size(Vec2::splat(24.0))
             .fill(pal.control_bg)
             .stroke(Stroke::new(0.7, pal.control_stroke)),
     );
@@ -297,75 +289,66 @@ fn actions(ui: &mut Ui, settings: &mut Settings, pal: &Palette) -> bool {
     let enabled_count = settings.actions.iter().filter(|a| a.enabled).count();
     minor(
         ui,
-        format!("已启用 {enabled_count}/{total} · 使用 ↑ ↓ 调整浮动栏顺序"),
+        format!("用开关选择浮条显示的命令，用 ↑ ↓ 调整顺序。已启用 {enabled_count}/{total} 项。"),
         pal,
     );
     let mut reorder = None;
     let mut changed = false;
-    for (r, pair) in settings.actions.chunks_mut(2).enumerate() {
-        if r != 0 {
+    ui.add_space(4.0);
+    for (i, action) in settings.actions.iter_mut().enumerate() {
+        if i != 0 {
             rule(ui, pal);
         }
-        ui.columns(2, |cols| {
-            for (c, action) in pair.iter_mut().enumerate() {
-                let i = r * 2 + c;
-                let id = action.id;
-                cols[c].push_id(id.title(), |ui| {
-                    row(
+        let title = action.id.title();
+        ui.push_id(title, |ui| {
+            row(
+                ui,
+                100.0, // two 24 pt arrow buttons, a 36 pt switch, and the gaps between
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(24.0);
+                        ui.label(
+                            RichText::new(format!("{:02}", i + 1))
+                                .monospace()
+                                .size(11.5)
+                                .color(pal.weak),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(title)
+                                    .font(crate::theme::label_font(13.0))
+                                    .color(pal.text),
+                            )
+                            .wrap(),
+                        )
+                        .on_hover_text(action.id.subtitle());
+                    });
+                },
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    changed |= widgets::switch(ui, &mut action.enabled, title, pal).changed();
+                    ui.add_space(6.0);
+                    if small_button(
                         ui,
-                        88.0,
-                        |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                ui.label(
-                                    RichText::new(format!("{:02}", i + 1))
-                                        .size(10.0)
-                                        .color(pal.weak),
-                                );
-                                let (rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                                paint_glyph(ui.painter(), rect, Glyph::from(id), pal.weak);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(id.title()).size(12.5).color(pal.text),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(id.subtitle());
-                            });
-                        },
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            changed |=
-                                widgets::switch(ui, &mut action.enabled, id.title(), pal).changed();
-                            if small_button(
-                                ui,
-                                "↓",
-                                &format!("下移{}", id.title()),
-                                i + 1 < total,
-                                "已是最后一项",
-                                pal,
-                            ) {
-                                reorder = Some((i, 1));
-                            }
-                            if small_button(
-                                ui,
-                                "↑",
-                                &format!("上移{}", id.title()),
-                                i > 0,
-                                "已是第一项",
-                                pal,
-                            ) {
-                                reorder = Some((i, -1));
-                            }
-                        },
-                    );
-                });
-            }
+                        "↓",
+                        &format!("下移{title}"),
+                        i + 1 < total,
+                        "已是最后一项",
+                        pal,
+                    ) {
+                        reorder = Some((i, 1));
+                    }
+                    if small_button(ui, "↑", &format!("上移{title}"), i > 0, "已是第一项", pal)
+                    {
+                        reorder = Some((i, -1));
+                    }
+                },
+            );
         });
     }
     if let Some((i, d)) = reorder {
         settings.move_action(i, d);
+        ui.ctx().request_repaint(); // This frame painted the order before the move.
         changed = true;
     }
     changed
@@ -1033,6 +1016,116 @@ fn software(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::Margin;
+
+    fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    // Check laid-out glyphs, not just the string: a truncated egui galley
+    // retains its original text even after it replaces glyphs with an ellipsis.
+    fn text_rects(output: &egui::FullOutput, name: &str) -> Vec<Rect> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                let egui::Shape::Text(t) = &shape.shape else {
+                    return None;
+                };
+                if t.galley.text() != name {
+                    return None;
+                }
+                assert!(
+                    !t.galley.elided && t.galley.rows.len() == 1,
+                    "{name} did not fit on one line"
+                );
+                assert!(
+                    shape.clip_rect.contains_rect(t.visual_bounding_rect()),
+                    "{name} was clipped"
+                );
+                Some(t.galley.rect.translate(t.pos.to_vec2()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chinese_action_names_fit_beside_working_reorder_and_visibility_controls() {
+        use crate::model::ActionId;
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        // Also exercise a width below the main window's supported minimum.
+        for width in [320.0, 560.0, 640.0] {
+            let mut settings = Settings::fresh();
+            let draw = |settings: &mut Settings, events| {
+                let mut changed = false;
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 700.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::Frame::new()
+                            .inner_margin(Margin::symmetric(18, 10))
+                            .show(ui, |ui| {
+                                let pal = crate::theme::main_palette(ui.ctx());
+                                changed = actions(ui, settings, &pal);
+                            });
+                    },
+                );
+                output.textures_delta.clear(); // No GPU consumer in this test.
+                (changed, output)
+            };
+            let (_, output) = draw(&mut settings, vec![]);
+            let up = text_rects(&output, "↑");
+            let down = text_rects(&output, "↓");
+            assert_eq!(
+                (up.len(), down.len()),
+                (ActionId::ALL.len(), ActionId::ALL.len())
+            );
+            let mut last_bottom = 0.0;
+            for (i, id) in ActionId::ALL.iter().enumerate() {
+                let rank = text_rects(&output, &format!("{:02}", i + 1))[0];
+                let title = text_rects(&output, id.title())[0];
+                assert!(rank.top() > last_bottom && rank.right() < title.left());
+                assert!(title.right() + 4.0 < up[i].left() && up[i].right() < down[i].left());
+                assert!((title.center().y - up[i].center().y).abs() < 4.0);
+                assert!(down[i].right() < width - 18.0 - 36.0, "no room for switch");
+                last_bottom = rank.bottom();
+            }
+            let i = ActionId::ALL
+                .iter()
+                .position(|a| *a == ActionId::RevealFile)
+                .unwrap();
+            assert!(!draw(&mut settings, click(up[0].center())).0);
+            assert!(!draw(&mut settings, click(down.last().unwrap().center())).0);
+            assert!(draw(&mut settings, click(up[i].center())).0);
+            assert_eq!(settings.actions[i - 1].id, ActionId::RevealFile);
+            // egui resolves clicks against the preceding frame's hit regions.
+            draw(&mut settings, vec![]);
+            assert!(draw(&mut settings, click(down[i - 1].center())).0);
+            assert_eq!(settings.actions[i].id, ActionId::RevealFile);
+            draw(&mut settings, vec![]);
+            assert!(
+                draw(
+                    &mut settings,
+                    click(egui::pos2(width - 18.0 - 18.0, up[i].center().y))
+                )
+                .0
+            );
+            assert!(!settings.actions[i].enabled);
+        }
+    }
+
     #[test]
     fn inline_at_minimum_width_keeps_controls_and_actions_on_one_page() {
         let ctx = Context::default();
@@ -1114,23 +1207,6 @@ mod tests {
                     None
                 })
                 .unwrap_or_else(|| panic!("missing inline control: {name}"))
-        };
-        let click = |pos| {
-            vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: Default::default(),
-                },
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: Default::default(),
-                },
-            ]
         };
         let (executed, output) = frame(click(button(&output, "执行")));
         assert_eq!(

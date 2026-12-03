@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 const PREVIEW_BUILD: bool = cfg!(feature = "preview-b");
 const APP_TITLE: &str = if PREVIEW_BUILD {
-    "PopBar Compact Preview"
+    "PopBar Selection Preview"
 } else {
     "PopBar"
 };
