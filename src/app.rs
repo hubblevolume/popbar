@@ -1241,13 +1241,14 @@ impl PopBarApp {
                     if let Some(extension) = extension
                         .filter(|_| from_selection && extensions::is_bob(id) && mac::is_word(pid))
                     {
-                        self.show_float_notice(
-                            ctx,
-                            "正在读取 Word 的完整选区…".into(),
-                            true,
-                            now,
-                            Duration::from_secs(6),
-                        );
+                        // Hide the toolbar without dropping the pending result:
+                        // Bob shows successful translations; PopBar only needs
+                        // to surface an error if reading or translation fails.
+                        float.choices.clear();
+                        float.expires = now + Duration::from_secs(6);
+                        if let Some(panel) = &mut self.panel {
+                            panel.hide();
+                        }
                         let ctx = ctx.clone();
                         std::thread::spawn(move || {
                             let outcome = match word::full_selection() {
