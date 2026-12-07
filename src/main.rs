@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 const PREVIEW_BUILD: bool = cfg!(feature = "preview-b");
 const APP_TITLE: &str = if PREVIEW_BUILD {
-    "PopBar Selection Preview"
+    "PopBar Fold Preview"
 } else {
     "PopBar"
 };
@@ -31,6 +31,7 @@ fn main() -> eframe::Result<()> {
     let mut shot_empty = false;
     let mut shot_link = false;
     let mut shot_section = None;
+    let mut spectrum = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--screenshot" {
@@ -47,6 +48,9 @@ fn main() -> eframe::Result<()> {
             shot_empty = true;
         } else if arg == "--screenshot-link" {
             shot_link = true;
+        } else if arg == "--screenshot-spectrum" {
+            spectrum = true;
+            shot_section = Some(prefs::Section::Appearance);
         } else if arg == "--screenshot-settings" {
             shot_section = Some(prefs::Section::Appearance);
         } else if let Some(rest) = arg.strip_prefix("--screenshot-section=") {
@@ -85,10 +89,11 @@ fn main() -> eframe::Result<()> {
         select_text: !shot_empty,
         select_link: shot_link,
         section: shot_section,
+        spectrum,
     });
     let capturing = screenshot.is_some();
-    let normal_size = [640.0, 400.0];
-    let min_size = [560.0, 360.0];
+    let normal_size = [520.0, 332.0];
+    let min_size = [480.0, 310.0];
     let viewport = egui::ViewportBuilder::default()
         .with_title(APP_TITLE)
         .with_inner_size(if capturing && shot_small {

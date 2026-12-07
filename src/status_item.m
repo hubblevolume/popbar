@@ -64,19 +64,34 @@ static void PBInstallReopenHandler(PBStatusController *controller) {
 }
 
 static NSImage *PBStatusImage(void) {
-    // A monochrome version of PopBar's floating three-dot toolbar mark.
-    NSImage *image = [NSImage imageWithSize:NSMakeSize(18, 16) flipped:NO
+    // Independent one-color template: clipped upper corner, inset fold and
+    // open V at the bottom. AppKit supplies the light/dark menu-bar tint.
+    NSImage *image = [NSImage imageWithSize:NSMakeSize(18, 16) flipped:YES
         drawingHandler:^BOOL(NSRect bounds) {
-            (void)bounds;
-            [NSColor.blackColor set];
-            NSBezierPath *outline = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(1, 5, 16, 9)
-                                                                 xRadius:4.5 yRadius:4.5];
-            outline.lineWidth = 1.35;
-            [outline stroke];
-            for (CGFloat x = 5.0; x <= 13.0; x += 4.0) {
-                [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x - 0.85, 8.65, 1.7, 1.7)] fill];
-            }
-            [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(4.5, 1.4, 9, 1.5) xRadius:0.75 yRadius:0.75] fill];
+            CGFloat sx = NSWidth(bounds) / 18.0;
+            CGFloat sy = NSHeight(bounds) / 16.0;
+            NSPoint (^point)(CGFloat, CGFloat) = ^NSPoint(CGFloat x, CGFloat y) {
+                return NSMakePoint(NSMinX(bounds) + x * sx, NSMinY(bounds) + y * sy);
+            };
+            [NSColor.blackColor setFill];
+            NSBezierPath *mark = [NSBezierPath bezierPath];
+            [mark moveToPoint:point(4, 1)];
+            [mark lineToPoint:point(10, 1)];
+            [mark lineToPoint:point(14, 5)];
+            [mark lineToPoint:point(14, 15)];
+            [mark lineToPoint:point(9, 11.5)];
+            [mark lineToPoint:point(4, 15)];
+            [mark closePath];
+            // Cut an L below the angled edge without relying on a second color.
+            [mark moveToPoint:point(9, 2.2)];
+            [mark lineToPoint:point(10, 2.2)];
+            [mark lineToPoint:point(10, 5)];
+            [mark lineToPoint:point(12.8, 5)];
+            [mark lineToPoint:point(12.8, 6)];
+            [mark lineToPoint:point(9, 6)];
+            [mark closePath];
+            mark.windingRule = NSWindingRuleEvenOdd;
+            [mark fill];
             return YES;
         }];
     image.template = YES;

@@ -1,13 +1,14 @@
 //! Inline preferences. The main window owns scrolling, persistence and action dispatch.
+mod spectrum;
+
 use crate::bar::{self, BarItem};
 use crate::extensions::{Extension, ScriptKind};
 use crate::icons::{paint_glyph, Glyph};
-use crate::model::{ActionKey, ColorMode, Settings};
+use crate::model::{ActionId, ActionKey, ColorMode, Settings};
 use crate::theme::{main_emphasis_font, Palette};
 use crate::widgets;
 use egui::{
-    Align, Align2, Color32, Context, FontId, Layout, Rect, Response, RichText, Sense, Stroke, Ui,
-    Vec2,
+    Align, Align2, Context, FontId, Layout, Rect, Response, RichText, Sense, Stroke, Ui, Vec2,
 };
 use std::borrow::Cow;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -34,7 +35,8 @@ pub struct InlineResponse {
 pub struct Prefs {
     pub pending: Option<Section>,
     percent_drafts: [Option<String>; 2],
-    color_drafts: [Option<String>; 3],
+    spectrum: Option<spectrum::Draft>,
+    selected_action: Option<ActionId>,
     login_enabled: Option<bool>,
     login_note: Option<String>,
     confirming_reset: bool,
@@ -45,6 +47,19 @@ pub struct Prefs {
 }
 
 impl Prefs {
+    /// Open the inline color editor without modifying the saved appearance. Capture mode uses
+    /// this once, after constructing its isolated settings and before the first layout.
+    pub fn open_spectrum(&mut self, settings: &Settings) {
+        self.spectrum
+            .get_or_insert_with(|| spectrum::Draft::new(settings));
+        self.pending = Some(Section::Appearance);
+    }
+
+    /// Let the root Escape handler cancel a pending color transaction before dismissing anything.
+    pub fn cancel_spectrum(&mut self) -> bool {
+        self.spectrum.take().is_some()
+    }
+
     /// Called by the app once during a normal (non-capture) launch.
     pub fn check_on_launch(&mut self, ctx: &Context, settings: &Settings) {
         if !self.launch_checked && !crate::PREVIEW_BUILD && settings.auto_update {
@@ -179,40 +194,13 @@ pub fn inline(
     ui.push_id("inline-preferences", |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-        let mut heading = |ui: &mut Ui, which, title, pending: &mut Option<Section>| {
-            // One document, with a shared leading edge from heading through controls.
-            // The command panel already draws the first divider.
-            if which != Section::Actions {
-                ui.add_space(14.0);
-                ui.painter().hline(
-                    ui.max_rect().x_range(),
-                    ui.cursor().top(),
-                    Stroke::new(1.0, pal.card_stroke),
-                );
-            }
-            ui.add_space(8.0);
-            let title = ui.label(
-                RichText::new(title)
-                    .font(main_emphasis_font(16.0))
-                    .color(pal.text),
-            );
-            ui.add_space(3.0);
-            out.sections.push((which, title.rect.top()));
-            if *pending == Some(which) {
-                *pending = None;
-                if crate::mac::reduce_motion() {
-                    ui.scroll_to_rect_animation(
-                        title.rect,
-                        Some(Align::Min),
-                        egui::style::ScrollAnimation::none(),
-                    );
-                } else {
-                    ui.scroll_to_rect(title.rect, Some(Align::Min));
-                }
-            }
+        let (action_change, action_y) = actions(ui, prefs, settings, pal);
+        out.changed |= action_change;
+        out.sections.push((Section::Actions, action_y));
+        let mut heading = |ui: &mut Ui, which, title: &str, pending: &mut Option<Section>| {
+            let y = section_heading(ui, which, pending, pal, |ui| heading_label(ui, title, pal));
+            out.sections.push((which, y));
         };
-        heading(ui, Section::Actions, "自定义浮条", &mut prefs.pending);
-        out.changed |= actions(ui, settings, pal);
         heading(ui, Section::Extensions, "扩展", &mut prefs.pending);
         let (changed, run, add) = extension_list(ui, settings, extensions, has_text, pal);
         out.changed |= changed;
@@ -284,74 +272,206 @@ fn row(ui: &mut Ui, right_width: f32, left: impl FnOnce(&mut Ui), right: impl Fn
     });
 }
 
-fn actions(ui: &mut Ui, settings: &mut Settings, pal: &Palette) -> bool {
-    let total = settings.actions.len();
-    let enabled_count = settings.actions.iter().filter(|a| a.enabled).count();
-    minor(
-        ui,
-        format!("用开关选择浮条显示的命令，用 ↑ ↓ 调整顺序。已启用 {enabled_count}/{total} 项。"),
-        pal,
-    );
-    let mut reorder = None;
+fn heading_label(ui: &mut Ui, title: &str, pal: &Palette) -> Response {
+    ui.label(
+        RichText::new(title)
+            .font(main_emphasis_font(16.0))
+            .color(pal.text),
+    )
+}
+
+fn section_heading(
+    ui: &mut Ui,
+    which: Section,
+    pending: &mut Option<Section>,
+    pal: &Palette,
+    draw: impl FnOnce(&mut Ui) -> Response,
+) -> f32 {
+    if which != Section::Actions {
+        ui.add_space(14.0);
+        ui.painter().hline(
+            ui.max_rect().x_range(),
+            ui.cursor().top(),
+            Stroke::new(1.0, pal.card_stroke),
+        );
+    }
+    ui.add_space(8.0);
+    let title = draw(ui);
+    ui.add_space(3.0);
+    if *pending == Some(which) {
+        *pending = None;
+        // Header coordinates reported to navigation stay real; only the scroll target
+        // includes the sticky category strip, so it cannot cover the heading.
+        let anchor = title.rect.translate(egui::vec2(0.0, -36.0));
+        if crate::mac::reduce_motion() {
+            ui.scroll_to_rect_animation(
+                anchor,
+                Some(Align::Min),
+                egui::style::ScrollAnimation::none(),
+            );
+        } else {
+            ui.scroll_to_rect(anchor, Some(Align::Min));
+        }
+    }
+    title.rect.top()
+}
+
+fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palette) -> (bool, f32) {
+    let n = settings.actions.len();
+    let selected = settings
+        .actions
+        .iter()
+        .position(|a| Some(a.id) == prefs.selected_action)
+        .or_else(|| (n > 0).then_some(0));
+    prefs.selected_action = selected.map(|i| settings.actions[i].id);
+    let scope = ui.scope_id().with("float-command-list");
+    let row_id = |id: ActionId| scope.with(id.english());
+    let mut delta = 0;
+    let enabled = settings.actions.iter().filter(|a| a.enabled).count();
+    let heading_y = section_heading(ui, Section::Actions, &mut prefs.pending, pal, |ui| {
+        ui.horizontal(|ui| {
+            let heading = heading_label(ui, "自定义浮条", pal);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                minor(ui, format!("已启用 {enabled}/{n}"), pal);
+            });
+            heading
+        })
+        .inner
+    });
+    // One stationary inspector for the selected command; keep both buttons in
+    // place when its name or rank changes so repeated moves never miss.
+    ui.horizontal(|ui| {
+        let current = selected
+            .map(|i| format!("{} · 第 {} 位", settings.actions[i].id.title(), i + 1))
+            .unwrap_or_else(|| "未选择命令".to_owned());
+        minor(ui, current, pal).on_hover_text("点选下方命令，再调整它在浮条中的位置");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if small_button(
+                ui,
+                "下移",
+                "下移选中的命令",
+                selected.is_some_and(|i| i + 1 < n),
+                "已是最后一项",
+                pal,
+            ) {
+                delta = 1;
+            }
+            if small_button(
+                ui,
+                "上移",
+                "上移选中的命令",
+                selected.is_some_and(|i| i > 0),
+                "已是第一项",
+                pal,
+            ) {
+                delta = -1;
+            }
+        });
+    });
     let mut changed = false;
-    ui.add_space(4.0);
+    if let Some(i) = selected.filter(|_| delta != 0) {
+        settings.move_action(i, delta);
+        changed = true;
+    }
+    ui.add_space(3.0);
+    let mut next = None;
     for (i, action) in settings.actions.iter_mut().enumerate() {
         if i != 0 {
             rule(ui, pal);
         }
-        let title = action.id.title();
-        ui.push_id(title, |ui| {
+        let key = row_id(action.id);
+        ui.push_id(action.id.english(), |ui| {
             row(
                 ui,
-                100.0, // two 24 pt arrow buttons, a 36 pt switch, and the gaps between
+                36.0,
                 |ui| {
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(24.0);
-                        ui.label(
-                            RichText::new(format!("{:02}", i + 1))
-                                .monospace()
-                                .size(11.5)
-                                .color(pal.weak),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(title)
-                                    .font(crate::theme::label_font(13.0))
-                                    .color(pal.text),
+                    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 24.0));
+                    let resp = ui.interact(rect, key, Sense::click());
+                    if resp.clicked() {
+                        resp.request_focus();
+                    }
+                    if resp.has_focus() {
+                        prefs.selected_action = Some(action.id);
+                        ui.memory_mut(|m| {
+                            m.set_focus_lock_filter(
+                                key,
+                                egui::EventFilter {
+                                    vertical_arrows: true,
+                                    ..Default::default()
+                                },
                             )
-                            .wrap(),
+                        });
+                        if ui
+                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+                        {
+                            next = Some(i.saturating_sub(1));
+                        }
+                        if ui.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                        }) {
+                            next = Some((i + 1).min(n - 1));
+                        }
+                    }
+                    let chosen = prefs.selected_action == Some(action.id);
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::ListBoxOption,
+                            true,
+                            chosen,
+                            action.id.title(),
                         )
-                        .on_hover_text(action.id.subtitle());
                     });
+                    let painter = ui.painter();
+                    if chosen || resp.hovered() {
+                        painter.rect_filled(
+                            rect,
+                            5,
+                            if chosen { pal.hover_bg } else { pal.control_bg },
+                        );
+                    }
+                    if resp.has_focus() {
+                        painter.rect_stroke(
+                            rect,
+                            5,
+                            Stroke::new(1.2, pal.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    painter.text(
+                        rect.left_center() + egui::vec2(6.0, 0.0),
+                        Align2::LEFT_CENTER,
+                        format!("{:02}", i + 1),
+                        FontId::monospace(11.5),
+                        pal.weak,
+                    );
+                    painter.text(
+                        rect.left_center() + egui::vec2(32.0, 0.0),
+                        Align2::LEFT_CENTER,
+                        action.id.title(),
+                        crate::theme::label_font(13.0),
+                        pal.text,
+                    );
+                    resp.on_hover_text(action.id.subtitle());
                 },
                 |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    changed |= widgets::switch(ui, &mut action.enabled, title, pal).changed();
-                    ui.add_space(6.0);
-                    if small_button(
-                        ui,
-                        "↓",
-                        &format!("下移{title}"),
-                        i + 1 < total,
-                        "已是最后一项",
-                        pal,
-                    ) {
-                        reorder = Some((i, 1));
-                    }
-                    if small_button(ui, "↑", &format!("上移{title}"), i > 0, "已是第一项", pal)
-                    {
-                        reorder = Some((i, -1));
-                    }
+                    changed |=
+                        widgets::switch(ui, &mut action.enabled, action.id.title(), pal).changed();
                 },
             );
         });
     }
-    if let Some((i, d)) = reorder {
-        settings.move_action(i, d);
-        ui.ctx().request_repaint(); // This frame painted the order before the move.
-        changed = true;
+    if let Some(index) = next {
+        let id = settings.actions[index].id;
+        prefs.selected_action = Some(id);
+        ui.memory_mut(|m| m.request_focus(row_id(id)));
+    } else if delta != 0 {
+        // A toolbar click is outside the row. egui surrenders its focus during
+        // interaction registration, so restore the stable row ID *after* that.
+        if let Some(id) = prefs.selected_action {
+            ui.memory_mut(|m| m.request_focus(row_id(id)));
+        }
     }
-    changed
+    (changed, heading_y)
 }
 
 fn unavailable_reason(ext: &Extension, enabled: bool, has_text: bool) -> Option<Cow<'_, str>> {
@@ -580,10 +700,11 @@ fn percent_control(
 ) -> bool {
     let mut changed = false;
     ui.push_id(title, |ui| {
-        let name = label(ui, title, pal);
         let number = (*value * 100.0).round().clamp(f32::from(min), 100.0) as u8;
         let mut text = draft.take().unwrap_or_else(|| number.to_string());
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let name = label(ui, title, pal);
             let mut step = 0i16;
             if small_button(
                 ui,
@@ -656,56 +777,6 @@ fn parse_rgb(input: &str) -> Option<[u8; 3]> {
     ])
 }
 
-fn color_field(
-    ui: &mut Ui,
-    title: &str,
-    rgba: &mut [u8; 4],
-    draft: &mut Option<String>,
-    pal: &Palette,
-) -> bool {
-    let mut edited = false;
-    ui.push_id(title, |ui| {
-        let name = ui
-            .horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                ui.painter().rect(
-                    rect,
-                    3,
-                    Color32::from_rgb(rgba[0], rgba[1], rgba[2]),
-                    Stroke::new(0.7, pal.weak),
-                    egui::StrokeKind::Inside,
-                );
-                label(ui, title, pal)
-            })
-            .inner;
-        let mut text = draft
-            .take()
-            .unwrap_or_else(|| format!("#{:02X}{:02X}{:02X}", rgba[0], rgba[1], rgba[2]));
-        let resp = ui
-            .add(
-                egui::TextEdit::singleline(&mut text)
-                    .desired_width(83.0)
-                    .char_limit(9),
-            )
-            .labelled_by(name.id);
-        let rgb = parse_rgb(&text);
-        if resp.changed() {
-            if let Some(rgb) = rgb {
-                rgba[..3].copy_from_slice(&rgb);
-                edited = true;
-            }
-        }
-        let escape = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
-        if !escape && (resp.has_focus() || rgb.is_none()) {
-            *draft = Some(text);
-        }
-        if draft.is_some() && rgb.is_none() {
-            minor(ui, "格式：#RRGGBB", pal);
-        }
-    });
-    edited
-}
-
 fn appearance(
     ui: &mut Ui,
     prefs: &mut Prefs,
@@ -713,7 +784,15 @@ fn appearance(
     extensions: &[Extension],
     pal: &Palette,
 ) -> bool {
-    let mut changed = false;
+    // Keep role swatches in one place whether or not a draft is open. When opened,
+    // its complete transaction (picker, sample, Hex, apply/cancel) comes first.
+    let was_open = prefs.spectrum.is_some();
+    let mut changed = spectrum::show(ui, &mut prefs.spectrum, settings, pal);
+    if !was_open && prefs.spectrum.is_some() {
+        prefs.pending = Some(Section::Appearance);
+        ui.ctx().request_repaint();
+    }
+    rule(ui, pal);
     ui.columns(2, |cols| {
         changed |= percent_control(
             &mut cols[0],
@@ -741,42 +820,25 @@ fn appearance(
         ColorMode::Dark,
         ColorMode::Custom,
     ];
-    let mut mode = MODES
-        .iter()
-        .position(|m| *m == settings.color_mode)
-        .unwrap_or_default();
+    // Selecting Custom opens the editor. Even the mode switch stays transactional.
+    let mut mode = if prefs.spectrum.is_some() {
+        4
+    } else {
+        MODES
+            .iter()
+            .position(|m| *m == settings.color_mode)
+            .unwrap_or_default()
+    };
     if widgets::segmented(ui, "mode", &mut mode, &MODES.map(ColorMode::label), pal) {
-        settings.color_mode = MODES[mode];
-        changed = true;
-    }
-    minor(ui, "自定义色值 · 编辑后使用自定义配色", pal);
-    ui.columns(3, |cols| {
-        let mut picked = color_field(
-            &mut cols[0],
-            "背景",
-            &mut settings.custom_bg,
-            &mut prefs.color_drafts[0],
-            pal,
-        );
-        picked |= color_field(
-            &mut cols[1],
-            "文字",
-            &mut settings.custom_fg,
-            &mut prefs.color_drafts[1],
-            pal,
-        );
-        picked |= color_field(
-            &mut cols[2],
-            "高亮",
-            &mut settings.custom_accent,
-            &mut prefs.color_drafts[2],
-            pal,
-        );
-        if picked {
-            settings.color_mode = ColorMode::Custom;
-            changed = true;
+        if MODES[mode] == ColorMode::Custom {
+            prefs.open_spectrum(settings);
+            ui.ctx().request_repaint();
+        } else {
+            prefs.cancel_spectrum();
+            changed |= settings.color_mode != MODES[mode];
+            settings.color_mode = MODES[mode];
         }
-    });
+    }
     rule(ui, pal);
     ui.columns(2, |cols| {
         label(&mut cols[0], "弹出位置", pal);
@@ -801,8 +863,10 @@ fn appearance(
         );
     });
     rule(ui, pal);
-    label(ui, "实时预览", pal);
-    preview_well(ui, settings, extensions, pal);
+    if prefs.spectrum.is_none() {
+        label(ui, "实时预览", pal);
+        preview_well(ui, settings, extensions, pal);
+    }
     changed
 }
 
@@ -980,7 +1044,8 @@ fn software(
                         .collect::<Vec<_>>(),
                 );
                 prefs.percent_drafts = Default::default();
-                prefs.color_drafts = Default::default();
+                prefs.cancel_spectrum();
+                prefs.selected_action = None;
                 prefs.confirming_reset = false;
                 prefs.reset_note = true;
                 changed = true;
@@ -1055,6 +1120,109 @@ mod tests {
     }
 
     #[test]
+    fn complete_color_draft_is_above_the_fold_in_both_small_windows() {
+        // Reserve the real 36pt sticky strip and 16pt gutters. Include the complete
+        // section heading, even though scroll-to-appearance can skip its padding.
+        for (w, h) in [(520.0, 332.0), (480.0, 310.0)] {
+            let ctx = Context::default();
+            crate::theme::install_fonts(&ctx);
+            let mut settings = Settings::fresh();
+            settings.popup_size = 1.0; // widest/tallest sample
+            settings.custom_bg = [0x77; 4];
+            settings.custom_fg = [0x77; 4]; // also exercise the contrast warning
+            let mut prefs = Prefs::default();
+            prefs.open_spectrum(&settings);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.add_space(36.0);
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        egui::Frame::new()
+                            .inner_margin(Margin::symmetric(16, 0))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                                let pal = crate::theme::main_palette(ui.ctx());
+                                section_heading(
+                                    ui,
+                                    Section::Appearance,
+                                    &mut prefs.pending,
+                                    &pal,
+                                    |ui| heading_label(ui, "外观", &pal),
+                                );
+                                assert!(!appearance(ui, &mut prefs, &mut settings, &[], &pal));
+                            });
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            let visible = Rect::from_min_max(egui::pos2(16.0, 36.0), egui::pos2(w - 16.0, h));
+            let one = |name| {
+                let r = text_rects(&output, name);
+                assert_eq!(r.len(), 1, "{name} at {w} × {h}");
+                assert!(
+                    visible.contains_rect(r[0]),
+                    "{name} outside the first screen: {:?}",
+                    r[0]
+                );
+                r[0]
+            };
+            let heading = one("外观");
+            let swatches = [one("背景"), one("文字"), one("高亮")];
+            let controls = [one("Hex"), one("#777777"), one("应用"), one("取消")];
+            let sample = one("浮条样张");
+            let ring = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Mesh(m) if (m.calc_bounds().width() - 120.0).abs() < 0.1 => {
+                        let r = m.calc_bounds();
+                        assert!(s.clip_rect.contains_rect(r));
+                        Some(r)
+                    }
+                    _ => None,
+                })
+                .expect("complete 120pt hue ring");
+            assert!(visible.contains_rect(ring));
+            assert!(swatches
+                .iter()
+                .all(|r| r.top() > heading.bottom() && r.bottom() < ring.top()));
+            assert!(controls
+                .iter()
+                .all(|r| r.left() > ring.right() && r.bottom() < sample.top()));
+            assert!(controls
+                .windows(2)
+                .all(|pair| pair[0].right() < pair[1].left()));
+            assert!(sample.left() > ring.right());
+            // Check the painted three-cell sample too, not just its caption.
+            let bar_height = crate::model::PopupConfig::update(settings.popup_size).button_height;
+            let sample_bar = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if r.rect.left() > ring.right()
+                            && r.rect.top() > sample.bottom()
+                            && r.rect.width() > 150.0
+                            && (r.rect.height() - bar_height).abs() < 0.1 =>
+                    {
+                        assert!(s.clip_rect.contains_rect(r.rect));
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .expect("complete painted popup sample");
+            assert!(visible.contains_rect(sample_bar));
+            assert!(
+                one("大小").top() > ring.bottom() && one("不透明度").top() > sample_bar.bottom()
+            );
+        }
+    }
+
+    #[test]
     fn chinese_action_names_fit_beside_working_reorder_and_visibility_controls() {
         use crate::model::ActionId;
         let ctx = Context::default();
@@ -1062,7 +1230,8 @@ mod tests {
         // Also exercise a width below the main window's supported minimum.
         for width in [320.0, 560.0, 640.0] {
             let mut settings = Settings::fresh();
-            let draw = |settings: &mut Settings, events| {
+            let mut prefs = Prefs::default();
+            let mut draw = |settings: &mut Settings, events| {
                 let mut changed = false;
                 let mut output = ctx.run_ui(
                     egui::RawInput {
@@ -1078,7 +1247,7 @@ mod tests {
                             .inner_margin(Margin::symmetric(18, 10))
                             .show(ui, |ui| {
                                 let pal = crate::theme::main_palette(ui.ctx());
-                                changed = actions(ui, settings, &pal);
+                                changed = actions(ui, &mut prefs, settings, &pal).0;
                             });
                     },
                 );
@@ -1086,42 +1255,42 @@ mod tests {
                 (changed, output)
             };
             let (_, output) = draw(&mut settings, vec![]);
-            let up = text_rects(&output, "↑");
-            let down = text_rects(&output, "↓");
-            assert_eq!(
-                (up.len(), down.len()),
-                (ActionId::ALL.len(), ActionId::ALL.len())
-            );
-            let mut last_bottom = 0.0;
+            let up = text_rects(&output, "上移");
+            let down = text_rects(&output, "下移");
+            assert_eq!((up.len(), down.len()), (1, 1));
+            assert!(text_rects(&output, "↑").is_empty() && text_rects(&output, "↓").is_empty());
+            let (up, down) = (up[0].center(), down[0].center());
+            assert!(up.x < down.x && (up.y - down.y).abs() < 1.0);
+            let mut last_bottom = up.y;
             for (i, id) in ActionId::ALL.iter().enumerate() {
                 let rank = text_rects(&output, &format!("{:02}", i + 1))[0];
                 let title = text_rects(&output, id.title())[0];
                 assert!(rank.top() > last_bottom && rank.right() < title.left());
-                assert!(title.right() + 4.0 < up[i].left() && up[i].right() < down[i].left());
-                assert!((title.center().y - up[i].center().y).abs() < 4.0);
-                assert!(down[i].right() < width - 18.0 - 36.0, "no room for switch");
+                assert!(title.right() < width - 18.0 - 36.0, "no room for switch");
                 last_bottom = rank.bottom();
             }
             let i = ActionId::ALL
                 .iter()
                 .position(|a| *a == ActionId::RevealFile)
                 .unwrap();
-            assert!(!draw(&mut settings, click(up[0].center())).0);
-            assert!(!draw(&mut settings, click(down.last().unwrap().center())).0);
-            assert!(draw(&mut settings, click(up[i].center())).0);
+            assert!(!draw(&mut settings, click(up)).0);
+            let last = text_rects(&output, ActionId::ALL.last().unwrap().title())[0].center();
+            assert!(!draw(&mut settings, click(last)).0);
+            draw(&mut settings, vec![]);
+            assert!(!draw(&mut settings, click(down)).0);
+            let target = text_rects(&output, ActionId::RevealFile.title())[0].center();
+            assert!(!draw(&mut settings, click(target)).0);
+            draw(&mut settings, vec![]);
+            let focus = ctx.memory(|m| m.focused()).expect("row focus");
+            assert!(draw(&mut settings, click(up)).0);
             assert_eq!(settings.actions[i - 1].id, ActionId::RevealFile);
-            // egui resolves clicks against the preceding frame's hit regions.
+            assert_eq!(ctx.memory(|m| m.focused()), Some(focus));
             draw(&mut settings, vec![]);
-            assert!(draw(&mut settings, click(down[i - 1].center())).0);
+            assert!(draw(&mut settings, click(down)).0);
             assert_eq!(settings.actions[i].id, ActionId::RevealFile);
+            assert_eq!(ctx.memory(|m| m.focused()), Some(focus));
             draw(&mut settings, vec![]);
-            assert!(
-                draw(
-                    &mut settings,
-                    click(egui::pos2(width - 18.0 - 18.0, up[i].center().y))
-                )
-                .0
-            );
+            assert!(draw(&mut settings, click(egui::pos2(width - 36.0, target.y))).0);
             assert!(!settings.actions[i].enabled);
         }
     }

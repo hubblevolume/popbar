@@ -254,16 +254,43 @@ fn paint_contents(
     }
 }
 
-pub const DEMO_TRACK_HEIGHT: f32 = 108.0;
-const COLS: usize = 3;
+const COLUMN_TITLES: [&str; 3] = ["查阅", "编辑", "打开与发送"];
+const COLS: usize = COLUMN_TITLES.len();
 const CELLS: usize = COLS * COLS;
+const HEADER_HEIGHT: f32 = 22.0;
+const ROW_HEIGHT: f32 = 28.0;
+const ROW_GAP: f32 = 3.0;
+const V_INSET: f32 = 1.0;
+/// The title band, three full-size command rows, and the space between them.
+pub const DEMO_TRACK_HEIGHT: f32 = HEADER_HEIGHT + 3.0 * ROW_HEIGHT + 2.0 * (ROW_GAP + V_INSET);
 
 fn cell_rect(track: Rect, index: usize) -> Rect {
     let slot = Vec2::new((index % COLS) as f32, (index / COLS) as f32);
-    let gap = Vec2::new(7.0, 5.0);
-    let inset = Vec2::new(0.0, 2.0);
-    let size = ((track.size() - 2.0 * inset - 2.0 * gap) / COLS as f32).max(Vec2::ZERO);
-    Rect::from_min_size(track.min + inset + slot * (size + gap), size)
+    let gap = Vec2::new(if track.width() < 400.0 { 7.0 } else { 16.0 }, ROW_GAP);
+    let inset = Vec2::new(0.0, V_INSET);
+    let mut rows = track;
+    rows.min.y = (rows.min.y + HEADER_HEIGHT).min(rows.max.y);
+    let size = ((rows.size() - 2.0 * inset - 2.0 * gap) / COLS as f32).max(Vec2::ZERO);
+    Rect::from_min_size(rows.min + inset + slot * (size + gap), size)
+}
+
+fn column_title_rect(track: Rect, column: usize) -> Rect {
+    let first = cell_rect(track, column);
+    Rect::from_min_max(
+        Pos2::new(first.left(), track.top()),
+        Pos2::new(
+            first.right(),
+            (track.top() + HEADER_HEIGHT).min(track.bottom()),
+        ),
+    )
+}
+
+fn leading_inset(column_width: f32) -> f32 {
+    if column_width < 134.0 {
+        5.0
+    } else {
+        10.0
+    }
 }
 
 // Animate only opacity, independently for each fixed hit rectangle. Zero
@@ -278,19 +305,25 @@ fn navigate(ui: &Ui, items: &[BarItem], id: Id) {
     let Some(from) = focused else { return };
     let step = ui.input_mut(|input| {
         [
-            (ArrowLeft, -1),
-            (ArrowRight, 1),
-            (ArrowUp, -(COLS as i32)),
-            (ArrowDown, COLS as i32),
+            (ArrowLeft, (-1, 0)),
+            (ArrowRight, (1, 0)),
+            (ArrowUp, (0, -1)),
+            (ArrowDown, (0, 1)),
         ]
         .into_iter()
         .find(|(key, _)| input.consume_key(egui::Modifiers::NONE, *key))
         .map(|(_, step)| step)
     });
-    if let Some(step) = step {
-        // Horizontal reading order; vertical movement stays in its column.
-        let next = (1..=CELLS as i32)
-            .map(|n| (from as i32 + step * n).rem_euclid(CELLS as i32) as usize)
+    if let Some((dx, dy)) = step {
+        // Arrow keys stay on their spatial axis, including at the edges. Tab
+        // keeps egui's row-major reading order across the three groups.
+        let (row, col) = ((from / COLS) as i32, (from % COLS) as i32);
+        let next = (1..=COLS as i32)
+            .map(|n| {
+                let r = (row + n * dy).rem_euclid(COLS as i32) as usize;
+                let c = (col + n * dx).rem_euclid(COLS as i32) as usize;
+                r * COLS + c
+            })
             .find(|&i| items.get(i).is_some_and(|item| item.enabled));
         ui.memory_mut(|m| {
             m.move_focus(egui::FocusDirection::None); // cancel egui's queued spatial move
@@ -318,6 +351,21 @@ pub fn show_demo(
     let pointer = ui.input(|i| i.pointer.hover_pos());
     let painter = ui.painter().with_clip_rect(track);
     let clip = painter.clip_rect();
+    for (column, title) in COLUMN_TITLES.iter().enumerate() {
+        let header = column_title_rect(track, column);
+        if header.intersects(clip) {
+            painter.with_clip_rect(header).text(
+                Pos2::new(
+                    header.left() + leading_inset(header.width()),
+                    header.center().y,
+                ),
+                Align2::LEFT_CENTER,
+                *title,
+                crate::theme::label_font(14.0),
+                pal.weak,
+            );
+        }
+    }
     if interactive {
         navigate(ui, items, id);
     }
@@ -359,19 +407,28 @@ pub fn show_demo(
         }
         let painter = painter.with_clip_rect(button);
         let hovered = ready && response.hovered() && pointer.is_some_and(|pos| hit.contains(pos));
-        let pressed = hovered && response.is_pointer_button_down_on();
+        let pressed = (hovered && response.is_pointer_button_down_on())
+            || (ready && response.clicked() && !response.clicked_by(egui::PointerButton::Primary));
+        // Depress on the input frame and ease back on release; neither the hit
+        // rectangle, the text origin nor the keyboard focus ring is animated.
+        let pressure = ui.ctx().animate_bool_with_time(
+            id.with((index, "press")),
+            pressed,
+            if reduced || pressed || !ready {
+                0.0
+            } else {
+                0.075
+            },
+        );
         let opacity = hover_opacity(
             ui.ctx(),
             id.with((index, "tint")),
-            hovered,
+            hovered || pressed,
             reduced || pressed || !ready,
-        );
+        )
+        .max(pressure);
         if opacity > 0.0 {
-            let tint = if pressed {
-                mix(pal.hover_bg, pal.accent, 0.16)
-            } else {
-                pal.hover_bg
-            };
+            let tint = mix(pal.hover_bg, pal.accent, 0.16 * pressure);
             painter.rect_filled(button, 7, fade(tint, opacity));
         }
         if hovered {
@@ -391,22 +448,24 @@ pub fn show_demo(
 
         // Reserve the same leading slot in every row. Tight gutters keep the
         // six-character Finder command intact on a narrow preview track.
-        let (inset, side, gap, font_size) = if button.width() < 134.0 {
-            (5.0, 16.0, 5.0, 14.0)
+        let inset = leading_inset(button.width());
+        let (side, gap, font_size) = if button.width() < 134.0 {
+            (16.0, 5.0, 14.0)
         } else {
-            (10.0, 19.0, 7.0, 15.0)
+            (19.0, 7.0, 15.0)
         };
-        let icon = Rect::from_min_size(
+        let icon_slot = Rect::from_min_size(
             Pos2::new(button.left() + inset, button.center().y - side * 0.5),
             Vec2::splat(side),
         );
+        let icon = icon_slot.shrink(if reduced { 0.0 } else { 0.8 * pressure });
         let ink = if ready {
             pal.text
         } else {
-            mix(pal.weak, pal.window_bg, 0.16)
+            mix(pal.weak, pal.window_bg, 0.08)
         };
         let title = if copied == Some(index) {
-            let p = |x, y| icon.min + Vec2::new(x, y) * side;
+            let p = |x, y| icon.min + Vec2::new(x, y) * icon.width();
             painter.add(egui::Shape::line(
                 vec![p(0.10, 0.50), p(0.38, 0.78), p(0.90, 0.20)],
                 Stroke::new(2.0, pal.accent),
@@ -417,7 +476,7 @@ pub fn show_demo(
             &item.title
         };
         painter.text(
-            Pos2::new(icon.right() + gap, button.center().y),
+            Pos2::new(icon_slot.right() + gap, button.center().y),
             Align2::LEFT_CENTER,
             title,
             if ready {
@@ -469,7 +528,11 @@ mod tests {
     use super::*;
 
     fn commands() -> [BarItem; CELLS] {
-        crate::model::ActionId::ALL.map(|action| BarItem {
+        use crate::model::ActionId::*;
+        [
+            Search, Cut, OpenLink, Lookup, Copy, RevealFile, Spelling, Paste, Mail,
+        ]
+        .map(|action| BarItem {
             title: action.title().into(),
             glyph: action.into(),
             enabled: true,
@@ -517,10 +580,25 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(labels.len(), CELLS);
-        for (i, (label, clip)) in labels.into_iter().enumerate() {
+        assert_eq!(labels.len(), COLS + CELLS);
+        let (titles, commands) = labels.split_at(COLS);
+        for (column, (label, clip)) in titles.iter().enumerate() {
+            let header = column_title_rect(track, column);
+            let text = Rect::from_min_size(label.pos, label.galley.size());
+            assert_eq!(label.galley.text(), ["查阅", "编辑", "打开与发送"][column]);
+            assert_eq!(
+                label.galley.job.sections[0].format.font_id,
+                crate::theme::label_font(14.0)
+            );
+            assert!(clip.contains_rect(text) && header.contains_rect(text));
+            assert!(text.bottom() < cell_rect(track, column).top());
+            assert!((text.left() - header.left() - leading_inset(header.width())).abs() <= 1.0);
+        }
+        for (i, (label, clip)) in commands.iter().enumerate() {
             let rect = ctx.read_response(id.with(i)).unwrap().rect;
             assert_eq!(rect, cell_rect(track, i));
+            assert!((110.0..=116.0).contains(&track.height()));
+            assert_eq!(rect.height(), 28.0);
             assert!(track.contains_rect(rect));
             if i % COLS != 0 {
                 assert!(cell_rect(track, i - 1).right() < rect.left());
@@ -577,11 +655,17 @@ mod tests {
         assert!(focus(1));
         assert_eq!(run(Some(Enter), true), Some(1));
         assert_eq!(run(Some(ArrowDown), true), None);
-        assert!(focus(7)); // skip 4
+        assert!(focus(7)); // skip 4, stay under 编辑
+        assert_eq!(run(Some(ArrowRight), true), None);
+        assert!(focus(8));
+        assert_eq!(run(Some(ArrowRight), true), None);
+        assert!(focus(6)); // wrap within the same row
+        assert_eq!(run(Some(ArrowRight), true), None);
+        assert!(focus(7));
         assert_eq!(run(Some(ArrowUp), true), None);
         assert!(focus(1));
         assert_eq!(run(Some(ArrowRight), true), None);
-        assert!(focus(3)); // skip 2
+        assert!(focus(1)); // buttons 0 and 2 are disabled; never jump diagonally
         assert_eq!(run(Some(ArrowLeft), true), None);
         assert!(focus(1));
         assert_eq!(run(Some(Tab), true), None);
@@ -697,6 +781,21 @@ mod tests {
                 },
             );
             frame.textures_delta.clear();
+            // The glyph may depress; no label or hit rectangle follows it.
+            for (index, item) in items.iter().enumerate() {
+                let rect = cell_rect(track, index);
+                assert_eq!(ctx.read_response(id.with(index)).unwrap().rect, rect);
+                let text = frame
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == item.title => Some(t),
+                        _ => None,
+                    })
+                    .unwrap();
+                let expected_x = rect.left() + leading_inset(rect.width()) + 19.0 + 7.0;
+                assert!((text.pos.x - expected_x).abs() <= 0.51);
+            }
             let tints: Vec<_> = frame
                 .shapes
                 .iter()
@@ -729,6 +828,19 @@ mod tests {
             run(0.05 + f64::from(i) * 0.02, gap, None);
         }
         assert_eq!(run(0.3, gap, None), (None, vec![]));
+        let heading = column_title_rect(track, 1).center();
+        assert_eq!(run(0.31, heading, Some(true)), (None, vec![]));
+        assert_eq!(run(0.32, heading, Some(false)), (None, vec![]));
+        // Dispatch uses the incoming row-major position, not an enum or a column-major index.
+        for (index, item) in items.iter().enumerate() {
+            let center = cell_rect(track, index).center();
+            let t = 1.0 + index as f64;
+            assert_eq!(run(t, center, Some(true)).0, None);
+            assert_eq!(
+                run(t + 0.01, center, Some(false)).0,
+                item.enabled.then_some(index)
+            );
+        }
     }
 
     #[test]

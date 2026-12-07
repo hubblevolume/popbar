@@ -21,8 +21,7 @@ fn segment_position(motion: &SegmentMotion, now: f64) -> f32 {
 }
 
 pub fn switch(ui: &mut Ui, on: &mut bool, name: &str, pal: &Palette) -> Response {
-    let desired = Vec2::new(36.0, 24.0);
-    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
+    let (hit, mut resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
@@ -30,66 +29,51 @@ pub fn switch(ui: &mut Ui, on: &mut bool, name: &str, pal: &Palette) -> Response
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let reduce = crate::mac::reduce_motion();
-    let t = ui.ctx().animate_bool_with_time_and_easing(
-        resp.id,
-        *on,
-        if reduce { 0.0 } else { 0.14 },
-        egui::emath::easing::cubic_out,
-    );
-    let hover = ui.ctx().animate_bool_with_time_and_easing(
-        resp.id.with("hover"),
-        resp.hovered(),
-        if crate::mac::reduce_motion() {
-            0.0
-        } else {
-            0.10
-        },
-        egui::emath::easing::cubic_out,
-    );
-    // Both states are solid and clearly different, like the system switch:
-    // a light gray capsule when off, the accent colour when on.
-    let off = if pal.dark {
-        Color32::from_rgb(88, 88, 94)
+    // A binary choice reads immediately, including when Reduce Motion is on.
+    // Only the mark is 16 pt; the surrounding padding is also clickable.
+    let rect = egui::Rect::from_center_size(hit.center(), Vec2::splat(16.0));
+    let fill = if *on { pal.accent } else { pal.control_bg };
+    let tint = if resp.is_pointer_button_down_on() {
+        0.15
+    } else if resp.hovered() {
+        0.07
     } else {
-        Color32::from_rgb(207, 207, 213)
+        0.0
     };
-    let mut track = mix(off, pal.accent, t);
-    let lift = hover * if pal.dark { 0.05 } else { 0.20 };
-    track = mix(track, Color32::WHITE, lift);
-    let rect = rect.shrink2(Vec2::new(1.0, 2.0));
-    let radius = CornerRadius::same(10);
-    ui.painter().rect_filled(rect, radius, track);
-    ui.painter().rect_stroke(
+    ui.painter().rect(
         rect,
-        radius,
+        4,
+        mix(fill, pal.text, tint),
         Stroke::new(
-            0.6,
-            if pal.dark {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+            1.2,
+            if *on || resp.hovered() {
+                pal.accent
             } else {
-                Color32::from_rgba_unmultiplied(0, 0, 0, 18)
+                pal.weak
             },
         ),
         StrokeKind::Inside,
     );
-    let x = egui::lerp((rect.left() + 10.0)..=(rect.right() - 10.0), t);
-    let center = egui::pos2(x, rect.center().y);
-    let knob = egui::Rect::from_center_size(center, Vec2::splat(16.0));
-    let radius = CornerRadius::same(9);
-    ui.painter().rect_filled(
-        knob.translate(Vec2::new(0.0, 0.75)),
-        radius,
-        Color32::from_black_alpha(48),
-    );
-    ui.painter()
-        .rect_filled(knob, radius, Color32::from_rgb(255, 255, 255));
+    if *on {
+        let at = |x, y| rect.min + Vec2::new(x, y);
+        ui.painter().add(egui::Shape::line(
+            vec![at(3.5, 8.0), at(6.7, 11.2), at(12.6, 4.9)],
+            Stroke::new(
+                2.0,
+                if pal.dark {
+                    pal.window_bg
+                } else {
+                    Color32::WHITE
+                },
+            ),
+        ));
+    }
     if resp.has_focus() {
         ui.painter().rect_stroke(
-            rect.expand(2.0),
-            12,
+            rect.expand(3.0),
+            6,
             Stroke::new(1.5, pal.accent),
-            StrokeKind::Outside,
+            StrokeKind::Inside,
         );
     }
     resp.widget_info(|| {
@@ -289,4 +273,95 @@ pub fn button(ui: &mut Ui, text: &str, primary: bool, pal: &Palette) -> Response
     }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers, PointerButton, Rect, Shape};
+
+    #[test]
+    fn checkbox_paints_immediately_and_supports_keyboard_and_hit_padding() {
+        let ctx = egui::Context::default();
+        let mut on = false;
+        let mut run = |events: Vec<Event>, enabled| {
+            let mut hit = Rect::NOTHING;
+            let mut changed = false;
+            let mut focused = false;
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let resp = ui
+                        .add_enabled_ui(enabled, |ui| {
+                            switch(ui, &mut on, "测试", &crate::theme::main_palette(&ctx))
+                        })
+                        .inner;
+                    hit = resp.interact_rect;
+                    changed = resp.changed();
+                    focused = resp.has_focus();
+                },
+            );
+            frame.textures_delta.clear();
+            let body = Rect::from_center_size(hit.center(), Vec2::splat(16.0));
+            assert_eq!(hit.size(), Vec2::splat(24.0));
+            assert!(frame
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Rect(r) if r.rect == body)));
+            let check = frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Path(p) if p.points.len() == 3 && p.points.iter().all(|&pt| body.contains(pt))));
+            assert_eq!(
+                check, on,
+                "check must already agree with the value on the input frame"
+            );
+            if focused {
+                assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.rect == body.expand(3.0) && r.stroke.width >= 1.5)));
+            }
+            if changed {
+                assert!(frame
+                    .platform_output
+                    .events
+                    .iter()
+                    .map(|e| e.widget_info())
+                    .any(|w| w.role == egui::Role::CheckBox
+                        && w.enabled
+                        && w.selected == Some(on)
+                        && w.label.as_deref() == Some("测试")));
+            }
+            (hit, changed, focused, on)
+        };
+        let key = |key| {
+            vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        let (hit, _, _, _) = run(vec![], true);
+        assert_eq!(run(key(Key::Tab), true), (hit, false, true, false));
+        assert_eq!(run(key(Key::Space), true), (hit, true, true, true));
+        assert_eq!(run(key(Key::Enter), true), (hit, true, true, false));
+        let pos = hit.left_center() + Vec2::new(1.0, 0.0); // outside the painted mark
+        let click = |pressed| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+        assert!(!run(click(true), true).1);
+        assert!(run(click(false), true).1);
+        run(vec![], false);
+        assert!(!run(click(true), false).1);
+        assert!(run(click(false), false).3);
+        assert!(!run(key(Key::Space), false).1);
+    }
 }

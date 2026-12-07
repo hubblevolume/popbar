@@ -21,8 +21,8 @@ the menu-bar status item, Accessibility and clipboard APIs).
 
 ## Features
 
-- **Try a selection** — the home window opens with “书店” selected in an editable sentence. Copy it for in-place confirmation, or change the selection to see which of the nine fixed commands apply.
-- **Customize the cross-app toolbar** — switch commands on or off and change their order in the numbered list below. The Appearance preview follows that order; the practice grid stays put.
+- **Try a selection** — the compact 520 × 332 pt window opens with “书店” selected in an editable sentence. A folded bookmark marks the selection, and nine commands are grouped by purpose. Copy it for in-place confirmation, or change the selection to see which of the nine fixed commands apply.
+- **Customize the cross-app toolbar** — select a command to see its current position and move it up or down; its checkbox controls visibility independently. The Appearance preview follows that order; the practice grid stays put.
 - **Selection toolbar** — appears next to the cursor when you select text.
 - **Nine built-in actions** — Search, Open Link, Cut, Copy, Paste, Reveal in
   Finder, Dictionary, Email, Spelling.
@@ -33,7 +33,7 @@ the menu-bar status item, Accessibility and clipboard APIs).
 - **PopClip-style extensions** — discovers `.popclipext` bundles and runs their
   AppleScript or shell scripts. Drop a `.popclipext` folder or a
   `.popclipextz`/`.zip` onto the window to install one.
-- **Appearance** — adjustable size and opacity, automatic/light/dark/custom colours,
+- **Appearance** — adjustable size and opacity, automatic/light/dark colours or a custom colour wheel with live preview, Apply and Cancel,
   bar above or below the selection, optional labels.
 - **Menu-bar mode** — hide the Dock icon and live in the menu bar; launch at
   login is one switch.
@@ -145,15 +145,15 @@ is a macOS-only project, so the CI runs on macOS.
 
 ### 功能
 
-- **试一试划词**：打开主窗口，例句里的「书店」已被选中。点「拷贝」，原位会显示「已拷贝」；换一段选区，可用命令随之改变，九格位置不动。
-- **自定义跨 App 浮条**：在下方编号列表中开关命令、调整顺序。「外观」里的预览跟着更新，不会打乱首页的练习九格。
+- **试一试划词**：打开 520 × 332 pt 的主窗口，例句里的「书店」已被选中，选区末端带折角书签。点「拷贝」，原位会显示「已拷贝」；换一段选区，可用命令随之改变，九格位置不动。
+- **自定义跨 App 浮条**：点选命令即可看到当前位次，用同一组按钮上移或下移；行尾勾选框单独控制显隐。「外观」里的预览跟着更新，不会打乱首页的练习九格。
 - 内置 9 个操作：搜索、打开链接、剪切、拷贝、粘贴、在访达中显示、词典、电子邮件、拼写。
 - **两种唤起方式**
   - 剪贴板模式（默认，**无需授权**）：在任意 App 里按 ⌘C，操作栏就会出现在光标旁。
   - 辅助功能模式（可选开启）：直接监听其他 App 的选区，选中即出现。
 - **兼容 PopClip 扩展**：自动读取 `.popclipext`，运行其中的 AppleScript 或 shell 脚本；
   把 `.popclipext` 文件夹或 `.popclipextz`/`.zip` 拖进窗口即可安装。
-- **外观可调**：可输入或微调大小与不透明度，支持自动/浅色/深色/自定义配色、在选区上方或下方、是否显示文字。
+- **外观可调**：可输入或微调大小与不透明度，支持自动、浅色、深色配色，也可用色环和方块直接取色，预览后应用或取消。可选浮条位置和文字标签。
 - **菜单栏模式**：可隐藏 Dock 图标，只驻留菜单栏；支持开机自启。
 - 针对 Word 做了适配：跨页选中时通过 Apple Events 取回完整选区。
 

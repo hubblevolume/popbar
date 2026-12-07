@@ -28,6 +28,29 @@ static BOOL PBReduceMotion(void) {
 // need different optical sizes to look equally weighted in the same slot.
 static NSImage *PBSymbol(NSString *name, CGFloat points) {
     if (!name.length || !isfinite(points) || points <= 0) return nil;
+    // The small standalone AppKit host has no Rust renderer. Keep the native
+    // symbol path for it and for extension glyphs outside our nine marks.
+    extern uint32_t pb_action_glyph_rgba(const char *, uint8_t *, size_t) __attribute__((weak_import));
+    if (pb_action_glyph_rgba && points >= 4 && points <= 64) {
+        static NSCache<NSString *, NSImage *> *cache;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ cache = [[NSCache alloc] init]; cache.countLimit = 96; });
+        NSString *key = [NSString stringWithFormat:@"%@-%g", name, (double)points];
+        NSImage *cached = [cache objectForKey:key];
+        if (cached) return cached;
+        NSInteger side = (NSInteger)ceil(points * 2);
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+            pixelsWide:side pixelsHigh:side bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
+            isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
+            bytesPerRow:side*4 bitsPerPixel:32];
+        if (rep.bitmapData && pb_action_glyph_rgba(name.UTF8String, rep.bitmapData, (size_t)side)) {
+            rep.size = NSMakeSize(points, points);
+            NSImage *mark = [[NSImage alloc] initWithSize:rep.size];
+            [mark addRepresentation:rep]; mark.template = YES;
+            [cache setObject:mark forKey:key];
+            return mark;
+        }
+    }
     NSImage *image = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
     if (!image) image = [NSImage imageWithSystemSymbolName:@"ellipsis.circle" accessibilityDescription:nil];
     CGFloat extent = 0.88;
@@ -113,13 +136,22 @@ uint32_t pb_symbol_rgba(const char *symbol, uint8_t *rgba, size_t pixels) {
     return pb_symbol_rgba_at_size(symbol, rgba, pixels, MIN(20, pixels));
 }
 
+// This is paint only, even for clients that hit-test the layer tree directly.
+@interface PBSelectionStroke : CALayer
+@end
+@implementation PBSelectionStroke
+- (CALayer *)hitTest:(CGPoint)point { (void)point; return nil; }
+@end
+
 @interface PBPopupView : NSView
 @property(nonatomic, strong) NSColor *fillColor;
 @property(nonatomic, strong) CAShapeLayer *rimLayer;
+@property(nonatomic, weak) CALayer *selectionStroke;
 @property(nonatomic) CGFloat radius;
 - (BOOL)containsPoint:(NSPoint)point;
 - (void)updateRim;
-- (void)settleRim;
+- (void)showSelectionStrokeWithColor:(NSColor *)color;
+- (void)cancelSelectionStroke;
 @end
 
 @implementation PBPopupView
@@ -155,21 +187,101 @@ uint32_t pb_symbol_rgba(const char *symbol, uint8_t *rgba, size_t pixels) {
     if (path) CGPathRelease(path);
 }
 
+- (void)cancelSelectionStroke {
+    CALayer *stroke = _selectionStroke;
+    if (!stroke) return;
+    _selectionStroke = nil;
+    [stroke removeFromSuperlayer];
+    [stroke removeAllAnimations];
+}
+
+- (void)showSelectionStrokeWithColor:(NSColor *)color {
+    CALayer *host = self.layer;
+    CGRect b = host.bounds;
+    CGFloat h = 1.5, inset = 1.5;
+    CGFloat w = MIN(68, 0.40 * CGRectGetWidth(b));
+    if (w <= 0 || CGRectGetHeight(b) < 2 * inset + h) return;
+    // Keep even a very short, round bar's stroke inside its shoulders.
+    CGFloat r = MIN(_radius, MIN(CGRectGetWidth(b), CGRectGetHeight(b)) / 2);
+    if (r > inset) w = MIN(w, CGRectGetWidth(b) - 2 * (r - sqrt(inset * (2 * r - inset))));
+
+    CALayer *stroke = [PBSelectionStroke layer];
+    stroke.name = @"popbar.selectionStroke";
+    stroke.bounds = CGRectMake(0, 0, w, h);
+    stroke.position = CGPointMake(CGRectGetMidX(b), host.contentsAreFlipped
+        ? CGRectGetMinY(b) + inset + h / 2 : CGRectGetMaxY(b) - inset - h / 2);
+    stroke.backgroundColor = [color colorWithAlphaComponent:1].CGColor;
+    stroke.cornerRadius = h / 2;
+    stroke.zPosition = 1;
+    stroke.opacity = 0;
+    CABasicAnimation *grow = [CABasicAnimation animationWithKeyPath:@"bounds.size.width"];
+    grow.fromValue = @(MIN(w, 8));
+    grow.toValue = @(w);
+    grow.duration = 0.115;
+    grow.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    CAKeyframeAnimation *fade = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
+    fade.values = @[@0.55, @0.55, @0];
+    fade.keyTimes = @[@0, @0.5, @1];
+    fade.duration = 0.160;
+
+    __weak PBPopupView *owner = self;
+    __weak CALayer *original = stroke;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [CATransaction setCompletionBlock:^{
+        // A cancelled animation can also complete. Never touch a replacement.
+        PBPopupView *bar = owner;
+        CALayer *finished = original;
+        if (finished && bar.selectionStroke == finished) [bar cancelSelectionStroke];
+    }];
+    [host addSublayer:stroke];
+    _selectionStroke = stroke;
+    [stroke addAnimation:grow forKey:@"popbar.signatureExpand"];
+    [stroke addAnimation:fade forKey:@"popbar.signatureFade"];
+    [CATransaction commit];
+}
+
 - (void)viewDidChangeBackingProperties {
     [super viewDidChangeBackingProperties];
     [self updateRim];
 }
-
-- (void)settleRim {
-    if (PBReduceMotion()) return;
-    CABasicAnimation *settle = [CABasicAnimation animationWithKeyPath:@"opacity"];
-    settle.fromValue = @0.55;
-    settle.toValue = @1;
-    settle.duration = 0.09;
-    settle.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-    [_rimLayer addAnimation:settle forKey:@"popbar.rimSettle"];
-}
 @end
+
+// Keep AppKit's backing-layer anchor and layout untouched. Offset the scale so
+// the glyph's center, rather than a possibly off-center anchor, is its pivot.
+// Translation is in the superlayer's coordinates, including inherited flips.
+static NSValue *PBGlyphPose(CALayer *glyph, CGFloat lift, CGFloat scale) {
+    CATransform3D pose = CATransform3DMakeScale(scale, scale, 1);
+    if (scale != 1) {
+        pose.m41 = (scale - 1) * (glyph.anchorPoint.x - 0.5) * CGRectGetWidth(glyph.bounds);
+        pose.m42 = (scale - 1) * (glyph.anchorPoint.y - 0.5) * CGRectGetHeight(glyph.bounds);
+    }
+    pose.m42 += glyph.superlayer.contentsAreFlipped ? -lift : lift;
+    return [NSValue valueWithCATransform3D:pose];
+}
+
+// Called with implicit actions disabled. One animation owns each property;
+// always install its final model value so detaching a bar needs no cleanup.
+static void PBTransition(CALayer *layer, NSString *property, NSString *key,
+                         id from, id to, CFTimeInterval duration) {
+    if (!layer) return;
+    if (duration > 0 && !from) {
+        CABasicAnimation *active = (CABasicAnimation *)[layer animationForKey:key];
+        // A rapid reversal may precede the first commit: the presentation
+        // layer does not exist yet, but the outgoing animation has a start.
+        from = active ? ([layer.presentationLayer valueForKey:property] ?: active.fromValue)
+                      : [layer valueForKey:property];
+    }
+    [layer removeAnimationForKey:key];
+    [layer setValue:to forKey:property];
+    if (duration <= 0 || [from isEqual:to]) return;
+    CABasicAnimation *animation = [CABasicAnimation animationWithKeyPath:property];
+    animation.fromValue = from;
+    animation.toValue = to;
+    animation.duration = duration;
+    animation.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    [layer addAnimation:animation forKey:key];
+}
 
 @interface PBPopupButton : NSButton
 @property(nonatomic, strong) NSImageView *glyphView;
@@ -177,13 +289,26 @@ uint32_t pb_symbol_rgba(const char *symbol, uint8_t *rgba, size_t pixels) {
 @property(nonatomic, strong) CALayer *hoverLayer;
 @property(nonatomic, strong) NSColor *foreground;
 @property(nonatomic, strong) NSColor *hoverText;
-- (void)refreshHover;
+- (BOOL)prepareAtWindowPoint:(NSPoint)point entering:(BOOL)entering;
+- (void)setInkPressed:(BOOL)pressed;
+@end
+
+// The mouse tracker can highlight the cell directly without sending
+// -[NSButton highlight:]. Keep native drag-out/re-entry tracking in charge.
+@interface PBPopupButtonCell : NSButtonCell
+@end
+@implementation PBPopupButtonCell
+- (void)highlight:(BOOL)flag withFrame:(NSRect)frame inView:(NSView *)view {
+    [super highlight:flag withFrame:frame inView:view];
+    if ([view isKindOfClass:PBPopupButton.class]) [(PBPopupButton *)view setInkPressed:flag];
+}
 @end
 
 @implementation PBPopupButton {
     NSTrackingArea *_tracking;
-    BOOL _hovered;
+    BOOL _hovered, _inkPressed, _trackingMouse;
 }
++ (Class)cellClass { return PBPopupButtonCell.class; }
 
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return self.enabled; }
 - (BOOL)needsPanelToBecomeKey { return NO; }
@@ -202,59 +327,87 @@ uint32_t pb_symbol_rgba(const char *symbol, uint8_t *rgba, size_t pixels) {
     [self addTrackingArea:_tracking];
 }
 
-- (void)updateInkAfterRelease:(BOOL)release {
-    BOOL selected = self.enabled && (_hovered || self.highlighted);
+- (void)updateInkWithDuration:(CFTimeInterval)duration entering:(BOOL)entering {
+    BOOL pressed = _inkPressed && self.enabled;
+    BOOL selected = self.enabled && (_hovered || pressed);
+    BOOL motion = self.enabled && !PBReduceMotion();
+    BOOL lifted = motion && _hovered && !pressed;
+    BOOL appear = motion && entering && !selected;
+    if (!motion || pressed) duration = 0;
     NSColor *ink = selected ? _hoverText : _foreground;
     if (!self.enabled) ink = [ink colorWithAlphaComponent:0.40 * ink.alphaComponent];
-    float opacity = selected ? (self.highlighted ? 0.82 : 1.0) : 0.0;
-    float previous = _hoverLayer.opacity;
-    [_hoverLayer removeAnimationForKey:@"popbar.release"];
+
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _glyphView.contentTintColor = ink;
     _labelView.textColor = ink;
-    _hoverLayer.opacity = opacity;
-    if (release && previous != opacity && !PBReduceMotion()) {
-        CABasicAnimation *settle = [CABasicAnimation animationWithKeyPath:@"opacity"];
-        settle.fromValue = @(previous);
-        settle.toValue = @(opacity);
-        settle.duration = 0.08;
-        settle.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-        [_hoverLayer addAnimation:settle forKey:@"popbar.release"];
+    PBTransition(_hoverLayer, @"opacity", @"popbar.fill", nil,
+                 @(pressed ? 0.82f : selected ? 1.f : 0.f), duration);
+    CALayer *glyph = _glyphView.layer;
+    if (glyph) {
+        PBTransition(glyph, @"transform", @"popbar.glyphPose",
+                     appear ? PBGlyphPose(glyph, -1, 1) : nil,
+                     PBGlyphPose(glyph, lifted ? 1 : 0, lifted ? 1.06 : 1),
+                     appear ? 0.120 : duration);
+        PBTransition(glyph, @"opacity", @"popbar.glyphOpacity", appear ? @0.8f : nil,
+                     @1.f, appear ? 0.120 : duration);
     }
     [CATransaction commit];
 }
 
-- (void)highlight:(BOOL)flag {
-    BOOL wasHighlighted = self.highlighted;
-    [super highlight:flag];
-    // Press updates immediately, even if a prior release is still settling.
-    // Only the button's highlight fill gets a short release animation.
-    if (self.highlighted != wasHighlighted) [self updateInkAfterRelease:wasHighlighted];
-}
-
-- (void)updateHoverAtWindowPoint:(NSPoint)point {
-    PBPopupView *bar = (PBPopupView *)self.superview;
-    BOOL hovered = self.enabled && NSPointInRect([self convertPoint:point fromView:nil], self.bounds) &&
-                   [bar containsPoint:[bar convertPoint:point fromView:nil]];
-    if (_hovered != hovered) {
-        _hovered = hovered;
-        [self updateInkAfterRelease:NO];
+- (void)setInkPressed:(BOOL)pressed {
+    pressed = pressed && self.enabled;
+    if (_trackingMouse && !pressed) {
+        NSEvent *event = NSApp.currentEvent;
+        if (event.window == self.window &&
+            (event.type == NSEventTypeLeftMouseDragged || event.type == NSEventTypeLeftMouseUp)) {
+            _hovered = [self containsWindowPoint:event.locationInWindow];
+        }
     }
+    if (pressed == _inkPressed) return;
+    _inkPressed = pressed;
+    if (pressed) [(PBPopupView *)self.superview cancelSelectionStroke];
+    [self updateInkWithDuration:pressed ? 0 : 0.080 entering:NO];
 }
 
-- (void)refreshHover {
-    [self updateHoverAtWindowPoint:self.window.mouseLocationOutsideOfEventStream];
-    [self updateInkAfterRelease:NO];
+- (void)highlight:(BOOL)flag {
+    [super highlight:flag];
+    [self setInkPressed:flag];
 }
-- (void)mouseEntered:(NSEvent *)event { [self updateHoverAtWindowPoint:event.locationInWindow]; }
-- (void)mouseMoved:(NSEvent *)event { [self updateHoverAtWindowPoint:event.locationInWindow]; }
-- (void)mouseExited:(NSEvent *)event {
-    (void)event;
-    if (!_hovered) return;
-    _hovered = NO;
-    [self updateInkAfterRelease:NO];
+
+- (void)mouseDown:(NSEvent *)event {
+    if (!self.enabled) { [super mouseDown:event]; return; }
+    // AppKit can enter its synchronous mouse tracker without first calling
+    // either public highlight method. Paint down before handing it the event.
+    _trackingMouse = YES;
+    _hovered = [self containsWindowPoint:event.locationInWindow];
+    [self setInkPressed:YES];
+    [super mouseDown:event]; // Owns dragging, cancellation and target/action.
+    [self setInkPressed:NO];
+    _trackingMouse = NO;
 }
+
+- (BOOL)containsWindowPoint:(NSPoint)point {
+    PBPopupView *bar = (PBPopupView *)self.superview;
+    return self.enabled && NSPointInRect([self convertPoint:point fromView:nil], self.bounds) &&
+           [bar containsPoint:[bar convertPoint:point fromView:nil]];
+}
+
+- (BOOL)prepareAtWindowPoint:(NSPoint)point entering:(BOOL)entering {
+    _hovered = [self containsWindowPoint:point];
+    [self updateInkWithDuration:0 entering:entering];
+    return _hovered;
+}
+
+- (void)setPointerHovered:(BOOL)hovered {
+    if (_hovered == hovered) return;
+    _hovered = hovered;
+    if (hovered) [(PBPopupView *)self.superview cancelSelectionStroke];
+    [self updateInkWithDuration:hovered ? 0.100 : 0.075 entering:NO];
+}
+- (void)mouseEntered:(NSEvent *)event { [self setPointerHovered:[self containsWindowPoint:event.locationInWindow]]; }
+- (void)mouseMoved:(NSEvent *)event { [self setPointerHovered:[self containsWindowPoint:event.locationInWindow]]; }
+- (void)mouseExited:(NSEvent *)event { (void)event; [self setPointerHovered:NO]; }
 @end
 
 @interface PBPopupPanel : NSPanel
@@ -297,14 +450,21 @@ static BOOL PBFrame(double x, double y, const PBStyle *style, const PBItem *item
     return YES;
 }
 
-static NSTextField *PBLabel(NSString *title, NSFont *font, CGFloat width, CGFloat centerY) {
+static NSTextField *PBLabel(NSString *title, NSFont *font, CGFloat x, CGFloat width, CGFloat centerY) {
     NSTextField *label = [NSTextField labelWithString:title];
     label.font = font;
-    label.lineBreakMode = NSLineBreakByTruncatingTail;
+    // AppKit's truncation cell reserves room for an ellipsis even when all the
+    // glyphs fit the measured ink rect. Only truncate genuinely capped labels.
+    CGFloat inkWidth = [title sizeWithAttributes:@{NSFontAttributeName:font}].width;
+    label.lineBreakMode = inkWidth <= width ? NSLineBreakByClipping : NSLineBreakByTruncatingTail;
     label.alignment = NSTextAlignmentCenter;
     [label setAccessibilityElement:NO];
     CGFloat height = ceil(label.fittingSize.height);
-    label.frame = NSMakeRect(0, centerY - height / 2, width, height);
+    // RowLayout budgets ink width; even a borderless native label reserves
+    // horizontal alignment insets. Fit its cell around the same text rect.
+    NSEdgeInsets insets = label.alignmentRectInsets;
+    label.frame = NSMakeRect(x - insets.left, centerY - height / 2,
+                             width + insets.left + insets.right, height);
     return label;
 }
 
@@ -326,8 +486,7 @@ static PBPopupView *PBMakeBar(PBPopupPanel *panel, NSSize size, const PBStyle *s
     CGFloat fontSize = MAX(1, MIN(requestedSize, size.height * 0.65));
     NSFont *font = [NSFont systemFontOfSize:fontSize weight:NSFontWeightMedium];
     if (style->passive) {
-        NSTextField *notice = PBLabel(PBString(items[0].title), font, MAX(0, size.width - 16), size.height / 2);
-        [notice setFrameOrigin:NSMakePoint(8, NSMinY(notice.frame))];
+        NSTextField *notice = PBLabel(PBString(items[0].title), font, 8, MAX(0, size.width - 16), size.height / 2);
         notice.textColor = foreground;
         [bar addSubview:notice];
         return bar;
@@ -381,9 +540,8 @@ static PBPopupView *PBMakeBar(PBPopupPanel *panel, NSSize size, const PBStyle *s
             button.glyphView = glyph;
         }
         if (labelWidth > 0) {
-            NSTextField *label = PBLabel(title, font, labelWidth, centerY);
+            NSTextField *label = PBLabel(title, font, x + side + gap, labelWidth, centerY);
             label.wantsLayer = YES;
-            [label setFrameOrigin:NSMakePoint(x + side + gap, NSMinY(label.frame))];
             [button addSubview:label];
             button.labelView = label;
         }
@@ -467,8 +625,24 @@ void pb_panel_show(void *handle, double x, double y, const PBStyle *style,
         if (panel.generation != generation) return;
         [bar updateRim];
         if (!passive) {
-            for (PBPopupButton *button in bar.subviews) [button refreshHover];
-            if (entering) [bar settleRim];
+            // Sample the pointer once in final window geometry. All glyphs
+            // enter in one transaction; an already-hovered glyph starts posed.
+            BOOL hasEnabled = NO, initiallyHovered = NO;
+            [CATransaction begin];
+            // The window's first display attaches AppKit's glyph layers and
+            // resets their geometry. Do it before posing, in this transaction,
+            // so the first frame uses the actual host orientation and scale.
+            [panel displayIfNeeded];
+            if (panel.generation != generation) { [CATransaction commit]; return; }
+            NSPoint pointer = panel.mouseLocationOutsideOfEventStream;
+            for (PBPopupButton *button in bar.subviews) {
+                if (button.enabled) hasEnabled = YES;
+                if ([button prepareAtWindowPoint:pointer entering:entering]) initiallyHovered = YES;
+            }
+            if (entering && hasEnabled && !initiallyHovered && !PBReduceMotion()) {
+                [bar showSelectionStrokeWithColor:PBColor(style->foreground)];
+            }
+            [CATransaction commit];
         }
         if (panel.generation != generation) return;
         // Content, hit regions, and mouse routing are already final at order-in.

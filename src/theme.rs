@@ -56,25 +56,25 @@ pub fn main_palette(ctx: &Context) -> Palette {
     let mut pal = palette(ctx);
     let rgb = |r, g, b| Color32::from_rgb(r, g, b);
     if pal.dark {
-        pal.window_bg = rgb(24, 26, 30);
-        pal.card_bg = rgb(37, 41, 50);
-        pal.card_stroke = rgb(57, 64, 77);
-        pal.group_bg = rgb(30, 33, 40);
-        pal.control_bg = rgb(35, 39, 47);
-        pal.text = rgb(240, 243, 248);
-        pal.weak = rgb(180, 189, 203);
-        pal.accent = rgb(152, 194, 252);
-        pal.hover_bg = rgb(53, 62, 76);
+        pal.window_bg = rgb(24, 30, 31);
+        pal.card_bg = rgb(31, 39, 41);
+        pal.card_stroke = rgb(62, 74, 75);
+        pal.group_bg = rgb(29, 36, 38);
+        pal.control_bg = rgb(36, 45, 47);
+        pal.text = rgb(240, 244, 241);
+        pal.weak = rgb(183, 197, 192);
+        pal.accent = rgb(137, 218, 181);
+        pal.hover_bg = rgb(43, 62, 56);
     } else {
-        pal.window_bg = rgb(240, 241, 243);
-        pal.card_bg = rgb(253, 253, 254);
-        pal.card_stroke = rgb(211, 218, 228);
-        pal.group_bg = rgb(239, 242, 247);
-        pal.control_bg = rgb(246, 247, 249);
-        pal.text = rgb(31, 38, 51);
-        pal.weak = rgb(70, 82, 101);
-        pal.accent = rgb(24, 87, 167);
-        pal.hover_bg = rgb(233, 238, 246);
+        pal.window_bg = rgb(242, 244, 240);
+        pal.card_bg = rgb(253, 253, 249);
+        pal.card_stroke = rgb(212, 220, 214);
+        pal.group_bg = rgb(237, 241, 236);
+        pal.control_bg = rgb(248, 249, 245);
+        pal.text = rgb(30, 44, 39);
+        pal.weak = rgb(75, 92, 84);
+        pal.accent = rgb(25, 108, 80);
+        pal.hover_bg = rgb(228, 240, 231);
     }
     pal
 }
