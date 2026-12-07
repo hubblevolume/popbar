@@ -589,8 +589,12 @@ impl PopBarApp {
             (Section::Software, "软件"),
         ] {
             let selected = self.current_section == section;
-            let ink = if selected { pal.text } else { pal.weak };
-            let font = FontId::proportional(13.0);
+            let ink = if selected { pal.accent } else { pal.weak };
+            let font = if selected {
+                theme::main_emphasis_font(13.0)
+            } else {
+                FontId::proportional(13.0)
+            };
             let slot = if section == Section::Trigger {
                 80.0
             } else {
@@ -602,12 +606,15 @@ impl PopBarApp {
             });
             if selected {
                 let current = rect.shrink2(egui::vec2(0.0, 2.0));
-                ui.painter().rect_filled(current, 6.0, pal.card_bg);
-                ui.painter().rect_stroke(
-                    current,
-                    6.0,
-                    Stroke::new(1.0, pal.card_stroke),
-                    StrokeKind::Inside,
+                ui.painter()
+                    .rect_filled(current, 5.0, theme::mix(pal.window_bg, pal.accent, 0.12));
+                let y = current.bottom() - 1.0;
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(current.left() + 7.0, y),
+                        Pos2::new(current.right() - 7.0, y),
+                    ],
+                    Stroke::new(2.0, pal.accent),
                 );
             } else if resp.hovered() {
                 ui.painter()
@@ -665,13 +672,14 @@ impl PopBarApp {
         });
         // The selected sentence and the commands belong to one surface.
         let field = ui.allocate_space(egui::vec2(ui.available_width(), 49.0)).1;
+        ui.painter().rect_filled(field, 5.0, pal.group_bg);
         let mut editor =
             ui.new_child(UiBuilder::new().max_rect(field.shrink2(egui::vec2(2.0, 3.0))));
         editor.set_clip_rect(ui.clip_rect().intersect(field));
         let dragging = self.draw_editor(&mut editor, pal);
         if self.demo_keyboard && ui.memory(|m| m.has_focus(doc_id())) {
             ui.painter()
-                .rect_stroke(field, 4.0, Stroke::new(1.4, pal.accent), StrokeKind::Inside);
+                .rect_stroke(field, 5.0, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
         }
         let lane = ui
             .allocate_space(egui::vec2(ui.available_width(), bar::DEMO_TRACK_HEIGHT))

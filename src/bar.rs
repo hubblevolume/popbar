@@ -353,17 +353,49 @@ pub fn show_demo(
     let clip = painter.clip_rect();
     for (column, title) in COLUMN_TITLES.iter().enumerate() {
         let header = column_title_rect(track, column);
+        // Keep group boundaries visible even with no selection. These are paint
+        // only: they never take focus or change a command's hit target.
+        if column > 0 {
+            let x = header.left() - 1.0;
+            painter.line_segment(
+                [
+                    Pos2::new(x, track.top() + 5.0),
+                    Pos2::new(x, track.bottom() - 4.0),
+                ],
+                Stroke::new(1.0, crate::theme::mix(pal.card_bg, pal.weak, 0.30)),
+            );
+        }
         if header.intersects(clip) {
-            painter.with_clip_rect(header).text(
-                Pos2::new(
-                    header.left() + leading_inset(header.width()),
-                    header.center().y,
-                ),
+            let left = header.left() + leading_inset(header.width());
+            let cy = header.center().y;
+            let mark = match (column, pal.dark) {
+                (1, true) => Color32::from_rgb(241, 192, 116),
+                (1, false) => Color32::from_rgb(149, 93, 21),
+                (2, true) => Color32::from_rgb(147, 197, 238),
+                (2, false) => Color32::from_rgb(39, 100, 153),
+                _ => pal.accent,
+            };
+            let hp = painter.with_clip_rect(header);
+            hp.rect_filled(
+                Rect::from_center_size(Pos2::new(left - 4.0, cy), egui::vec2(2.0, 12.0)),
+                1.5,
+                mark,
+            );
+            let label = hp.text(
+                Pos2::new(left, cy),
                 Align2::LEFT_CENTER,
                 *title,
                 crate::theme::label_font(14.0),
-                pal.weak,
+                pal.text,
             );
+            let x0 = label.right() + 7.0;
+            let x1 = header.right() - 5.0;
+            if x1 > x0 {
+                hp.line_segment(
+                    [Pos2::new(x0, cy), Pos2::new(x1, cy)],
+                    Stroke::new(1.0, crate::theme::mix(pal.card_bg, mark, 0.55)),
+                );
+            }
         }
     }
     if interactive {
