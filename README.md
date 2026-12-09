@@ -35,8 +35,7 @@ the menu-bar status item, Accessibility and clipboard APIs).
   `.popclipextz`/`.zip` onto the window to install one.
 - **Appearance** — adjustable size and opacity, automatic/light/dark colours or a custom colour wheel with live preview, Apply and Cancel,
   bar above or below the selection, optional labels.
-- **Menu-bar mode** — hide the Dock icon and live in the menu bar; launch at
-  login is one switch.
+- **Menu-bar mode** — hide the Dock icon even when macOS temporarily hides the menu-bar item. To reopen the window, open PopBar again from Finder or Spotlight. Opening the window does not turn the mode off. Launch at login is a separate setting.
 - **Microsoft Word aware** — asks Word for the full selection so translating a
   paragraph that spans a page break still sends the whole text.
 
@@ -154,7 +153,7 @@ is a macOS-only project, so the CI runs on macOS.
 - **兼容 PopClip 扩展**：自动读取 `.popclipext`，运行其中的 AppleScript 或 shell 脚本；
   把 `.popclipext` 文件夹或 `.popclipextz`/`.zip` 拖进窗口即可安装。
 - **外观可调**：可输入或微调大小与不透明度，支持自动、浅色、深色配色，也可用色环和方块直接取色，预览后应用或取消。可选浮条位置和文字标签。
-- **菜单栏模式**：可隐藏 Dock 图标，只驻留菜单栏；支持开机自启。
+- **菜单栏模式**：隐藏 Dock 图标。即使 macOS 暂时不显示菜单栏图标，这个选项也会保留。可以从访达或聚焦搜索再次打开 PopBar 窗口，不必关闭菜单栏模式。支持开机自启。
 - 针对 Word 做了适配：跨页选中时通过 Apple Events 取回完整选区。
 
 界面目前是简体中文，欢迎提交其他语言的本地化。

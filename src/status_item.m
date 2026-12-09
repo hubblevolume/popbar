@@ -222,22 +222,6 @@ uint32_t pb_status_set_mode(void *handle, uint32_t only) {
     }
 }
 
-uint32_t pb_status_placed(void *handle) {
-    @autoreleasepool {
-        PBStatusController *controller = (__bridge PBStatusController *)handle;
-        NSStatusBarButton *button = controller.item.button;
-        NSWindow *window = button.window;
-        // When the menu bar is full, macOS parks the item's window off screen
-        // (observed at y = -33, height 33) and leaves it with no screen.
-        if (!window || !window.screen) return 0;
-        NSRect frame = window.frame;
-        NSRect screen = window.screen.frame;
-        if (NSIsEmptyRect(NSIntersectionRect(frame, screen))) return 0;
-        if (NSMaxY(frame) < NSMaxY(screen) - 60.0) return 0;
-        return 1;
-    }
-}
-
 int32_t pb_status_take_command(void *handle) {
     PBStatusController *controller = (__bridge PBStatusController *)handle;
     int32_t command = controller.command;

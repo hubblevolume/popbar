@@ -635,16 +635,17 @@ fn trigger(
             true,
             pal,
         );
+        let menu_only_requested = settings.menu_bar_only;
         changed |= toggle(
             &mut cols[1],
             "仅在菜单栏显示",
             if status_available {
-                "隐藏 Dock 图标，点菜单栏图标重开"
+                "隐藏 Dock 图标，可从访达重开"
             } else {
                 "菜单栏入口不可用，保留 Dock 图标"
             },
             &mut settings.menu_bar_only,
-            status_available,
+            status_available || menu_only_requested,
             pal,
         );
     });

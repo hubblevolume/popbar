@@ -54,7 +54,6 @@ extern "C" {
     ) -> *mut c_void;
     fn pb_status_destroy(handle: *mut c_void);
     fn pb_status_set_mode(handle: *mut c_void, only: u32) -> u32;
-    fn pb_status_placed(handle: *mut c_void) -> u32;
     fn pb_status_take_command(handle: *mut c_void) -> i32;
     fn pb_status_prepare_hidden_start(handle: *mut c_void);
     fn pb_status_open_window(handle: *mut c_void);
@@ -206,12 +205,6 @@ impl StatusItem {
 
     pub fn set_mode(&self, only: bool) -> bool {
         unsafe { pb_status_set_mode(self.handle.as_ptr(), u32::from(only)) != 0 }
-    }
-
-    /// Whether macOS put the item in a menu bar. A full menu bar parks it
-    /// off screen, where it can neither be seen nor clicked.
-    pub fn placed(&self) -> bool {
-        unsafe { pb_status_placed(self.handle.as_ptr()) != 0 }
     }
 
     pub fn prepare_hidden_start(&self) {

@@ -119,8 +119,9 @@ pub struct PopBarApp {
     selection_watch: Option<selectionwatch::Watcher>,
     selection_authorized: bool,
     status_item: Option<StatusItem>,
-    status_checked_at: Option<Instant>,
-    status_unplaced: u32,
+    // Effective AppKit mode, not the saved preference. They can differ if a
+    // native entry point could not be created on this launch.
+    menu_bar_active: bool,
     menu_window_hidden: bool,
     quitting: bool,
 }
@@ -151,8 +152,7 @@ impl PopBarApp {
         if settings.menu_bar_only && !menu_window_hidden && screenshot.is_none() {
             // Never leave the user with neither a status item nor a Dock icon.
             mac::restore_regular_activation();
-            settings.menu_bar_only = false;
-            settings.save();
+            // Keep the requested mode for the next launch.
         }
 
         let extensions = if screenshot.is_some() {
@@ -220,8 +220,7 @@ impl PopBarApp {
             selection_watch: None,
             selection_authorized: false,
             status_item,
-            status_checked_at: None,
-            status_unplaced: 0,
+            menu_bar_active: menu_window_hidden,
             menu_window_hidden,
             quitting: false,
         }
@@ -235,7 +234,7 @@ impl PopBarApp {
         });
         self.menu_window_hidden = false;
         // Opening a window must not bring the Dock icon back in menu-bar mode.
-        if self.settings.menu_bar_only {
+        if self.menu_bar_active {
             if let Some(item) = &self.status_item {
                 item.set_mode(true);
             }
@@ -253,11 +252,11 @@ impl PopBarApp {
     }
 
     fn apply_display_mode(&mut self, ctx: &Context, only: bool) -> bool {
-        if !self
-            .status_item
-            .as_ref()
-            .is_some_and(|item| item.set_mode(only))
-        {
+        let applied = match &self.status_item {
+            Some(item) => item.set_mode(only),
+            None => !only && !self.menu_bar_active,
+        };
+        if !applied {
             self.toast = Some(Toast {
                 text: "暂时无法使用菜单栏入口，窗口和 Dock 图标会保留".to_owned(),
                 at: ctx.input(|input| input.time),
@@ -266,10 +265,7 @@ impl PopBarApp {
             return false;
         }
         self.settings.menu_bar_only = only;
-        // Layout is asynchronous; let the item settle before checking that the
-        // system actually placed it in the bar.
-        self.status_checked_at = Some(Instant::now());
-        self.status_unplaced = 0;
+        self.menu_bar_active = only;
         if only {
             self.prefs.pending = None;
             self.menu_window_hidden = true;
@@ -278,26 +274,6 @@ impl PopBarApp {
             self.open_window(ctx, false);
         }
         true
-    }
-
-    /// macOS silently parks status items it cannot fit (with a full menu bar
-    /// they never appear). Without this, menu-bar-only mode can leave the app
-    /// with no visible entry point at all. Restore the Dock icon and the window.
-    fn fall_back_from_hidden_status_item(&mut self, ctx: &Context) {
-        if let Some(item) = &self.status_item {
-            item.set_mode(false);
-        } else {
-            mac::restore_regular_activation();
-        }
-        self.settings.menu_bar_only = false;
-        self.settings.save();
-        self.menu_window_hidden = false;
-        self.open_window(ctx, false);
-        self.toast = Some(Toast {
-            text: "菜单栏已满，PopBar 图标被系统隐藏了；已恢复 Dock 图标".to_owned(),
-            at: ctx.input(|input| input.time),
-            ok: false,
-        });
     }
 
     fn refresh_extensions(&mut self) {
@@ -1467,38 +1443,8 @@ impl eframe::App for PopBarApp {
         if self.quitting {
             return;
         }
-        // Keep the Dock icon away for as long as menu-bar mode is on, even
-        // when the home window is open. AppKit only changes
-        // the policy when it differs, so this is a cheap property check.
-        if self.settings.menu_bar_only {
-            let due = match self.status_checked_at {
-                None => {
-                    self.status_checked_at = Some(Instant::now());
-                    false
-                }
-                Some(at) => at.elapsed() >= Duration::from_millis(900),
-            };
-            if due {
-                self.status_checked_at = Some(Instant::now());
-                if self.status_item.as_ref().is_some_and(StatusItem::placed) {
-                    self.status_unplaced = 0;
-                } else {
-                    // Two misses in a row, so a menu bar still laying itself
-                    // out at login is not mistaken for a full one.
-                    self.status_unplaced += 1;
-                    if self.status_unplaced >= 2 {
-                        self.fall_back_from_hidden_status_item(ctx);
-                    }
-                }
-            }
-        }
-        if self.settings.menu_bar_only {
-            if let Some(item) = &self.status_item {
-                if item.placed() {
-                    item.set_mode(true);
-                }
-            }
-        }
+        // An off-screen status item is normal under AppKit. Its geometry
+        // is not user input and must never change the activation policy.
         // While only the status item is visible, keep a slow heartbeat so a
         // menu-bar command is handled even if the wake-only repaint is missed.
         if self.menu_window_hidden {
@@ -1506,7 +1452,7 @@ impl eframe::App for PopBarApp {
         }
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            if self.settings.menu_bar_only {
+            if self.menu_bar_active {
                 self.prefs.pending = None;
                 self.menu_window_hidden = true;
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
