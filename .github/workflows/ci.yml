@@ -16,9 +16,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Pin the toolchain: a new stable release can add lints that fail an
+      # unchanged tree. Bump this deliberately, together with the code.
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.100.0
           components: rustfmt, clippy
 
       - name: Cache cargo
