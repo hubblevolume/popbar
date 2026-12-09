@@ -320,7 +320,7 @@ impl Glyph {
 fn raster_action(paths: &[Ink], rgba: &mut [u8], side: usize) {
     // All nine are built in the same 24-unit frame with one 1.7-unit rounded pen.
     let step = 24.0 / side as f32;
-    for (i, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+    for (i, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let point = (
             ((i % side) as f32 + 0.5) * step,
             ((i / side) as f32 + 0.5) * step,
@@ -672,7 +672,7 @@ mod tests {
                 };
                 assert_eq!(drawn, 1);
                 assert_eq!(mask[3], 0);
-                assert!(mask.chunks_exact(4).all(|p| p[..3] == [255; 3]));
+                assert!(mask.as_chunks::<4>().0.iter().all(|p| p[..3] == [255; 3]));
                 assert!(mask.iter().skip(3).step_by(4).any(|&a| a > 190));
                 assert!(!seen.contains(&mask), "duplicate {glyph:?} at {side}px");
                 seen.push(mask);
