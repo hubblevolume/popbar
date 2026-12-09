@@ -217,21 +217,21 @@ pub fn inline(
 }
 
 fn minor(ui: &mut Ui, text: impl Into<String>, pal: &Palette) -> Response {
-    ui.label(RichText::new(text).size(11.5).color(pal.weak))
+    ui.label(RichText::new(text).size(11.0).color(pal.weak))
 }
 fn label(ui: &mut Ui, text: &str, pal: &Palette) -> Response {
     ui.label(
         RichText::new(text)
-            .font(crate::theme::label_font(13.0))
+            .font(crate::theme::label_font(crate::theme::TEXT_LABEL))
             .color(pal.text),
     )
 }
 fn rule(ui: &mut Ui, pal: &Palette) {
-    ui.add_space(1.0);
+    ui.add_space(2.0);
     let y = ui.cursor().top();
     ui.painter()
-        .hline(ui.max_rect().x_range(), y, Stroke::new(0.6, pal.separator));
-    ui.add_space(2.0);
+        .hline(ui.max_rect().x_range(), y, Stroke::new(0.5, pal.separator));
+    ui.add_space(3.0);
 }
 
 fn small_button(
@@ -242,17 +242,98 @@ fn small_button(
     hint: &str,
     pal: &Palette,
 ) -> bool {
-    let resp = ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(text).size(13.0).color(pal.text))
-            .min_size(Vec2::splat(24.0))
-            .fill(pal.control_bg)
-            .stroke(Stroke::new(0.7, pal.control_stroke)),
+    let ink = if enabled { pal.text } else { pal.weak };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), crate::theme::label_font(12.0), ink);
+    let size = Vec2::new((galley.size().x + 16.0).max(24.0), 24.0);
+    let (rect, resp) = ui.allocate_exact_size(
+        size,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
-    resp.on_hover_text(name)
-        .on_disabled_hover_text(hint)
-        .clicked()
+    if enabled {
+        ui.painter().rect_filled(rect, 7, pal.control_bg);
+        ui.painter().rect_stroke(
+            rect,
+            7,
+            Stroke::new(0.5, pal.control_stroke),
+            egui::StrokeKind::Inside,
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            ui.painter()
+                .rect_filled(rect, 7, crate::theme::mix(pal.control_bg, pal.text, 0.05));
+        }
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            7,
+            Stroke::new(1.5, pal.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, ink);
+    let resp = resp.on_hover_text(name);
+    if enabled {
+        resp.clicked()
+    } else {
+        resp.on_disabled_hover_text(hint);
+        false
+    }
+}
+
+/// A glyph control with no chip: the reorder pair reads as a stepper and the
+/// disabled direction still occupies the same slot, so the pair never shifts.
+fn bare_button(
+    ui: &mut Ui,
+    glyph: &str,
+    name: &str,
+    enabled: bool,
+    hint: &str,
+    pal: &Palette,
+) -> bool {
+    let ink = if enabled { pal.text } else { pal.weak };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(glyph.to_owned(), crate::theme::label_font(13.0), ink);
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(24.0, 24.0),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(rect, 6, crate::theme::mix(pal.window_bg, pal.text, 0.06));
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            6,
+            Stroke::new(1.5, pal.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, ink);
+    let resp = resp.on_hover_text(name);
+    if enabled {
+        resp.clicked()
+    } else {
+        resp.on_disabled_hover_text(hint);
+        false
+    }
 }
 
 /// Keep fixed control slots; long names never push switches out of the viewport.
@@ -275,7 +356,7 @@ fn row(ui: &mut Ui, right_width: f32, left: impl FnOnce(&mut Ui), right: impl Fn
 fn heading_label(ui: &mut Ui, title: &str, pal: &Palette) -> Response {
     ui.label(
         RichText::new(title)
-            .font(main_emphasis_font(16.0))
+            .font(main_emphasis_font(crate::theme::TEXT_TITLE))
             .color(pal.text),
     )
 }
@@ -288,14 +369,14 @@ fn section_heading(
     draw: impl FnOnce(&mut Ui) -> Response,
 ) -> f32 {
     if which != Section::Actions {
-        ui.add_space(14.0);
+        ui.add_space(18.0);
         ui.painter().hline(
             ui.max_rect().x_range(),
             ui.cursor().top(),
-            Stroke::new(1.0, pal.card_stroke),
+            Stroke::new(0.5, pal.separator),
         );
     }
-    ui.add_space(8.0);
+    ui.add_space(10.0);
     let title = draw(ui);
     ui.add_space(3.0);
     if *pending == Some(which) {
@@ -341,14 +422,12 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
     // One stationary inspector for the selected command; keep both buttons in
     // place when its name or rank changes so repeated moves never miss.
     ui.horizontal(|ui| {
-        let current = selected
-            .map(|i| format!("{} · 第 {} 位", settings.actions[i].id.title(), i + 1))
-            .unwrap_or_else(|| "未选择命令".to_owned());
-        minor(ui, current, pal).on_hover_text("点选下方命令，再调整它在浮条中的位置");
+        minor(ui, "点选命令后调整顺序", pal)
+            .on_hover_text("点选下方命令，再调整它在浮条中的位置；右侧开关控制是否出现");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if small_button(
+            if bare_button(
                 ui,
-                "下移",
+                "↓",
                 "下移选中的命令",
                 selected.is_some_and(|i| i + 1 < n),
                 "已是最后一项",
@@ -356,9 +435,9 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
             ) {
                 delta = 1;
             }
-            if small_button(
+            if bare_button(
                 ui,
-                "上移",
+                "↑",
                 "上移选中的命令",
                 selected.is_some_and(|i| i > 0),
                 "已是第一项",
@@ -426,7 +505,15 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
                         painter.rect_filled(
                             rect,
                             5,
-                            if chosen { pal.hover_bg } else { pal.control_bg },
+                            if chosen {
+                                crate::theme::mix(
+                                    pal.card_bg,
+                                    pal.accent,
+                                    if pal.dark { 0.16 } else { 0.10 },
+                                )
+                            } else {
+                                pal.control_bg
+                            },
                         );
                     }
                     if resp.has_focus() {
@@ -437,15 +524,18 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
                             egui::StrokeKind::Inside,
                         );
                     }
-                    painter.text(
-                        rect.left_center() + egui::vec2(6.0, 0.0),
-                        Align2::LEFT_CENTER,
-                        format!("{:02}", i + 1),
-                        FontId::monospace(11.5),
-                        pal.weak,
+                    let mark = Rect::from_center_size(
+                        rect.left_center() + egui::vec2(12.0, 0.0),
+                        Vec2::splat(15.0),
+                    );
+                    paint_glyph(
+                        painter,
+                        mark,
+                        Glyph::from(action.id),
+                        if chosen { pal.accent } else { pal.weak },
                     );
                     painter.text(
-                        rect.left_center() + egui::vec2(32.0, 0.0),
+                        rect.left_center() + egui::vec2(30.0, 0.0),
                         Align2::LEFT_CENTER,
                         action.id.title(),
                         crate::theme::label_font(13.0),
@@ -599,6 +689,30 @@ fn toggle(
     changed
 }
 
+/// Two-up layouts cannot right-align a switch: the neighbour's label sits
+/// closer to it than its own. Put the switch directly after its label instead.
+fn toggle_inline(
+    ui: &mut Ui,
+    title: &str,
+    description: &str,
+    value: &mut bool,
+    available: bool,
+    pal: &Palette,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        label(ui, title, pal);
+        let resp = ui
+            .add_enabled_ui(available, |ui| widgets::switch(ui, value, title, pal))
+            .inner;
+        changed = resp.on_disabled_hover_text(description).changed();
+    });
+    if !description.is_empty() {
+        minor(ui, description, pal);
+    }
+    changed
+}
+
 fn trigger(
     ui: &mut Ui,
     settings: &mut Settings,
@@ -607,48 +721,48 @@ fn trigger(
     pal: &Palette,
 ) -> bool {
     let mut changed = false;
-    ui.columns(2, |cols| {
-        changed |= toggle(
-            &mut cols[0],
-            "自动激活命令",
-            "选中文字后点亮主页命令",
-            &mut settings.auto_show,
-            true,
-            pal,
-        );
-        changed |= toggle(
-            &mut cols[1],
-            "复制时弹出（⌘C）",
-            "无需辅助功能权限",
-            &mut settings.external_clipboard,
-            true,
-            pal,
-        );
-    });
-    rule(ui, pal);
-    ui.columns(2, |cols| {
-        changed |= toggle(
-            &mut cols[0],
-            "跨 App 选中即弹出",
-            "读取前台 App 选区，不改动剪贴板",
-            &mut settings.external_selection,
-            true,
-            pal,
-        );
-        let menu_only_requested = settings.menu_bar_only;
-        changed |= toggle(
-            &mut cols[1],
-            "仅在菜单栏显示",
-            if status_available {
-                "隐藏 Dock 图标，可从访达重开"
-            } else {
-                "菜单栏入口不可用，保留 Dock 图标"
-            },
-            &mut settings.menu_bar_only,
-            status_available || menu_only_requested,
-            pal,
-        );
-    });
+    // One toggle per row: at this width a second column would put the switch
+    // against the neighbour's label and read as that row's control.
+    changed |= toggle(
+        ui,
+        "自动激活命令",
+        "选中文字后点亮主页命令",
+        &mut settings.auto_show,
+        true,
+        pal,
+    );
+    ui.add_space(6.0);
+    changed |= toggle(
+        ui,
+        "跨 App 选中即弹出",
+        "读取前台 App 选区，不改动剪贴板",
+        &mut settings.external_selection,
+        true,
+        pal,
+    );
+    ui.add_space(6.0);
+    changed |= toggle(
+        ui,
+        "复制时弹出（⌘C）",
+        "无需辅助功能权限",
+        &mut settings.external_clipboard,
+        true,
+        pal,
+    );
+    ui.add_space(6.0);
+    let menu_only_requested = settings.menu_bar_only;
+    changed |= toggle(
+        ui,
+        "仅在菜单栏显示",
+        if status_available {
+            "隐藏 Dock 图标，可从访达重开"
+        } else {
+            "菜单栏入口不可用，保留 Dock 图标"
+        },
+        &mut settings.menu_bar_only,
+        status_available || menu_only_requested,
+        pal,
+    );
     rule(ui, pal);
     row(
         ui,
@@ -982,7 +1096,7 @@ fn software(
     rule(ui, pal);
     ui.columns(2, |cols| {
         let mut auto = !preview && settings.auto_update;
-        if toggle(
+        if toggle_inline(
             &mut cols[0],
             "自动检查更新",
             if preview {
@@ -1001,7 +1115,7 @@ fn software(
             .login_enabled
             .get_or_insert_with(|| !preview && crate::login::is_enabled());
         let mut login = prev;
-        if toggle(
+        if toggle_inline(
             &mut cols[1],
             "登录时启动",
             if preview {
@@ -1256,28 +1370,39 @@ mod tests {
                 (changed, output)
             };
             let (_, output) = draw(&mut settings, vec![]);
-            let up = text_rects(&output, "上移");
-            let down = text_rects(&output, "下移");
+            let up = text_rects(&output, "↑");
+            let down = text_rects(&output, "↓");
             assert_eq!((up.len(), down.len()), (1, 1));
-            assert!(text_rects(&output, "↑").is_empty() && text_rects(&output, "↓").is_empty());
+            assert!(
+                text_rects(&output, "上移").is_empty() && text_rects(&output, "下移").is_empty(),
+                "the reorder controls are icon-only; the words live in their accessible names"
+            );
             let (up, down) = (up[0].center(), down[0].center());
             assert!(up.x < down.x && (up.y - down.y).abs() < 1.0);
             let mut last_bottom = up.y;
-            for (i, id) in ActionId::ALL.iter().enumerate() {
-                let rank = text_rects(&output, &format!("{:02}", i + 1))[0];
-                let title = text_rects(&output, id.title())[0];
-                assert!(rank.top() > last_bottom && rank.right() < title.left());
+            for id in ActionId::ALL {
+                let title = text_rects(&output, id.title());
+                assert_eq!(title.len(), 1, "{width}: {}", id.title());
+                let title = title[0];
+                assert!(
+                    title.top() > last_bottom,
+                    "{width}: {} overlaps",
+                    id.title()
+                );
+                assert!(title.left() > 18.0 + 20.0, "{width}: no glyph slot");
                 assert!(title.right() < width - 18.0 - 36.0, "no room for switch");
-                last_bottom = rank.bottom();
+                last_bottom = title.bottom();
             }
             let i = ActionId::ALL
                 .iter()
                 .position(|a| *a == ActionId::RevealFile)
                 .unwrap();
+            // With the first command selected, up is a disabled no-op.
             assert!(!draw(&mut settings, click(up)).0);
             let last = text_rects(&output, ActionId::ALL.last().unwrap().title())[0].center();
             assert!(!draw(&mut settings, click(last)).0);
             draw(&mut settings, vec![]);
+            // The last command cannot move further down.
             assert!(!draw(&mut settings, click(down)).0);
             let target = text_rects(&output, ActionId::RevealFile.title())[0].center();
             assert!(!draw(&mut settings, click(target)).0);

@@ -257,16 +257,16 @@ fn paint_contents(
 const COLUMN_TITLES: [&str; 3] = ["查阅", "编辑", "打开与发送"];
 const COLS: usize = COLUMN_TITLES.len();
 const CELLS: usize = COLS * COLS;
-const HEADER_HEIGHT: f32 = 22.0;
-const ROW_HEIGHT: f32 = 28.0;
-const ROW_GAP: f32 = 3.0;
-const V_INSET: f32 = 1.0;
+const HEADER_HEIGHT: f32 = 18.0;
+const ROW_HEIGHT: f32 = 30.0;
+const ROW_GAP: f32 = 2.0;
+const V_INSET: f32 = 2.0;
 /// The title band, three full-size command rows, and the space between them.
 pub const DEMO_TRACK_HEIGHT: f32 = HEADER_HEIGHT + 3.0 * ROW_HEIGHT + 2.0 * (ROW_GAP + V_INSET);
 
 fn cell_rect(track: Rect, index: usize) -> Rect {
     let slot = Vec2::new((index % COLS) as f32, (index / COLS) as f32);
-    let gap = Vec2::new(if track.width() < 400.0 { 7.0 } else { 16.0 }, ROW_GAP);
+    let gap = Vec2::new(10.0, ROW_GAP);
     let inset = Vec2::new(0.0, V_INSET);
     let mut rows = track;
     rows.min.y = (rows.min.y + HEADER_HEIGHT).min(rows.max.y);
@@ -285,13 +285,9 @@ fn column_title_rect(track: Rect, column: usize) -> Rect {
     )
 }
 
-fn leading_inset(column_width: f32) -> f32 {
-    if column_width < 134.0 {
-        5.0
-    } else {
-        10.0
-    }
-}
+/// Every row starts on the same vertical line: the group caption, the glyph
+/// and the label all share one 8 pt left inset.
+const LEADING_INSET: f32 = 8.0;
 
 // Animate only opacity, independently for each fixed hit rectangle. Zero
 // duration also synchronizes egui's cached value when Reduce Motion changes.
@@ -351,51 +347,18 @@ pub fn show_demo(
     let pointer = ui.input(|i| i.pointer.hover_pos());
     let painter = ui.painter().with_clip_rect(track);
     let clip = painter.clip_rect();
+    // Group captions only. No dividers and no per-group accent marks: the
+    // three columns are read from alignment and whitespace alone.
     for (column, title) in COLUMN_TITLES.iter().enumerate() {
         let header = column_title_rect(track, column);
-        // Keep group boundaries visible even with no selection. These are paint
-        // only: they never take focus or change a command's hit target.
-        if column > 0 {
-            let x = header.left() - 1.0;
-            painter.line_segment(
-                [
-                    Pos2::new(x, track.top() + 5.0),
-                    Pos2::new(x, track.bottom() - 4.0),
-                ],
-                Stroke::new(1.0, crate::theme::mix(pal.card_bg, pal.weak, 0.30)),
-            );
-        }
         if header.intersects(clip) {
-            let left = header.left() + leading_inset(header.width());
-            let cy = header.center().y;
-            let mark = match (column, pal.dark) {
-                (1, true) => Color32::from_rgb(241, 192, 116),
-                (1, false) => Color32::from_rgb(149, 93, 21),
-                (2, true) => Color32::from_rgb(147, 197, 238),
-                (2, false) => Color32::from_rgb(39, 100, 153),
-                _ => pal.accent,
-            };
-            let hp = painter.with_clip_rect(header);
-            hp.rect_filled(
-                Rect::from_center_size(Pos2::new(left - 4.0, cy), egui::vec2(2.0, 12.0)),
-                1.5,
-                mark,
-            );
-            let label = hp.text(
-                Pos2::new(left, cy),
+            painter.text(
+                Pos2::new(header.left() + LEADING_INSET, header.center().y),
                 Align2::LEFT_CENTER,
                 *title,
-                crate::theme::label_font(14.0),
-                pal.text,
+                crate::theme::caption_font(crate::theme::TEXT_CAPTION),
+                pal.weak,
             );
-            let x0 = label.right() + 7.0;
-            let x1 = header.right() - 5.0;
-            if x1 > x0 {
-                hp.line_segment(
-                    [Pos2::new(x0, cy), Pos2::new(x1, cy)],
-                    Stroke::new(1.0, crate::theme::mix(pal.card_bg, mark, 0.55)),
-                );
-            }
         }
     }
     if interactive {
@@ -460,7 +423,8 @@ pub fn show_demo(
         )
         .max(pressure);
         if opacity > 0.0 {
-            let tint = mix(pal.hover_bg, pal.accent, 0.16 * pressure);
+            // A quiet wash, not a button face: the row stays flat until hovered.
+            let tint = mix(pal.card_bg, pal.text, if pressed { 0.085 } else { 0.055 });
             painter.rect_filled(button, 7, fade(tint, opacity));
         }
         if hovered {
@@ -471,31 +435,23 @@ pub fn show_demo(
         }
         if focused {
             painter.rect_stroke(
-                button.shrink(1.0),
-                6,
-                Stroke::new(2.0, pal.accent),
+                button.shrink(0.5),
+                7,
+                Stroke::new(1.5, pal.accent),
                 StrokeKind::Inside,
             );
         }
 
         // Reserve the same leading slot in every row. Tight gutters keep the
         // six-character Finder command intact on a narrow preview track.
-        let inset = leading_inset(button.width());
-        let (side, gap, font_size) = if button.width() < 134.0 {
-            (16.0, 5.0, 14.0)
-        } else {
-            (19.0, 7.0, 15.0)
-        };
+        let inset = LEADING_INSET;
+        let (side, gap, font_size) = (16.0, 7.0, 13.0);
         let icon_slot = Rect::from_min_size(
             Pos2::new(button.left() + inset, button.center().y - side * 0.5),
             Vec2::splat(side),
         );
         let icon = icon_slot.shrink(if reduced { 0.0 } else { 0.8 * pressure });
-        let ink = if ready {
-            pal.text
-        } else {
-            mix(pal.weak, pal.window_bg, 0.08)
-        };
+        let ink = if ready { pal.text } else { pal.weak };
         let title = if copied == Some(index) {
             let p = |x, y| icon.min + Vec2::new(x, y) * icon.width();
             painter.add(egui::Shape::line(
@@ -620,17 +576,17 @@ mod tests {
             assert_eq!(label.galley.text(), ["查阅", "编辑", "打开与发送"][column]);
             assert_eq!(
                 label.galley.job.sections[0].format.font_id,
-                crate::theme::label_font(14.0)
+                crate::theme::caption_font(crate::theme::TEXT_CAPTION)
             );
             assert!(clip.contains_rect(text) && header.contains_rect(text));
             assert!(text.bottom() < cell_rect(track, column).top());
-            assert!((text.left() - header.left() - leading_inset(header.width())).abs() <= 1.0);
+            assert!((text.left() - header.left() - LEADING_INSET).abs() <= 1.0);
         }
         for (i, (label, clip)) in commands.iter().enumerate() {
             let rect = ctx.read_response(id.with(i)).unwrap().rect;
             assert_eq!(rect, cell_rect(track, i));
             assert!((110.0..=116.0).contains(&track.height()));
-            assert_eq!(rect.height(), 28.0);
+            assert_eq!(rect.height(), ROW_HEIGHT);
             assert!(track.contains_rect(rect));
             if i % COLS != 0 {
                 assert!(cell_rect(track, i - 1).right() < rect.left());
@@ -640,7 +596,7 @@ mod tests {
             }
             assert_eq!(label.galley.text(), items[i].title);
             assert!(clip.contains_rect(Rect::from_min_size(label.pos, label.galley.size())));
-            assert!(label.pos.x - rect.left() >= 32.0);
+            assert!(label.pos.x - rect.left() >= 30.0);
         }
     }
 
@@ -737,9 +693,9 @@ mod tests {
                 })
                 .collect();
             assert_eq!(surfaces.len(), 1); // no resting tiles or activation strip
-            assert_eq!(surfaces[0].rect, cell.shrink(1.0));
+            assert_eq!(surfaces[0].rect, cell.shrink(0.5));
             assert_eq!(surfaces[0].fill, Color32::TRANSPARENT);
-            assert_eq!(surfaces[0].stroke, Stroke::new(2.0, pal.accent));
+            assert_eq!(surfaces[0].stroke, Stroke::new(1.5, pal.accent));
             let ink = |index: usize| {
                 frame
                     .shapes
@@ -825,7 +781,7 @@ mod tests {
                         _ => None,
                     })
                     .unwrap();
-                let expected_x = rect.left() + leading_inset(rect.width()) + 19.0 + 7.0;
+                let expected_x = rect.left() + LEADING_INSET + 16.0 + 7.0;
                 assert!((text.pos.x - expected_x).abs() <= 0.51);
             }
             let tints: Vec<_> = frame
@@ -851,7 +807,7 @@ mod tests {
         assert_eq!(tints[0].0, a);
         let (clicked, tints) = run(0.02, b.center(), Some(true));
         assert_eq!(clicked, None);
-        assert!(tints.contains(&(b, mix(pal.hover_bg, pal.accent, 0.16))));
+        assert!(tints.contains(&(b, mix(pal.card_bg, pal.text, 0.085))));
         assert!(tints.iter().all(|(rect, _)| *rect == a || *rect == b)); // no sliding tint
         assert_eq!(run(0.03, b.center(), Some(false)).0, Some(1));
         assert_eq!(run(0.04, disabled, Some(true)).0, None);
@@ -930,10 +886,18 @@ mod tests {
         let restored = paint(None);
         for (i, item) in items.iter().enumerate() {
             let cell = cell_rect(track, i);
+            // Assign by the shape's own geometry: a clipped painter reports the
+            // whole track as its clip rect, whose centre can land in any cell.
+            let bounds = |shape: &egui::Shape| match shape {
+                egui::Shape::Text(t) => Some(Rect::from_min_size(t.pos, t.galley.size())),
+                egui::Shape::Rect(r) => Some(r.rect),
+                egui::Shape::Path(p) => Some(Rect::from_points(&p.points)),
+                _ => None,
+            };
             let in_cell = |shapes: &[egui::epaint::ClippedShape]| {
                 shapes
                     .iter()
-                    .filter(|s| cell.contains(s.clip_rect.center()))
+                    .filter(|s| bounds(&s.shape).is_some_and(|r| cell.contains_rect(r)))
                     .map(|s| s.shape.clone())
                     .collect::<Vec<_>>()
             };

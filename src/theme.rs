@@ -1,82 +1,72 @@
 use egui::{Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Theme};
 
 /// Colours for the app chrome, following the macOS light/dark appearance.
+/// One neutral ramp per appearance, one accent, one hairline weight: every
+/// surface in the window is derived from these instead of ad-hoc tints.
 pub struct Palette {
     pub dark: bool,
     pub window_bg: Color32,
     pub card_bg: Color32,
-    pub card_stroke: Color32,
     pub group_bg: Color32,
+    pub field_bg: Color32,
     pub text: Color32,
     pub weak: Color32,
     pub accent: Color32,
+    pub on_accent: Color32,
     pub control_bg: Color32,
     pub control_stroke: Color32,
     pub hover_bg: Color32,
     pub separator: Color32,
 }
 
+/// Type scale in points. The window is 520 pt wide, so five steps are enough;
+/// captions never drop below 11 pt and the specimen never exceeds the title.
+pub const TEXT_CAPTION: f32 = 11.0;
+pub const TEXT_LABEL: f32 = 13.0;
+pub const TEXT_TITLE: f32 = 15.0;
+pub const TEXT_HERO: f32 = 19.5;
+
 pub fn palette(ctx: &Context) -> Palette {
     let dark = matches!(ctx.theme(), Theme::Dark);
     if dark {
         Palette {
             dark,
-            window_bg: Color32::from_rgb(28, 28, 30),
-            card_bg: Color32::from_rgb(44, 44, 46),
-            card_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-            group_bg: Color32::from_rgb(38, 38, 40),
-            text: Color32::from_rgb(245, 245, 247),
-            weak: Color32::from_rgb(152, 152, 157),
-            accent: Color32::from_rgb(10, 132, 255),
-            control_bg: Color32::from_rgb(58, 58, 60),
-            control_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-            hover_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-            separator: Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+            window_bg: Color32::from_rgb(27, 31, 29),
+            card_bg: Color32::from_rgb(31, 36, 34),
+            group_bg: Color32::from_rgb(38, 44, 41),
+            field_bg: Color32::from_rgb(33, 39, 36),
+            text: Color32::from_rgb(240, 244, 241),
+            weak: Color32::from_rgb(163, 176, 169),
+            accent: Color32::from_rgb(120, 217, 175),
+            on_accent: Color32::from_rgb(11, 33, 24),
+            control_bg: Color32::from_rgb(40, 48, 44),
+            control_stroke: Color32::from_rgb(58, 69, 63),
+            hover_bg: Color32::from_rgba_unmultiplied(240, 244, 241, 20),
+            separator: Color32::from_rgba_unmultiplied(240, 244, 241, 24),
         }
     } else {
         Palette {
             dark,
-            window_bg: Color32::from_rgb(236, 236, 238),
-            card_bg: Color32::from_rgb(252, 252, 253),
-            card_stroke: Color32::from_rgba_unmultiplied(0, 0, 0, 26),
-            group_bg: Color32::from_rgb(248, 248, 250),
-            text: Color32::from_rgb(29, 29, 31),
-            weak: Color32::from_rgb(120, 120, 128),
-            accent: Color32::from_rgb(0, 122, 255),
-            control_bg: Color32::from_rgb(234, 234, 237),
-            control_stroke: Color32::from_rgba_unmultiplied(0, 0, 0, 16),
-            hover_bg: Color32::from_rgba_unmultiplied(0, 0, 0, 18),
-            separator: Color32::from_rgba_unmultiplied(0, 0, 0, 30),
+            window_bg: Color32::from_rgb(255, 255, 255),
+            card_bg: Color32::from_rgb(255, 255, 255),
+            group_bg: Color32::from_rgb(243, 245, 240),
+            field_bg: Color32::from_rgb(246, 247, 242),
+            text: Color32::from_rgb(28, 34, 31),
+            weak: Color32::from_rgb(107, 116, 111),
+            accent: Color32::from_rgb(17, 114, 79),
+            on_accent: Color32::WHITE,
+            control_bg: Color32::from_rgb(239, 241, 236),
+            control_stroke: Color32::from_rgb(223, 227, 220),
+            hover_bg: Color32::from_rgba_unmultiplied(28, 34, 31, 18),
+            separator: Color32::from_rgba_unmultiplied(28, 34, 31, 26),
         }
     }
 }
 
-/// Shared palette for the editor, category navigation, and inline preferences.
+/// The preferences window and the demo share the app palette. Kept as a
+/// separate entry point so callers do not need to know that.
 pub fn main_palette(ctx: &Context) -> Palette {
-    let mut pal = palette(ctx);
-    let rgb = |r, g, b| Color32::from_rgb(r, g, b);
-    if pal.dark {
-        pal.window_bg = rgb(24, 30, 31);
-        pal.card_bg = rgb(31, 39, 41);
-        pal.card_stroke = rgb(62, 74, 75);
-        pal.group_bg = rgb(29, 36, 38);
-        pal.control_bg = rgb(36, 45, 47);
-        pal.text = rgb(240, 244, 241);
-        pal.weak = rgb(183, 197, 192);
-        pal.accent = rgb(137, 218, 181);
-        pal.hover_bg = rgb(43, 62, 56);
-    } else {
-        pal.window_bg = rgb(242, 244, 240);
-        pal.card_bg = rgb(253, 253, 249);
-        pal.card_stroke = rgb(212, 220, 214);
-        pal.group_bg = rgb(237, 241, 236);
-        pal.control_bg = rgb(248, 249, 245);
-        pal.text = rgb(30, 44, 39);
-        pal.weak = rgb(75, 92, 84);
-        pal.accent = rgb(25, 108, 80);
-        pal.hover_bg = rgb(228, 240, 231);
-    }
-    pal
+    palette(ctx)
 }
 
 const KEYCAP: &str = "Keycap";
@@ -89,6 +79,11 @@ pub fn label_font(size: f32) -> FontId {
 
 pub fn main_emphasis_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(MAIN_EMPHASIS.into()))
+}
+
+/// Small secondary text: captions, column titles, helper lines.
+pub fn caption_font(size: f32) -> FontId {
+    label_font(size)
 }
 
 /// Shortcut labels such as `⌘C`: SF carries both the command symbol and the

@@ -31,41 +31,47 @@ pub fn switch(ui: &mut Ui, on: &mut bool, name: &str, pal: &Palette) -> Response
     }
     // A binary choice reads immediately, including when Reduce Motion is on.
     // Only the mark is 16 pt; the surrounding padding is also clickable.
-    let rect = egui::Rect::from_center_size(hit.center(), Vec2::splat(16.0));
-    let fill = if *on { pal.accent } else { pal.control_bg };
-    let tint = if resp.is_pointer_button_down_on() {
-        0.15
-    } else if resp.hovered() {
-        0.07
-    } else {
-        0.0
-    };
-    ui.painter().rect(
-        rect,
-        4,
-        mix(fill, pal.text, tint),
-        Stroke::new(
-            1.2,
-            if *on || resp.hovered() {
-                pal.accent
-            } else {
-                pal.weak
-            },
-        ),
-        StrokeKind::Inside,
+    // Keep the clickable 24 pt target, but let the mark sit on the row's
+    // trailing edge like every other right-aligned control.
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(hit.max.x - 16.0, hit.center().y - 8.0),
+        Vec2::splat(16.0),
     );
+    let radius = 5;
+    let hover = resp.hovered() || resp.is_pointer_button_down_on();
+    if *on {
+        ui.painter().rect_filled(rect, radius, pal.accent);
+    } else {
+        // Empty state must be visible at 16 pt: a hairline as pale as the
+        // control stroke disappears on white, so the outline is a mid neutral.
+        ui.painter().rect_filled(
+            rect,
+            radius,
+            if pal.dark {
+                pal.control_bg
+            } else {
+                pal.card_bg
+            },
+        );
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(
+                if hover { 1.2 } else { 1.0 },
+                if hover {
+                    pal.accent
+                } else {
+                    mix(pal.control_stroke, pal.weak, 0.45)
+                },
+            ),
+            StrokeKind::Inside,
+        );
+    }
     if *on {
         let at = |x, y| rect.min + Vec2::new(x, y);
         ui.painter().add(egui::Shape::line(
             vec![at(3.5, 8.0), at(6.7, 11.2), at(12.6, 4.9)],
-            Stroke::new(
-                2.0,
-                if pal.dark {
-                    pal.window_bg
-                } else {
-                    Color32::WHITE
-                },
-            ),
+            Stroke::new(2.0, pal.on_accent),
         ));
     }
     if resp.has_focus() {
@@ -129,11 +135,11 @@ pub fn segmented(
     };
 
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(7), pal.control_bg);
+    painter.rect_filled(rect, CornerRadius::same(8), pal.control_bg);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(7),
-        Stroke::new(0.6, pal.control_stroke),
+        CornerRadius::same(8),
+        Stroke::new(0.5, pal.control_stroke),
         StrokeKind::Inside,
     );
     let pill_x = rect.left() + position * seg_width + 2.0;
@@ -142,19 +148,24 @@ pub fn segmented(
         Vec2::new(seg_width - 4.0, rect.height() - 4.0),
     );
     let fill = if pal.dark {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+        Color32::from_rgba_unmultiplied(255, 255, 255, 34)
     } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 235)
+        Color32::WHITE
     };
     painter.rect_filled(pill, CornerRadius::same(6), fill);
-    if !pal.dark {
-        painter.rect_stroke(
-            pill,
-            CornerRadius::same(6),
-            Stroke::new(0.6, Color32::from_black_alpha(26)),
-            StrokeKind::Inside,
-        );
-    }
+    painter.rect_stroke(
+        pill,
+        CornerRadius::same(6),
+        Stroke::new(
+            0.5,
+            if pal.dark {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 26)
+            } else {
+                Color32::from_black_alpha(24)
+            },
+        ),
+        StrokeKind::Inside,
+    );
 
     let mut changed = false;
     for (index, label) in options.iter().enumerate() {
@@ -305,7 +316,10 @@ mod tests {
                 },
             );
             frame.textures_delta.clear();
-            let body = Rect::from_center_size(hit.center(), Vec2::splat(16.0));
+            let body = Rect::from_min_size(
+                egui::pos2(hit.max.x - 16.0, hit.center().y - 8.0),
+                Vec2::splat(16.0),
+            );
             assert_eq!(hit.size(), Vec2::splat(24.0));
             assert!(frame
                 .shapes

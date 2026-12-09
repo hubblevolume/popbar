@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 const PREVIEW_BUILD: bool = cfg!(feature = "preview-b");
 const APP_TITLE: &str = if PREVIEW_BUILD {
-    "PopBar Fold Preview"
+    "PopBar Preview"
 } else {
     "PopBar"
 };
@@ -28,6 +28,7 @@ fn main() -> eframe::Result<()> {
     let mut iconset: Option<PathBuf> = None;
     let mut shot_theme = None;
     let mut shot_small = false;
+    let mut shot_tall = false;
     let mut shot_empty = false;
     let mut shot_link = false;
     let mut shot_section = None;
@@ -44,6 +45,8 @@ fn main() -> eframe::Result<()> {
             shot_theme = Some(egui::Theme::Dark);
         } else if arg == "--screenshot-small" {
             shot_small = true;
+        } else if arg == "--screenshot-tall" {
+            shot_tall = true;
         } else if arg == "--screenshot-empty" {
             shot_empty = true;
         } else if arg == "--screenshot-link" {
@@ -98,6 +101,8 @@ fn main() -> eframe::Result<()> {
         .with_title(APP_TITLE)
         .with_inner_size(if capturing && shot_small {
             min_size
+        } else if capturing && shot_tall {
+            [520.0, 900.0]
         } else {
             normal_size
         })
