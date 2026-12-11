@@ -289,10 +289,55 @@ fn column_title_rect(track: Rect, column: usize) -> Rect {
 /// and the label all share one 8 pt left inset.
 const LEADING_INSET: f32 = 8.0;
 
-// Animate only opacity, independently for each fixed hit rectangle. Zero
-// duration also synchronizes egui's cached value when Reduce Motion changes.
+// A bounded transition for each fixed hit rectangle. Zero duration also
+// synchronizes egui's cached value on disable or a change to Reduce Motion.
 fn hover_opacity(ctx: &Context, id: Id, hovered: bool, instant: bool) -> f32 {
     ctx.animate_bool_with_time(id, hovered, if instant { 0.0 } else { 0.090 })
+}
+
+fn demo_icon_rect(slot: Rect, glyph: Glyph, hover: f32, pressure: f32, reduced: bool) -> Rect {
+    if reduced {
+        return slot;
+    }
+    // Follow the artwork: peer through the lens, follow a link, slide a page
+    // into the clipboard, send an envelope. The slot itself never moves.
+    let direction = match glyph {
+        Glyph::Search => Vec2::new(-1.25, -1.75),
+        Glyph::Link | Glyph::Copy => Vec2::new(1.5, -1.75),
+        Glyph::Mail | Glyph::Folder => Vec2::new(2.0, -1.0),
+        Glyph::Paste => Vec2::new(0.0, 1.5),
+        Glyph::Spelling => Vec2::new(1.5, 0.0),
+        _ => Vec2::new(0.0, -1.5),
+    };
+    let travel = egui::emath::easing::quadratic_out(hover) * (1.0 - pressure);
+    slot.shrink(0.85 * pressure)
+        .translate(direction * travel + Vec2::new(0.0, 0.75 * pressure))
+}
+
+fn disabled_hint(item: &BarItem) -> &'static str {
+    if item.enabled {
+        // The selection fits; it is the whole command surface that is inactive.
+        return "选中文字并激活命令后即可使用";
+    }
+    match item.glyph {
+        Glyph::Link => "选中网址后可打开链接",
+        Glyph::Mail => "选中电子邮箱地址后可写邮件",
+        Glyph::Folder => "选中文件路径后可在访达中显示",
+        Glyph::Book => "选中不超过 120 个字符的词语后可查词",
+        Glyph::Spelling => "选中含文字的短语（最多 120 个字符），而非网址、邮箱或路径",
+        Glyph::Paste => "先在编辑区选中要替换的文字",
+        _ => "先在编辑区选中文字",
+    }
+}
+
+fn copy_stroke(ctx: &Context, id: Id, confirmed: bool, reduced: bool) -> f32 {
+    // Trace on the rising edge only. During the hold this returns 1 without
+    // waking another frame; expiration restores the original glyph immediately.
+    ctx.animate_bool_with_time(
+        id,
+        confirmed,
+        if confirmed && !reduced { 0.13 } else { 0.0 },
+    )
 }
 
 fn navigate(ui: &Ui, items: &[BarItem], id: Id) {
@@ -357,7 +402,7 @@ pub fn show_demo(
                 Align2::LEFT_CENTER,
                 *title,
                 crate::theme::caption_font(crate::theme::TEXT_CAPTION),
-                pal.weak,
+                mix(pal.weak, pal.text, 0.35),
             );
         }
     }
@@ -380,7 +425,10 @@ pub fn show_demo(
                 Sense::hover()
             },
         );
-        response.widget_info(|| WidgetInfo::labeled(Role::Button, ready, &item.title));
+        let is_copy = matches!(item.glyph, Glyph::Copy);
+        let confirmed = ready && is_copy && copied == Some(index);
+        let title = if confirmed { "已拷贝" } else { &item.title };
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, ready, title));
         let focused = ready && response.has_focus();
         if focused && response.gained_focus() && !clip.contains_rect(button) {
             response.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
@@ -401,7 +449,8 @@ pub fn show_demo(
             continue;
         }
         let painter = painter.with_clip_rect(button);
-        let hovered = ready && response.hovered() && pointer.is_some_and(|pos| hit.contains(pos));
+        let pointer_inside = pointer.is_some_and(|pos| hit.contains(pos));
+        let hovered = ready && pointer_inside && response.hovered();
         let pressed = (hovered && response.is_pointer_button_down_on())
             || (ready && response.clicked() && !response.clicked_by(egui::PointerButton::Primary));
         // Depress on the input frame and ease back on release; neither the hit
@@ -432,6 +481,14 @@ pub fn show_demo(
             if let Some(shortcut) = item.shortcut {
                 response.on_hover_text(shortcut);
             }
+        } else if !ready && pointer_inside && response.contains_pointer() {
+            // Unavailable cells sense hover but never click or take focus. A
+            // disabled parent Ui needs egui's disabled-tooltip route instead.
+            if response.enabled() {
+                response.on_hover_text(disabled_hint(item));
+            } else {
+                response.on_disabled_hover_text(disabled_hint(item));
+            }
         }
         if focused {
             painter.rect_stroke(
@@ -450,19 +507,41 @@ pub fn show_demo(
             Pos2::new(button.left() + inset, button.center().y - side * 0.5),
             Vec2::splat(side),
         );
-        let icon = icon_slot.shrink(if reduced { 0.0 } else { 0.8 * pressure });
         let ink = if ready { pal.text } else { pal.weak };
-        let title = if copied == Some(index) {
-            let p = |x, y| icon.min + Vec2::new(x, y) * icon.width();
+        // A selection-specific action gets a stationary lens, not a tile or a
+        // looping pulse. Availability comes from the caller, not column order.
+        let matched = ready && matches!(item.glyph, Glyph::Link | Glyph::Folder | Glyph::Mail);
+        if matched {
+            painter.circle_filled(
+                icon_slot.center(),
+                11.0,
+                mix(pal.card_bg, pal.accent, if pal.dark { 0.16 } else { 0.12 }),
+            );
+        }
+        let stroke = if is_copy {
+            copy_stroke(ui.ctx(), id.with((index, "copied")), confirmed, reduced)
+        } else {
+            0.0
+        };
+        if confirmed {
+            // Ink the short downstroke immediately, then draw the long upstroke
+            // without inheriting the preceding hover/press displacement.
+            let p = |x, y| icon_slot.min + Vec2::new(x, y) * side;
+            let elbow = p(0.38, 0.78);
+            let tip = elbow.lerp(p(0.90, 0.20), egui::emath::easing::quadratic_out(stroke));
             painter.add(egui::Shape::line(
-                vec![p(0.10, 0.50), p(0.38, 0.78), p(0.90, 0.20)],
+                vec![p(0.10, 0.50), elbow, tip],
                 Stroke::new(2.0, pal.accent),
             ));
-            "已拷贝"
         } else {
-            paint_glyph(&painter, icon, item.glyph, ink);
-            &item.title
-        };
+            let icon = demo_icon_rect(icon_slot, item.glyph, opacity, pressure, reduced);
+            paint_glyph(
+                &painter,
+                icon,
+                item.glyph,
+                if matched { pal.accent } else { ink },
+            );
+        }
         painter.text(
             Pos2::new(icon_slot.right() + gap, button.center().y),
             Align2::LEFT_CENTER,
@@ -1009,5 +1088,159 @@ mod tests {
         assert!(!narrow.labels);
         assert_eq!(narrow.widths.len(), 3);
         assert!((narrow.widths.iter().sum::<f32>() - narrow.size.x).abs() < 0.01);
+    }
+
+    #[test]
+    fn demo_glyphs_travel_by_meaning_and_reduce_motion_keeps_the_rest_pose() {
+        let slot = Rect::from_min_size(Pos2::new(32.0, 24.0), Vec2::splat(16.0));
+        let hover = |g| demo_icon_rect(slot, g, 1.0, 0.0, false).center() - slot.center();
+        assert!(hover(Glyph::Search).x < 0.0 && hover(Glyph::Search).y < 0.0);
+        assert!(hover(Glyph::Mail).x > 0.0 && hover(Glyph::Mail).y < 0.0);
+        assert!(hover(Glyph::Paste).y > 0.0);
+        for item in commands() {
+            assert_eq!(demo_icon_rect(slot, item.glyph, 0.0, 0.0, false), slot);
+            assert_eq!(demo_icon_rect(slot, item.glyph, 1.0, 1.0, true), slot);
+            let down = demo_icon_rect(slot, item.glyph, 1.0, 1.0, false);
+            assert!(down.width() < slot.width() && down.center().y > slot.center().y);
+            assert_eq!(down.center().x, slot.center().x);
+        }
+    }
+
+    #[test]
+    fn context_lenses_follow_real_enabled_glyphs_even_when_reordered() {
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let track = Rect::from_min_size(Pos2::new(16.0, 16.0), Vec2::new(360.0, DEMO_TRACK_HEIGHT));
+        let paint = |items: &[BarItem], active, copied| {
+            let mut frame = ctx.run_ui(Default::default(), |ui| {
+                show_demo(
+                    ui,
+                    track,
+                    items,
+                    &crate::theme::main_palette(&ctx),
+                    active,
+                    Id::unique("context-lens"),
+                    copied,
+                );
+            });
+            frame.textures_delta.clear();
+            let lenses: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Circle(c) => {
+                        (0..items.len()).find(|&i| cell_rect(track, i).contains(c.center))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let check = frame
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "已拷贝"));
+            (lenses, check)
+        };
+        let mut items = commands();
+        items.rotate_left(2);
+        let contextual: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| {
+                matches!(item.glyph, Glyph::Mail | Glyph::Folder | Glyph::Link).then_some(i)
+            })
+            .collect();
+        assert_eq!(contextual.len(), 3);
+        for &i in &contextual {
+            items[i].enabled = false;
+        }
+        assert_eq!(paint(&items, true, None), (vec![], false)); // plain text
+        for i in contextual {
+            items[i].enabled = true;
+            // A stale copy index must not replace the wrong glyph.
+            assert_eq!(paint(&items, true, Some(i)), (vec![i], false));
+            assert_eq!(paint(&items, false, None), (vec![], false));
+            items[i].enabled = false;
+        }
+    }
+
+    #[test]
+    fn copy_trace_advances_once_then_sleeps_and_snaps_on_reduce_or_expiry() {
+        let ctx = Context::default();
+        let id = Id::unique("copy-trace-clock");
+        let sample = |time, confirmed, reduced| {
+            let mut value = 0.0;
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |_| {
+                    value = copy_stroke(&ctx, id, confirmed, reduced);
+                },
+            );
+            frame.textures_delta.clear();
+            (
+                value,
+                frame.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            )
+        };
+        assert_eq!(sample(0.0, false, false).0, 0.0);
+        let start = sample(0.016, true, false).0;
+        let mid = sample(0.032, true, false).0;
+        assert!(0.0 < start && start < mid && mid < 1.0);
+        for i in 3..=14 {
+            sample(f64::from(i) * 0.016, true, false);
+        }
+        assert_eq!(sample(0.25, true, false), (1.0, std::time::Duration::MAX));
+        assert_eq!(sample(0.85, false, false).0, 0.0);
+        assert_eq!(sample(0.87, true, true).0, 1.0);
+        assert_eq!(sample(0.88, false, true).0, 0.0);
+    }
+
+    #[test]
+    fn unavailable_context_shows_reason_only_inside_its_visible_hit() {
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        ctx.global_style_mut(|s| {
+            s.interaction.tooltip_delay = 0.0;
+            s.interaction.show_tooltips_only_when_still = false;
+            s.animation_time = 0.0;
+        });
+        let track = Rect::from_min_size(Pos2::new(16.0, 16.0), Vec2::new(360.0, DEMO_TRACK_HEIGHT));
+        let mut items = commands();
+        let i = items
+            .iter()
+            .position(|item| matches!(item.glyph, Glyph::Mail))
+            .unwrap();
+        items[i].enabled = false;
+        let mail = cell_rect(track, i);
+        let run = |time, events, clip| {
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_clip_rect(clip);
+                    show_demo(
+                        ui,
+                        track,
+                        &items,
+                        &crate::theme::main_palette(&ctx),
+                        true,
+                        Id::unique("hint-clip"),
+                        None,
+                    );
+                },
+            );
+            frame.textures_delta.clear();
+            frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("邮箱地址")))
+        };
+        run(0.0, vec![], track);
+        run(0.1, vec![egui::Event::PointerMoved(mail.center())], track);
+        assert!(run(0.3, vec![], track));
+        let clipped = Rect::from_min_max(track.min, Pos2::new(track.right(), mail.top() + 2.0));
+        assert!(!run(0.4, vec![], clipped));
     }
 }

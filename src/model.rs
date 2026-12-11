@@ -292,12 +292,29 @@ impl Settings {
         self.actions.iter().map(|a| (a.id, a.enabled)).collect()
     }
 
-    pub fn move_action(&mut self, index: usize, delta: isize) {
-        let new_index = index as isize + delta;
-        if new_index < 0 || new_index >= self.actions.len() as isize {
-            return;
+    /// Move one complete record, keeping all other commands in their relative order.
+    pub fn move_action(&mut self, from: usize, delta: isize) -> bool {
+        let Some(to) = from.checked_add_signed(delta) else {
+            return false;
+        };
+        if from >= self.actions.len() || to >= self.actions.len() || from == to {
+            return false;
         }
-        self.actions.swap(index, new_index as usize);
+        let action = self.actions.remove(from);
+        self.actions.insert(to, action);
+        true
+    }
+
+    /// `slot` is a gap in the original list (0 = before first, len = after last).
+    pub fn drop_action(&mut self, id: ActionId, slot: usize) -> bool {
+        let Some(from) = self.actions.iter().position(|action| action.id == id) else {
+            return false;
+        };
+        if slot > self.actions.len() {
+            return false;
+        }
+        let to = slot - usize::from(slot > from);
+        self.move_action(from, to as isize - from as isize)
     }
 }
 

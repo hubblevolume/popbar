@@ -4,6 +4,7 @@ mod bar;
 mod clipwatch;
 mod extensions;
 mod icons;
+mod lens;
 mod login;
 mod mac;
 mod model;
@@ -18,7 +19,7 @@ use std::sync::Arc;
 
 const PREVIEW_BUILD: bool = cfg!(feature = "preview-b");
 const APP_TITLE: &str = if PREVIEW_BUILD {
-    "PopBar Preview"
+    "PopBar Lens Preview"
 } else {
     "PopBar"
 };
@@ -30,7 +31,7 @@ fn main() -> eframe::Result<()> {
     let mut shot_small = false;
     let mut shot_tall = false;
     let mut shot_empty = false;
-    let mut shot_link = false;
+    let mut sample = lens::Sample::Words;
     let mut shot_section = None;
     let mut spectrum = false;
     let mut args = std::env::args().skip(1);
@@ -50,7 +51,12 @@ fn main() -> eframe::Result<()> {
         } else if arg == "--screenshot-empty" {
             shot_empty = true;
         } else if arg == "--screenshot-link" {
-            shot_link = true;
+            sample = lens::Sample::Link;
+        } else if arg == "--screenshot-email" {
+            sample = lens::Sample::Email;
+        } else if arg == "--preview-reduce-motion" {
+            #[cfg(feature = "preview-b")]
+            mac::enable_preview_reduced_motion();
         } else if arg == "--screenshot-spectrum" {
             spectrum = true;
             shot_section = Some(prefs::Section::Appearance);
@@ -90,7 +96,7 @@ fn main() -> eframe::Result<()> {
     let screenshot = screenshot.map(|path| app::Screenshot {
         path,
         select_text: !shot_empty,
-        select_link: shot_link,
+        sample,
         section: shot_section,
         spectrum,
     });

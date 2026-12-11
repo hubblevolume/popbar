@@ -163,7 +163,20 @@ pub fn work_area(at: Pos2) -> Option<Rect> {
     ))
 }
 
+#[cfg(feature = "preview-b")]
+static PREVIEW_REDUCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "preview-b")]
+pub fn enable_preview_reduced_motion() {
+    PREVIEW_REDUCE.store(true, std::sync::atomic::Ordering::Relaxed);
+    eprintln!("PopBar Lens Preview: Reduce Motion forced for this process");
+}
+
 pub fn reduce_motion() -> bool {
+    #[cfg(feature = "preview-b")]
+    if PREVIEW_REDUCE.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
     unsafe { pb_reduce_motion() != 0 }
 }
 

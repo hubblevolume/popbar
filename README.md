@@ -21,8 +21,8 @@ the menu-bar status item, Accessibility and clipboard APIs).
 
 ## Features
 
-- **Try a selection** — the compact 520 × 332 pt window opens with “书店” selected in an editable sentence. The selection is tinted, and nine commands are grouped by purpose. Copy it for in-place confirmation, or change the selection to see which of the nine fixed commands apply.
-- **Customize the cross-app toolbar** — select a command, then use the single ↑/↓ pair above the list to move it; the checkbox at the end of its row controls visibility independently. The Appearance preview follows that order; the practice grid stays put.
+- **Try a selection** — the 520 × 332 pt workspace opens with “书店” selected. Switch between editable text, link and email examples; each remembers its draft and selection for the session. A folded-paper mark and the nine fixed commands respond to what you select. Hover a disabled command to see what it needs. Reduce Motion keeps the cues without moving the icons.
+- **Customize the cross-app toolbar** — in **操作 → 自定义浮条**, drag a command by its six-dot grip or name. Release at the insertion line to save; press Esc to cancel. Hold near the list edge to scroll, or select a row and use Option–↑/↓ or the arrow buttons. Row checkboxes only control visibility. The new order survives a restart and leaves the practice grid unchanged.
 - **Selection toolbar** — appears next to the cursor when you select text.
 - **Nine built-in actions** — Search, Open Link, Cut, Copy, Paste, Reveal in
   Finder, Dictionary, Email, Spelling.
@@ -144,8 +144,8 @@ is a macOS-only project, so the CI runs on macOS.
 
 ### 功能
 
-- **试一试划词**：打开 520 × 332 pt 的主窗口，例句里的「书店」已被选中并着色。点「拷贝」，原位会显示「已拷贝」；换一段选区，可用命令随之改变，九格位置不动。
-- **自定义跨 App 浮条**：点选命令，用列表上方唯一的 ↑ / ↓ 调整顺序；行尾勾选框单独控制显隐。「外观」里的预览跟着更新，不会打乱首页的练习九格。
+- **划词试验台**：520 × 332 pt 的主窗口默认选中「书店」。文字、链接和邮箱示例都可以编辑，切换后再回来，草稿和选区仍在。右侧折签和九个固定位置的命令会随选区改变；悬停在灰色命令上可查看启用条件。「减少动态效果」保留提示，图标不再位移。
+- **自定义跨 App 浮条**：在「操作 → 自定义浮条」按住六点抓手或命令名称拖动，在插入线处松手即保存，重开后顺序仍在。贴近列表边缘可自动滚动，按 Esc 可取消；也能选中一行后用 ⌥↑ / ⌥↓ 或列表上方箭头微调。行尾开关只管显隐，首页九格不跟着换位。
 - 内置 9 个操作：搜索、打开链接、剪切、拷贝、粘贴、在访达中显示、词典、电子邮件、拼写。
 - **两种唤起方式**
   - 剪贴板模式（默认，**无需授权**）：在任意 App 里按 ⌘C，操作栏就会出现在光标旁。

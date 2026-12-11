@@ -86,12 +86,6 @@ pub fn caption_font(size: f32) -> FontId {
     label_font(size)
 }
 
-/// Shortcut labels such as `⌘C`: SF carries both the command symbol and the
-/// Latin keys, so the whole cap stays on one face and one baseline.
-pub fn keycap_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(KEYCAP.into()))
-}
-
 /// PingFang SC is the macOS Chinese system face, and it also carries Latin and
 /// digits. Using it first means a line like "允许 PopBar" is shaped entirely by
 /// one face, so the two scripts share one baseline instead of being centred

@@ -1,4 +1,7 @@
 //! Inline preferences. The main window owns scrolling, persistence and action dispatch.
+mod reorder;
+#[cfg(test)]
+mod reorder_tests;
 mod spectrum;
 
 use crate::bar::{self, BarItem};
@@ -37,6 +40,7 @@ pub struct Prefs {
     percent_drafts: [Option<String>; 2],
     spectrum: Option<spectrum::Draft>,
     selected_action: Option<ActionId>,
+    dragging_action: Option<ActionId>,
     login_enabled: Option<bool>,
     login_note: Option<String>,
     confirming_reset: bool,
@@ -53,6 +57,23 @@ impl Prefs {
         self.spectrum
             .get_or_insert_with(|| spectrum::Draft::new(settings));
         self.pending = Some(Section::Appearance);
+    }
+
+    /// Navigation jumps may ease, but edge scrolling is already driven once per frame by
+    /// the hand. Queuing a second scroll animation here puts layout a frame behind the
+    /// pointer and can carry the last insertion slot past the viewport after scrolling stops.
+    pub fn page_scroll(&self, ui: &Ui, animate_jumps: bool) -> egui::ScrollArea {
+        let tracking = self.dragging_action.is_some() || ui.input(|i| i.pointer.primary_down());
+        egui::ScrollArea::vertical()
+            .id_salt("compact-home")
+            .animated(animate_jumps && !tracking)
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+    }
+
+    /// No settings are mutated during the gesture, so cancellation is lossless.
+    pub fn cancel_reorder(&mut self) -> bool {
+        self.dragging_action.take().is_some()
     }
 
     /// Let the root Escape handler cancel a pending color transaction before dismissing anything.
@@ -422,8 +443,9 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
     // One stationary inspector for the selected command; keep both buttons in
     // place when its name or rank changes so repeated moves never miss.
     ui.horizontal(|ui| {
-        minor(ui, "点选命令后调整顺序", pal)
-            .on_hover_text("点选下方命令，再调整它在浮条中的位置；右侧开关控制是否出现");
+        minor(ui, "拖动命令排序", pal).on_hover_text(
+            "拖住左侧六点或名称，松开插入；Esc 取消。也可点选后用上/下按钮，或按 ⌥↑ / ⌥↓ 调整",
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if bare_button(
                 ui,
@@ -449,11 +471,13 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
     });
     let mut changed = false;
     if let Some(i) = selected.filter(|_| delta != 0) {
-        settings.move_action(i, delta);
-        changed = true;
+        changed |= settings.move_action(i, delta);
     }
     ui.add_space(3.0);
     let mut next = None;
+    let mut keyboard_move = None;
+    let mut rows = Vec::with_capacity(n);
+    let mut stopped = None;
     for (i, action) in settings.actions.iter_mut().enumerate() {
         if i != 0 {
             rule(ui, pal);
@@ -465,11 +489,24 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
                 36.0,
                 |ui| {
                     let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 24.0));
-                    let resp = ui.interact(rect, key, Sense::click());
-                    if resp.clicked() {
+                    rows.push(rect);
+                    let primary = egui::PointerButton::Primary;
+                    let resp = ui.interact(rect, key, Sense::click_and_drag());
+                    if resp.drag_started_by(primary) {
+                        prefs.dragging_action = Some(action.id);
+                        prefs.selected_action = Some(action.id);
+                        resp.request_focus();
+                    } else if resp.clicked() {
+                        prefs.selected_action = Some(action.id);
                         resp.request_focus();
                     }
-                    if resp.has_focus() {
+                    if resp.drag_stopped_by(primary) {
+                        stopped = Some(action.id);
+                    }
+                    if resp.hovered() && prefs.dragging_action.is_none() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+                    if resp.has_focus() && prefs.dragging_action.is_none() {
                         prefs.selected_action = Some(action.id);
                         ui.memory_mut(|m| {
                             m.set_focus_lock_filter(
@@ -480,6 +517,14 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
                                 },
                             )
                         });
+                        if ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp))
+                        {
+                            keyboard_move = Some((i, -1));
+                        } else if ui.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown)
+                        }) {
+                            keyboard_move = Some((i, 1));
+                        }
                         if ui
                             .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
                         {
@@ -524,8 +569,17 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
                             egui::StrokeKind::Inside,
                         );
                     }
+                    reorder::grip(
+                        ui,
+                        rect,
+                        if chosen || resp.hovered() {
+                            pal.accent
+                        } else {
+                            pal.weak
+                        },
+                    );
                     let mark = Rect::from_center_size(
-                        rect.left_center() + egui::vec2(12.0, 0.0),
+                        rect.left_center() + egui::vec2(32.0, 0.0),
                         Vec2::splat(15.0),
                     );
                     paint_glyph(
@@ -535,13 +589,15 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
                         if chosen { pal.accent } else { pal.weak },
                     );
                     painter.text(
-                        rect.left_center() + egui::vec2(30.0, 0.0),
+                        rect.left_center() + egui::vec2(48.0, 0.0),
                         Align2::LEFT_CENTER,
                         action.id.title(),
                         crate::theme::label_font(13.0),
                         pal.text,
                     );
-                    resp.on_hover_text(action.id.subtitle());
+                    if prefs.dragging_action.is_none() {
+                        resp.on_hover_text(action.id.subtitle());
+                    }
                 },
                 |ui| {
                     changed |=
@@ -549,6 +605,32 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
                 },
             );
         });
+    }
+    if let Some(id) = prefs.dragging_action {
+        let (focused, held, point) =
+            ui.input(|i| (i.focused, i.pointer.primary_down(), i.pointer.latest_pos()));
+        if focused {
+            if let Some(slot) = point.and_then(|p| reorder::drag_frame(ui, &rows, id, p, held, pal))
+            {
+                if !held && stopped == Some(id) {
+                    changed |= settings.drop_action(id, slot);
+                    ui.memory_mut(|m| m.request_focus(row_id(id)));
+                }
+            }
+        }
+        if !held || !focused || point.is_none() {
+            prefs.cancel_reorder();
+            ui.ctx().request_repaint();
+        }
+    }
+    if let Some((from, by)) = keyboard_move {
+        if settings.move_action(from, by) {
+            changed = true;
+            // Keep the same command visible while keyboard-moving across the viewport.
+            if let Some(to) = from.checked_add_signed(by) {
+                ui.scroll_to_rect(rows[to], None);
+            }
+        }
     }
     if let Some(index) = next {
         let id = settings.actions[index].id;
