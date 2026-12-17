@@ -1,7 +1,11 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
+#import <Security/Security.h>
+#import <ServiceManagement/ServiceManagement.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <string.h>
 
 // Query AppKit on the main thread; background readers only use the cached PID.
 static _Atomic(int32_t) PBFrontmostPID;
@@ -166,4 +170,167 @@ CFArrayRef pb_copy_spelling_guesses(const char *utf8) {
         [checker closeSpellDocumentWithTag:tag];
         return (CFArrayRef)CFBridgingRetain(pairs);
     }
+}
+
+static BOOL PBIsAppBundle(void) {
+    NSString *path = NSBundle.mainBundle.bundlePath;
+    return path.length > 0 && [path.pathExtension.lowercaseString isEqualToString:@"app"];
+}
+
+uint32_t pb_login_item_supported(void) {
+    @autoreleasepool {
+        if (!PBIsAppBundle()) return 0;
+        if (@available(macOS 13.0, *)) {
+            return 1;
+        }
+        return 0;
+    }
+}
+
+int32_t pb_login_item_status(void) {
+    @autoreleasepool {
+        if (!PBIsAppBundle()) return 3;
+        if (@available(macOS 13.0, *)) {
+            switch (SMAppService.mainAppService.status) {
+                case SMAppServiceStatusNotRegistered: return 0;
+                case SMAppServiceStatusEnabled: return 1;
+                case SMAppServiceStatusRequiresApproval: return 2;
+                case SMAppServiceStatusNotFound: return 3;
+            }
+        }
+        return 3;
+    }
+}
+
+uint32_t pb_login_item_set_enabled(uint32_t enabled, char *err_buf, size_t err_len) {
+    if (err_buf && err_len > 0) err_buf[0] = '\0';
+    @autoreleasepool {
+        if (!PBIsAppBundle()) {
+            if (err_buf && err_len > 0) {
+                snprintf(err_buf, err_len, "仅在 PopBar.app 应用包中支持系统登录项");
+            }
+            return 0;
+        }
+        if (@available(macOS 13.0, *)) {
+            NSError *error = nil;
+            SMAppService *service = SMAppService.mainAppService;
+            BOOL ok = enabled ? [service registerAndReturnError:&error]
+                              : [service unregisterAndReturnError:&error];
+            if (!ok) {
+                if (err_buf && err_len > 0) {
+                    const char *msg = error.localizedDescription.UTF8String ?: "操作失败";
+                    snprintf(err_buf, err_len, "%s", msg);
+                }
+                return 0;
+            }
+            return 1;
+        }
+        return 0;
+    }
+}
+
+void pb_open_login_items_settings(void) {
+    @autoreleasepool {
+        NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.LoginItems-Settings.extension"];
+        if (url) [NSWorkspace.sharedWorkspace openURL:url];
+    }
+}
+
+uint32_t pb_activate_existing_instance(void) {
+    @autoreleasepool {
+        NSString *bundleID = NSBundle.mainBundle.bundleIdentifier;
+        if (!bundleID.length) return 0;
+        pid_t current = NSProcessInfo.processInfo.processIdentifier;
+        NSArray<NSRunningApplication *> *apps =
+            [NSRunningApplication runningApplicationsWithBundleIdentifier:bundleID];
+        for (NSRunningApplication *app in apps) {
+            if (app.processIdentifier != current && !app.terminated) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                if (@available(macOS 14.0, *)) {
+                    [app activateWithOptions:0];
+                } else {
+                    [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+                }
+#pragma clang diagnostic pop
+                return 1;
+            }
+        }
+        return 0;
+    }
+}
+
+uint32_t pb_signing_is_adhoc(void) {
+    @autoreleasepool {
+        SecCodeRef code = NULL;
+        if (SecCodeCopySelf(kSecCSDefaultFlags, &code) != errSecSuccess || !code) return 1;
+        CFDictionaryRef info = NULL;
+        OSStatus st = SecCodeCopySigningInformation(code, kSecCSSigningInformation, &info);
+        CFRelease(code);
+        if (st != errSecSuccess || !info) return 1;
+        NSDictionary *dict = (__bridge NSDictionary *)info;
+        NSNumber *flags = dict[(__bridge NSString *)kSecCodeInfoFlags];
+        NSArray *certs = dict[(__bridge NSString *)kSecCodeInfoCertificates];
+        BOOL adhoc = !flags || ((flags.unsignedIntValue & kSecCodeSignatureAdhoc) != 0) || certs.count == 0;
+        CFRelease(info);
+        return adhoc ? 1 : 0;
+    }
+}
+
+static EventHotKeyRef PBHotKeyRef = NULL;
+static EventHandlerRef PBHotKeyHandler = NULL;
+static _Atomic(uint32_t) PBHotKeyTriggered = 0;
+static void (*PBHotKeyWake)(void *) = NULL;
+static void *PBHotKeyContext = NULL;
+
+static OSStatus PBHotKeyCallback(EventHandlerCallRef next, EventRef event, void *userData) {
+    (void)next;
+    (void)userData;
+    if (GetEventClass(event) != kEventClassKeyboard || GetEventKind(event) != kEventHotKeyPressed) {
+        return eventNotHandledErr;
+    }
+    EventHotKeyID hid = {0};
+    if (GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof(hid), NULL, &hid) == noErr &&
+        hid.signature == 'PBAR') {
+        atomic_store(&PBHotKeyTriggered, 1);
+        if (PBHotKeyWake) PBHotKeyWake(PBHotKeyContext);
+        return noErr;
+    }
+    return eventNotHandledErr;
+}
+
+void pb_hotkey_set_callback(void (*wake)(void *), void *context) {
+    PBHotKeyWake = wake;
+    PBHotKeyContext = context;
+}
+
+void pb_hotkey_unregister(void) {
+    if (PBHotKeyRef) {
+        UnregisterEventHotKey(PBHotKeyRef);
+        PBHotKeyRef = NULL;
+    }
+}
+
+uint32_t pb_hotkey_register(uint32_t key_code, uint32_t modifiers) {
+    pb_hotkey_unregister();
+    if (key_code == 0) return 1;
+    if (!PBHotKeyHandler) {
+        EventTypeSpec spec = {kEventClassKeyboard, kEventHotKeyPressed};
+        if (InstallApplicationEventHandler(&PBHotKeyCallback, 1, &spec, NULL, &PBHotKeyHandler) != noErr) {
+            return 0;
+        }
+    }
+    UInt32 carbonMods = 0;
+    if (modifiers & 1) carbonMods |= cmdKey;
+    if (modifiers & 2) carbonMods |= optionKey;
+    if (modifiers & 4) carbonMods |= controlKey;
+    if (modifiers & 8) carbonMods |= shiftKey;
+    EventHotKeyID hid = {'PBAR', 1};
+    OSStatus st = RegisterEventHotKey((UInt32)key_code, carbonMods, hid,
+                                      GetApplicationEventTarget(), 0, &PBHotKeyRef);
+    return st == noErr ? 1 : 0;
+}
+
+uint32_t pb_hotkey_take_triggered(void) {
+    return atomic_exchange(&PBHotKeyTriggered, 0);
 }

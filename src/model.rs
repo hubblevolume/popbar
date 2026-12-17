@@ -131,6 +131,96 @@ impl ColorMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SearchEngine {
+    #[default]
+    Google,
+    Bing,
+    Baidu,
+    DuckDuckGo,
+    Custom,
+}
+
+impl SearchEngine {
+    pub const ALL: [Self; 5] = [
+        Self::Google,
+        Self::Bing,
+        Self::Baidu,
+        Self::DuckDuckGo,
+        Self::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Google => "Google",
+            Self::Bing => "Bing",
+            Self::Baidu => "百度",
+            Self::DuckDuckGo => "DuckDuckGo",
+            Self::Custom => "自定义",
+        }
+    }
+
+    pub fn url(self, encoded_query: &str, custom_template: &str) -> String {
+        match self {
+            Self::Google => format!("https://www.google.com/search?q={encoded_query}"),
+            Self::Bing => format!("https://www.bing.com/search?q={encoded_query}"),
+            Self::Baidu => format!("https://www.baidu.com/s?wd={encoded_query}"),
+            Self::DuckDuckGo => format!("https://duckduckgo.com/?q={encoded_query}"),
+            Self::Custom => {
+                let tpl = custom_template.trim();
+                let lower = tpl.to_ascii_lowercase();
+                if (lower.starts_with("https://") || lower.starts_with("http://"))
+                    && tpl.contains("{q}")
+                {
+                    tpl.replace("{q}", encoded_query)
+                } else {
+                    format!("https://www.google.com/search?q={encoded_query}")
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum HotkeyPreset {
+    #[default]
+    OptionP,
+    OptionSpace,
+    CtrlOptionP,
+    CmdShiftP,
+}
+
+impl HotkeyPreset {
+    pub const ALL: [Self; 4] = [
+        Self::OptionP,
+        Self::OptionSpace,
+        Self::CtrlOptionP,
+        Self::CmdShiftP,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OptionP => "⌥P",
+            Self::OptionSpace => "⌥Space",
+            Self::CtrlOptionP => "⌃⌥P",
+            Self::CmdShiftP => "⌘⇧P",
+        }
+    }
+
+    /// Returns `(virtual_key_code, modifier_mask)` matching `mac::GlobalHotkey`.
+    /// Modifier mask: `1=Cmd, 2=Opt, 4=Ctrl, 8=Shift`.
+    pub fn carbon_binding(self) -> (u32, u32) {
+        const KV_ANSI_P: u32 = 35;
+        const KV_SPACE: u32 = 49;
+        match self {
+            Self::OptionP => (KV_ANSI_P, 2),
+            Self::OptionSpace => (KV_SPACE, 2),
+            Self::CtrlOptionP => (KV_ANSI_P, 2 | 4),
+            Self::CmdShiftP => (KV_ANSI_P, 1 | 8),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -153,6 +243,10 @@ pub struct Settings {
     pub external_clipboard: bool,
     /// Opt in to reading selected text through macOS Accessibility.
     pub external_selection: bool,
+    pub search_engine: SearchEngine,
+    pub custom_search_url: String,
+    pub global_hotkey_enabled: bool,
+    pub global_hotkey_preset: HotkeyPreset,
 }
 
 impl Default for Settings {
@@ -179,6 +273,10 @@ impl Default for Settings {
             auto_update: true,
             external_clipboard: true,
             external_selection: false,
+            search_engine: SearchEngine::default(),
+            custom_search_url: String::new(),
+            global_hotkey_enabled: false,
+            global_hotkey_preset: HotkeyPreset::default(),
         }
     }
 }
@@ -209,12 +307,24 @@ impl Settings {
     }
 
     pub fn save(&self) {
+        use std::io::Write as _;
+
         let Some(path) = settings_path() else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        let Some(dir) = path.parent() else { return };
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
         }
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, text);
+        let Ok(text) = serde_json::to_string_pretty(self) else {
+            return;
+        };
+        let tmp = dir.join(format!("settings.json.tmp.{}", std::process::id()));
+        let write_ok = std::fs::File::create(&tmp).and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            let _ = file.sync_all();
+            Ok(())
+        });
+        if write_ok.is_err() || std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 
@@ -520,12 +630,75 @@ pub fn selection_rects(
 
 #[cfg(test)]
 mod tests {
-    use super::Settings;
+    use super::{HotkeyPreset, SearchEngine, Settings};
 
     #[test]
     fn older_settings_keep_copy_mode_without_opting_in_to_accessibility() {
         let settings: Settings = serde_json::from_str(r#"{"external_clipboard":true}"#).unwrap();
         assert!(settings.external_clipboard);
         assert!(!settings.external_selection);
+        assert_eq!(settings.search_engine, SearchEngine::Google);
+        assert!(!settings.global_hotkey_enabled);
+        assert_eq!(settings.global_hotkey_preset, HotkeyPreset::OptionP);
+    }
+
+    #[test]
+    fn search_engine_urls_format_and_validate_custom_templates() {
+        assert_eq!(
+            SearchEngine::Google.url("hello", ""),
+            "https://www.google.com/search?q=hello"
+        );
+        assert_eq!(
+            SearchEngine::Baidu.url("popbar", ""),
+            "https://www.baidu.com/s?wd=popbar"
+        );
+        assert_eq!(
+            SearchEngine::Custom.url("rust", "https://kagi.com/search?q={q}"),
+            "https://kagi.com/search?q=rust"
+        );
+        assert_eq!(
+            SearchEngine::Custom.url("rust", "javascript:alert('{q}')"),
+            "https://www.google.com/search?q=rust"
+        );
+        assert_eq!(
+            SearchEngine::Custom.url("rust", "https://example.com/no-placeholder"),
+            "https://www.google.com/search?q=rust"
+        );
+    }
+
+    #[test]
+    fn settings_save_atomically_and_reload_under_temporary_home() {
+        let dir = std::env::temp_dir().join(format!(
+            "popbar-settings-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os("HOME");
+        std::env::set_var("HOME", &dir);
+
+        let mut settings = Settings::fresh();
+        settings.search_engine = SearchEngine::DuckDuckGo;
+        settings.global_hotkey_enabled = true;
+        settings.global_hotkey_preset = HotkeyPreset::OptionSpace;
+        settings.save();
+
+        let reloaded = Settings::load();
+        assert_eq!(reloaded.search_engine, SearchEngine::DuckDuckGo);
+        assert!(reloaded.global_hotkey_enabled);
+        assert_eq!(reloaded.global_hotkey_preset, HotkeyPreset::OptionSpace);
+        let support = super::support_dir().unwrap();
+        assert!(!support
+            .join(format!("settings.json.tmp.{}", std::process::id()))
+            .exists());
+
+        match prev {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

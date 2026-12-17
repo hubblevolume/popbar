@@ -1,11 +1,13 @@
 //! The home specimen: a real editable selection with a small visual index.
 //! Illustration and selection indicator move; controls, text and hit areas stay put.
+use crate::anim::{self, SpringConfig};
 use crate::icons::{paint_app_mark, paint_glyph, Glyph};
 use crate::theme::{self, Palette};
 use egui::{
-    pos2, vec2, Align2, Color32, FontId, Id, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
-    Vec2,
+    pos2, vec2, Align2, Color32, CornerRadius, FontId, Id, Mesh, Painter, Pos2, Rect, Sense,
+    Stroke, StrokeKind, Ui, Vec2,
 };
+use std::f32::consts::{FRAC_PI_2, TAU};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Sample {
@@ -60,17 +62,26 @@ impl Kind {
             Self::Words
         }
     }
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::Empty => "待选",
+            Self::Words => "文字",
+            Self::Link => "网址",
+            Self::Email => "邮箱",
+            Self::File => "路径",
+        }
+    }
     pub fn caption(self, chars: usize) -> String {
         match self {
             Self::Empty => "拖选几个字，下方会亮起可用命令".into(),
             Self::Words if chars <= 120 => format!("已选 {chars} 字 · 可查词或拷贝"),
             Self::Words => format!("已选 {chars} 字 · 可搜索或拷贝"),
-            Self::Link => "已识别网址 · 可打开链接".into(),
-            Self::Email => "已识别邮箱 · 可写邮件".into(),
-            Self::File => "已识别路径 · 可在访达中显示".into(),
+            Self::Link => "可直接在浏览器中打开链接".into(),
+            Self::Email => "可启动邮件写信给该地址".into(),
+            Self::File => "可在访达中定位该路径".into(),
         }
     }
-    fn color(self) -> Color32 {
+    pub fn color(self) -> Color32 {
         match self {
             Self::Empty => Color32::from_rgb(180, 199, 186),
             Self::Words => Color32::from_rgb(173, 236, 186),
@@ -127,6 +138,12 @@ pub fn header(ui: &mut Ui, pal: &Palette, current: Sample, instant: bool) -> Hea
         pal.weak,
     );
     p.rect_filled(control, 8.0, pal.control_bg);
+    p.rect_stroke(
+        control,
+        8.0,
+        Stroke::new(0.5, pal.control_stroke),
+        StrokeKind::Inside,
+    );
     let mut chosen = None;
     let segment = |idx: usize| {
         Rect::from_min_size(
@@ -157,14 +174,22 @@ pub fn header(ui: &mut Ui, pal: &Palette, current: Sample, instant: bool) -> Hea
         }
     }
     let selected = chosen.unwrap_or(current);
-    let value = ui.ctx().animate_value_with_time(
-        Id::unique("lens-sample-thumb"),
+    let value = anim::spring_value(
+        ui.ctx(),
+        Id::unique("lens-sample-thumb-spring"),
         selected.index() as f32,
-        if instant { 0.0 } else { 0.16 },
-    );
+        SpringConfig::SNAPPY,
+        instant,
+    )
+    .clamp(-0.08, 2.08);
     let slot = segment(0).translate(vec2(value * 44.0, 0.0)).shrink(2.0);
+    p.rect_filled(
+        slot.translate(vec2(0.0, 0.8)),
+        6.0,
+        Color32::from_black_alpha(if pal.dark { 56 } else { 18 }),
+    );
     let thumb = if pal.dark {
-        Color32::from_rgb(72, 88, 78)
+        Color32::from_rgb(70, 86, 76)
     } else {
         Color32::WHITE
     };
@@ -199,8 +224,17 @@ pub fn header(ui: &mut Ui, pal: &Palette, current: Sample, instant: bool) -> Hea
     }
     let response = ui.interact(reset, Id::unique("lens-reset"), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "还原当前示例"));
+    let hover = anim::spring_value(
+        ui.ctx(),
+        Id::unique("lens-reset-hover"),
+        f32::from(response.hovered()),
+        SpringConfig::SNAPPY,
+        instant,
+    );
+    if hover > 0.01 {
+        p.rect_filled(reset, 7, theme::fade(pal.control_bg, hover));
+    }
     if response.hovered() {
-        p.rect_filled(reset, 7, pal.control_bg);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if response.has_focus() {
@@ -211,46 +245,149 @@ pub fn header(ui: &mut Ui, pal: &Palette, current: Sample, instant: bool) -> Hea
             StrokeKind::Inside,
         );
     }
-    paint_glyph(
-        p,
-        Rect::from_center_size(reset.center(), Vec2::splat(15.0)),
-        Glyph::Restore,
-        pal.weak,
+    let spin_target_id = Id::unique("lens-reset-turns");
+    let mut turns = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(spin_target_id))
+        .unwrap_or(0.0);
+    let hovered = response.hovered();
+    let clicked = response.on_hover_text("还原当前示例的文字和选区").clicked();
+    if clicked && !instant {
+        turns += 1.0;
+        ui.ctx().data_mut(|d| d.insert_temp(spin_target_id, turns));
+    }
+    let angle_turns = anim::spring_value(
+        ui.ctx(),
+        Id::unique("lens-reset-angle"),
+        turns,
+        SpringConfig::BOUNCY,
+        instant,
     );
-    let reset = response.on_hover_text("还原当前示例的文字和选区").clicked();
+    let spinning = !instant && (angle_turns - turns).abs() > 0.005;
+    if spinning {
+        paint_rotated_restore(p, reset.center(), 5.1, -angle_turns * TAU, pal.accent);
+    } else {
+        paint_glyph(
+            p,
+            Rect::from_center_size(reset.center(), Vec2::splat(15.0)),
+            Glyph::Restore,
+            if hovered { pal.text } else { pal.weak },
+        );
+    }
     HeaderAction {
         sample: chosen,
-        reset,
+        reset: clicked,
     }
+}
+
+fn paint_rotated_restore(p: &Painter, center: Pos2, radius: f32, angle: f32, color: Color32) {
+    let stroke = Stroke::new(1.55, color);
+    let start = -2.45 + angle;
+    let span = TAU * 0.77;
+    let arc: Vec<Pos2> = (0..=20)
+        .map(|i| {
+            let a = start + span * i as f32 / 20.0;
+            let (s, c) = a.sin_cos();
+            center + vec2(c * radius, s * radius)
+        })
+        .collect();
+    p.add(egui::Shape::line(arc, stroke));
+    let (s, c) = start.sin_cos();
+    let tip = center + vec2(c * radius, s * radius);
+    let dir = vec2(-s, c);
+    let inward = vec2(-c, -s);
+    p.line_segment([tip, tip + inward * 3.0 - dir * 0.6], stroke);
+    p.line_segment([tip, tip + dir * 2.8 + inward * 0.8], stroke);
 }
 
 pub const PAPER_INK: Color32 = Color32::from_rgb(243, 250, 238);
 pub const PAPER_MUTED: Color32 = Color32::from_rgb(190, 212, 199);
 pub const SELECTION: Color32 = Color32::from_rgb(60, 111, 82);
-const FOREST: Color32 = Color32::from_rgb(28, 61, 50);
+
+fn rounded_gradient_mesh(
+    field: Rect,
+    radius: f32,
+    top_left: Color32,
+    bottom_right: Color32,
+) -> Mesh {
+    let r = radius.min(field.width() * 0.5).min(field.height() * 0.5);
+    let mut ring = Vec::with_capacity(28);
+    let corners = [
+        (
+            pos2(field.left() + r, field.top() + r),
+            TAU * 0.50,
+            TAU * 0.75,
+        ),
+        (pos2(field.right() - r, field.top() + r), TAU * 0.75, TAU),
+        (pos2(field.right() - r, field.bottom() - r), 0.0, FRAC_PI_2),
+        (
+            pos2(field.left() + r, field.bottom() - r),
+            FRAC_PI_2,
+            TAU * 0.50,
+        ),
+    ];
+    for (center, start, end) in corners {
+        for step in 0..=5 {
+            let a = start + (end - start) * (step as f32 / 5.0);
+            let (s, c) = a.sin_cos();
+            ring.push(center + vec2(c * r, s * r));
+        }
+    }
+    let mut mesh = Mesh::default();
+    let sample = |pt: Pos2| {
+        let u = ((pt.x - field.left()) / field.width().max(1.0)).clamp(0.0, 1.0);
+        let v = ((pt.y - field.top()) / field.height().max(1.0)).clamp(0.0, 1.0);
+        theme::mix(
+            top_left,
+            bottom_right,
+            (0.35 * u + 0.65 * v).clamp(0.0, 1.0),
+        )
+    };
+    let mid = field.center();
+    mesh.colored_vertex(mid, sample(mid));
+    for &pt in &ring {
+        mesh.colored_vertex(pt, sample(pt));
+    }
+    let n = ring.len() as u32;
+    for i in 1..=n {
+        let next = if i == n { 1 } else { i + 1 };
+        mesh.add_triangle(0, i, next);
+    }
+    mesh
+}
 
 pub fn paper(p: &Painter, field: Rect, dark: bool) {
+    // Subtle ground elevation beneath the studio card.
     p.rect_filled(
-        field,
-        11,
-        if dark {
-            Color32::from_rgb(37, 64, 53)
-        } else {
-            FOREST
-        },
+        field.translate(vec2(0.0, 2.0)).expand(1.5),
+        CornerRadius::same(12),
+        Color32::from_black_alpha(if dark { 54 } else { 22 }),
     );
+    let (top_left, bottom_right) = if dark {
+        (Color32::from_rgb(44, 78, 63), Color32::from_rgb(29, 53, 43))
+    } else {
+        (Color32::from_rgb(35, 76, 61), Color32::from_rgb(21, 50, 40))
+    };
+    p.add(rounded_gradient_mesh(field, 11.0, top_left, bottom_right));
     p.rect_stroke(
         field,
         11,
-        Stroke::new(0.7, Color32::from_rgb(65, 94, 79)),
+        Stroke::new(0.8, Color32::from_rgb(68, 102, 85)),
         StrokeKind::Inside,
     );
-    // A tiny printed registration grid, confined to the specimen's illustration margin.
+    p.hline(
+        (field.left() + 12.0)..=(field.right() - 12.0),
+        field.top() + 0.9,
+        Stroke::new(0.75, Color32::from_white_alpha(if dark { 28 } else { 36 })),
+    );
+    // A tiny printed registration grid with radial falloff around the specimen mark.
     let c = field.right_center() - vec2(41.0, 0.0);
     for row in -3..=3i32 {
         for col in -4..=4i32 {
-            let at = c + vec2(col as f32 * 6.4, row as f32 * 7.1);
-            p.circle_filled(at, 0.6, Color32::from_white_alpha(58));
+            let offset = vec2(col as f32 * 6.4, row as f32 * 7.1);
+            let dist = (offset.length() / 36.0).clamp(0.0, 1.0);
+            let alpha = ((1.0 - dist * dist) * 62.0).round().max(10.0) as u8;
+            p.circle_filled(c + offset, 0.65, Color32::from_white_alpha(alpha));
         }
     }
 }
@@ -265,13 +402,16 @@ pub struct Fold {
 }
 impl Fold {
     pub fn lift(&self, phase: f32) -> f32 {
-        // Lift, then lay the sheet back down. Zero velocity at both ends.
+        // Spring-like pulse: lifts briskly, then settles smoothly with subtle bounce to 0.
         let ease = |x: f32| x * x * (3.0 - 2.0 * x);
         let p = phase.clamp(0.0, 1.0);
-        if p < 0.32 {
-            self.from + (1.0 - self.from) * ease(p / 0.32)
+        if p < 0.30 {
+            self.from + (1.0 - self.from) * ease(p / 0.30)
         } else {
-            1.0 - ease((p - 0.32) / 0.68)
+            let u = (p - 0.30) / 0.70;
+            let decay = 1.0 - ease(u);
+            let settle = (u * std::f32::consts::PI * 1.4).sin() * 0.08 * (1.0 - u);
+            (decay - settle).clamp(0.0, 1.0)
         }
     }
     pub fn phase(&mut self, kind: Kind, now: f64, instant: bool) -> f32 {
@@ -305,19 +445,31 @@ pub fn print_tab(p: &Painter, field: Rect, kind: Kind, flick: f32) {
         let mid = center + vec2(cx, cy);
         move |u: f32, v: f32| mid + x * u * w + y * v * h
     };
-    let a = sheet(-7.0 - 3.0 * flick, 1.0, -0.31 - 0.16 * flick, 22.0, 31.0);
+    let a = sheet(-7.0 - 3.5 * flick, 1.0, -0.31 - 0.18 * flick, 22.0, 31.0);
     poly(
         p,
         vec![a(-0.5, -0.5), a(0.5, -0.5), a(0.5, 0.5), a(-0.5, 0.5)],
         Color32::from_rgb(79, 120, 99),
     );
-    let b = sheet(-3.0, 0.0, -0.10 - 0.12 * flick, 23.0, 34.0);
+    let b = sheet(-3.0 - 1.2 * flick, 0.0, -0.10 - 0.13 * flick, 23.0, 34.0);
     poly(
         p,
         vec![b(-0.5, -0.5), b(0.5, -0.5), b(0.5, 0.5), b(-0.5, 0.5)],
         Color32::from_rgb(121, 164, 137),
     );
-    let v = sheet(3.0, -1.0 - 5.0 * flick, 0.12 + 0.24 * flick, 25.0, 37.0);
+    // Soft shadow beneath the lifted front ribbon.
+    let shadow_sheet = sheet(3.0, 1.4 - 2.0 * flick, 0.12 + 0.24 * flick, 25.5, 37.5);
+    poly(
+        p,
+        vec![
+            shadow_sheet(-0.5, -0.5),
+            shadow_sheet(0.5, -0.5),
+            shadow_sheet(0.5, 0.5),
+            shadow_sheet(-0.5, 0.5),
+        ],
+        Color32::from_black_alpha(48),
+    );
+    let v = sheet(3.0, -1.0 - 5.5 * flick, 0.12 + 0.26 * flick, 25.0, 37.0);
     let ink = kind.color();
     let dark = Color32::from_rgb(31, 65, 49);
     // Concave notch split into two convex paths to keep the fold crisp at 1×.

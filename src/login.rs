@@ -1,14 +1,23 @@
 //! Launch at login.
 //!
-//! macOS loads every `~/Library/LaunchAgents/*.plist` when the person logs
-//! in, so switching this on writes a small per-user agent that starts this
-//! same program, and switching it off removes it again. Nothing is started
-//! right away, so toggling the switch never opens a second window.
+//! On macOS 13+ inside a `.app` bundle, PopBar registers `SMAppService.mainAppService`
+//! so macOS launches the full bundle through LaunchServices with consistent TCC
+//! attribution. On older macOS versions or bare binaries, it falls back to a
+//! per-user LaunchAgent that opens the app bundle (when available) rather than
+//! invoking the raw executable directly.
 
+use crate::mac;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const LABEL: &str = "com.popbar.app";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginStatus {
+    Disabled,
+    Enabled,
+    RequiresApproval,
+}
 
 pub fn plist_path() -> Option<PathBuf> {
     if crate::PREVIEW_BUILD {
@@ -22,19 +31,65 @@ pub fn plist_path() -> Option<PathBuf> {
     })
 }
 
-pub fn is_enabled() -> bool {
-    plist_path().map(|path| path.exists()).unwrap_or(false)
+pub fn status() -> LoginStatus {
+    if crate::PREVIEW_BUILD {
+        return LoginStatus::Disabled;
+    }
+    if mac::login_item_supported() {
+        return match mac::login_item_status() {
+            1 => LoginStatus::Enabled,
+            2 => LoginStatus::RequiresApproval,
+            _ => LoginStatus::Disabled,
+        };
+    }
+    if plist_path().is_some_and(|path| path.exists()) {
+        LoginStatus::Enabled
+    } else {
+        LoginStatus::Disabled
+    }
 }
 
-pub fn set_enabled(enabled: bool) -> Result<(), String> {
+#[cfg(test)]
+pub fn is_enabled() -> bool {
+    !matches!(status(), LoginStatus::Disabled)
+}
+
+/// Migrate a legacy `~/Library/LaunchAgents/com.popbar.app.plist` to `SMAppService`
+/// without calling `launchctl bootout` on the current process (which may have been
+/// spawned by that very LaunchAgent). Removing the plist file ensures the next login
+/// uses `SMAppService` cleanly.
+pub fn migrate_legacy_agent() {
+    if crate::PREVIEW_BUILD || !mac::login_item_supported() {
+        return;
+    }
+    let Some(path) = plist_path() else { return };
+    if !path.exists() {
+        return;
+    }
+    if matches!(status(), LoginStatus::Disabled) {
+        let _ = mac::login_item_set_enabled(true);
+    }
+    let _ = fs::remove_file(path);
+}
+
+pub fn set_enabled(enabled: bool) -> Result<LoginStatus, String> {
     if crate::PREVIEW_BUILD {
         return Err("预览版不会修改登录项".to_owned());
+    }
+    if mac::login_item_supported() {
+        if let Some(legacy) = plist_path() {
+            let _ = fs::remove_file(legacy);
+        }
+        mac::login_item_set_enabled(enabled)?;
+        return Ok(status());
     }
     let path = plist_path().ok_or_else(|| "找不到用户目录".to_owned())?;
     if !enabled {
         match fs::remove_file(&path) {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(()) => return Ok(LoginStatus::Disabled),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(LoginStatus::Disabled);
+            }
             Err(err) => return Err(format!("无法关闭开机自启：{err}")),
         }
     }
@@ -46,10 +101,52 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
     if !path.exists() {
         return Err("无法写入开机自启设置".to_owned());
     }
-    Ok(())
+    Ok(LoginStatus::Enabled)
 }
 
-fn plist_xml(exe: &std::path::Path) -> String {
+fn bundle_root(exe: &Path) -> Option<&Path> {
+    let macos = exe.parent()?;
+    if macos.file_name()? != "MacOS" {
+        return None;
+    }
+    let contents = macos.parent()?;
+    if contents.file_name()? != "Contents" {
+        return None;
+    }
+    let bundle = contents.parent()?;
+    let is_app = bundle
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+    is_app.then_some(bundle)
+}
+
+fn plist_xml(exe: &Path) -> String {
+    let (args, assoc) = if let Some(bundle) = bundle_root(exe) {
+        (
+            format!(
+                "\t\t<string>/usr/bin/open</string>\n\
+                 \t\t<string>-g</string>\n\
+                 \t\t<string>-a</string>\n\
+                 \t\t<string>{}</string>\n",
+                xml_escape(&bundle.to_string_lossy())
+            ),
+            format!(
+                "\t<key>AssociatedBundleIdentifiers</key>\n\
+                 \t<array>\n\
+                 \t\t<string>{LABEL}</string>\n\
+                 \t</array>\n"
+            ),
+        )
+    } else {
+        (
+            format!(
+                "\t\t<string>{}</string>\n",
+                xml_escape(&exe.to_string_lossy())
+            ),
+            String::new(),
+        )
+    };
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
@@ -58,17 +155,15 @@ fn plist_xml(exe: &std::path::Path) -> String {
          <dict>\n\
          \t<key>Label</key>\n\
          \t<string>{LABEL}</string>\n\
-         \t<key>ProgramArguments</key>\n\
+         {assoc}\t<key>ProgramArguments</key>\n\
          \t<array>\n\
-         \t\t<string>{}</string>\n\
-         \t</array>\n\
+         {args}\t</array>\n\
          \t<key>RunAtLoad</key>\n\
          \t<true/>\n\
          \t<key>ProcessType</key>\n\
          \t<string>Interactive</string>\n\
          </dict>\n\
-         </plist>\n",
-        xml_escape(&exe.to_string_lossy())
+         </plist>\n"
     )
 }
 
@@ -93,9 +188,18 @@ mod tests {
 
     #[test]
     fn executable_path_is_escaped() {
-        let xml = plist_xml(std::path::Path::new("/tmp/a & b/popbar"));
+        let xml = plist_xml(Path::new("/tmp/a & b/popbar"));
         assert!(xml.contains("<string>/tmp/a &amp; b/popbar</string>"));
         assert!(xml.contains("<key>RunAtLoad</key>"));
+    }
+
+    #[test]
+    fn app_bundle_plist_uses_open_with_associated_bundle_identifier() {
+        let xml = plist_xml(Path::new("/Applications/PopBar.app/Contents/MacOS/PopBar"));
+        assert!(xml.contains("<string>/usr/bin/open</string>"));
+        assert!(xml.contains("<string>/Applications/PopBar.app</string>"));
+        assert!(xml.contains("<key>AssociatedBundleIdentifiers</key>"));
+        assert!(xml.contains("<string>com.popbar.app</string>"));
     }
 
     #[test]
@@ -116,11 +220,11 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let previous = std::env::var_os("HOME");
         std::env::set_var("HOME", &dir);
-        set_enabled(true).unwrap();
+        assert_eq!(set_enabled(true).unwrap(), LoginStatus::Enabled);
         assert!(is_enabled());
         let content = fs::read_to_string(plist_path().unwrap()).unwrap();
         assert!(content.contains("<key>RunAtLoad</key>"));
-        set_enabled(false).unwrap();
+        assert_eq!(set_enabled(false).unwrap(), LoginStatus::Disabled);
         assert!(!is_enabled());
         match previous {
             Some(value) => std::env::set_var("HOME", value),

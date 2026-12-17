@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(95);
+const IDLE_MEDIUM_INTERVAL: Duration = Duration::from_millis(320);
+const IDLE_DEEP_INTERVAL: Duration = Duration::from_millis(800);
 const PERMISSION_INTERVAL: Duration = Duration::from_millis(650);
 const MAX_UTF16: isize = 51_200;
 const AX_VALUE_RECT: u32 = 3;
@@ -284,10 +286,17 @@ fn watch(ctx: egui::Context, state: &Mutex<Update>, requests: Receiver<Request>)
         if repaint {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
-        let interval = if interactive {
-            SAMPLE_INTERVAL
-        } else {
+        let interval = if !interactive {
             PERMISSION_INTERVAL
+        } else {
+            let idle = clipwatch::idle_seconds();
+            if idle < 3.0 {
+                SAMPLE_INTERVAL
+            } else if idle < 15.0 {
+                IDLE_MEDIUM_INTERVAL
+            } else {
+                IDLE_DEEP_INTERVAL
+            }
         };
         match requests.recv_timeout(interval) {
             Ok(request) => {

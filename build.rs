@@ -47,7 +47,14 @@ fn main() {
         .args(objects));
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=popbar_mac");
-    for framework in ["AppKit", "ApplicationServices", "QuartzCore"] {
+    for framework in [
+        "AppKit",
+        "ApplicationServices",
+        "Carbon",
+        "QuartzCore",
+        "Security",
+        "ServiceManagement",
+    ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
 }

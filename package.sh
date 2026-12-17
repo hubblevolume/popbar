@@ -53,7 +53,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>16</string>
+    <string>17</string>
     <key>LSMinimumSystemVersion</key>
     <string>11.0</string>
     <key>LSApplicationCategoryType</key>
@@ -72,9 +72,36 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Verify the ad-hoc signature before offering this bundle for installation.
-codesign --force --sign - "$APP"
-codesign --verify --strict "$APP"
+# Resolve code-signing identity:
+# 1. Explicit POPBAR_SIGN_IDENTITY ("-" forces ad-hoc)
+# 2. Local persistent certificate "PopBar Local Code Signing" (if present)
+# 3. Developer ID / Apple Development identity (when not in CI)
+# 4. Ad-hoc "-" fallback (for CI / unsigned builds)
+SIGN_ID="${POPBAR_SIGN_IDENTITY:-}"
+if [ -z "$SIGN_ID" ] && [ -z "${CI:-}" ]; then
+    KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+    if security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null | grep -Fq '"PopBar Local Code Signing"'; then
+        SIGN_ID="PopBar Local Code Signing"
+    else
+        SIGN_ID=$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null \
+            | sed -n 's/.*"\(Developer ID Application: [^"]*\|Apple Development: [^"]*\)".*/\1/p' \
+            | head -n 1 || true)
+    fi
+fi
+SIGN_ID="${SIGN_ID:--}"
+
+if [ "$SIGN_ID" = "-" ]; then
+    codesign --force --sign - "$APP"
+    echo "signed $APP (ad-hoc)"
+else
+    # Pin designated requirement to Bundle ID + certificate CN so macOS TCC
+    # permissions survive rebuilds and local upgrades instead of binding cdhash.
+    REQ="=designated => identifier \"com.popbar.app\" and certificate leaf[subject.CN] = \"$SIGN_ID\""
+    codesign --force --sign "$SIGN_ID" --requirements "$REQ" "$APP"
+    echo "signed $APP with identity: $SIGN_ID"
+fi
+codesign --verify --deep --strict "$APP"
+codesign -dr - "$APP" 2>&1 || true
 
 echo "built $APP"
 
@@ -97,7 +124,7 @@ if [ "${1:-}" = "--install" ]; then
     trap 'rm -rf "$STAGE"' EXIT
     NEXT="$STAGE/PopBar.app"
     ditto "$APP" "$NEXT"
-    codesign --verify --strict "$NEXT"
+    codesign --verify --deep --strict "$NEXT"
 
     # Keep the old app intact (including any still-running instance) and
     # restore it on failure rather than deleting it before copying.

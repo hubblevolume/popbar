@@ -1,27 +1,12 @@
+use crate::anim::{self, SpringConfig};
 use crate::theme::{mix, Palette};
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Response, Sense, Stroke, StrokeKind, Ui,
-    Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Response, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
 };
 
-#[derive(Clone, Copy)]
-struct SegmentMotion {
-    from: f32,
-    target: f32,
-    started: f64,
-}
-
-fn segment_position(motion: &SegmentMotion, now: f64) -> f32 {
-    let t = (((now - motion.started) / 0.16) as f32).clamp(0.0, 1.0);
-    if t >= 1.0 {
-        motion.target
-    } else {
-        motion.from + (motion.target - motion.from) * crate::anim::cubic_out(t)
-    }
-}
-
 pub fn switch(ui: &mut Ui, on: &mut bool, name: &str, pal: &Palette) -> Response {
-    let (hit, mut resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let (hit, mut resp) = ui.allocate_exact_size(Vec2::new(34.0, 24.0), Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
@@ -29,55 +14,77 @@ pub fn switch(ui: &mut Ui, on: &mut bool, name: &str, pal: &Palette) -> Response
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    // A binary choice reads immediately, including when Reduce Motion is on.
-    // Only the mark is 16 pt; the surrounding padding is also clickable.
-    // Keep the clickable 24 pt target, but let the mark sit on the row's
-    // trailing edge like every other right-aligned control.
-    let rect = egui::Rect::from_min_size(
-        egui::pos2(hit.max.x - 16.0, hit.center().y - 8.0),
-        Vec2::splat(16.0),
+    let instant = crate::mac::reduce_motion();
+    let t = anim::spring_value(
+        ui.ctx(),
+        resp.id.with("pill-knob"),
+        f32::from(*on),
+        SpringConfig::SNAPPY,
+        instant,
+    )
+    .clamp(0.0, 1.0);
+
+    // Keep the clickable target 24 pt tall and right-aligned, painting a 32x18 pt macOS pill.
+    let track = Rect::from_min_size(
+        egui::pos2(hit.max.x - 32.0, hit.center().y - 9.0),
+        Vec2::new(32.0, 18.0),
     );
-    let radius = 5;
+    let radius = CornerRadius::same(9);
     let hover = resp.hovered() || resp.is_pointer_button_down_on();
-    if *on {
-        ui.painter().rect_filled(rect, radius, pal.accent);
+    let pressed = resp.is_pointer_button_down_on();
+
+    let off_fill = if pal.dark {
+        Color32::from_rgb(56, 66, 61)
     } else {
-        // Empty state must be visible at 16 pt: a hairline as pale as the
-        // control stroke disappears on white, so the outline is a mid neutral.
-        ui.painter().rect_filled(
-            rect,
-            radius,
-            if pal.dark {
-                pal.control_bg
-            } else {
-                pal.card_bg
-            },
-        );
+        Color32::from_rgb(212, 218, 210)
+    };
+    let track_fill = mix(off_fill, pal.accent, t);
+    let track_fill = if hover {
+        mix(
+            track_fill,
+            if pal.dark { Color32::WHITE } else { pal.text },
+            if pressed { 0.08 } else { 0.05 },
+        )
+    } else {
+        track_fill
+    };
+    ui.painter().rect_filled(track, radius, track_fill);
+    if t < 0.99 || hover {
+        let stroke_color = if hover && !*on {
+            mix(pal.control_stroke, pal.accent, 0.55)
+        } else {
+            mix(pal.control_stroke, pal.accent, t * 0.65)
+        };
         ui.painter().rect_stroke(
-            rect,
+            track,
             radius,
-            Stroke::new(
-                if hover { 1.2 } else { 1.0 },
-                if hover {
-                    pal.accent
-                } else {
-                    mix(pal.control_stroke, pal.weak, 0.45)
-                },
-            ),
+            Stroke::new(0.65, stroke_color),
             StrokeKind::Inside,
         );
     }
-    if *on {
-        let at = |x, y| rect.min + Vec2::new(x, y);
-        ui.painter().add(egui::Shape::line(
-            vec![at(3.5, 8.0), at(6.7, 11.2), at(12.6, 4.9)],
-            Stroke::new(2.0, pal.on_accent),
-        ));
-    }
+
+    // Subtle stretch while the knob is mid-travel, zero stretch at either rest pose.
+    let mid_motion = (1.0 - (2.0 * t - 1.0).abs()).max(0.0);
+    let knob_h = if pressed { 13.0 } else { 14.0 };
+    let knob_w = knob_h + 2.2 * mid_motion;
+    let travel = (track.width() - 4.0 - knob_w).max(0.0);
+    let knob_left = track.left() + 2.0 + travel * t;
+    let knob = Rect::from_min_size(
+        Pos2::new(knob_left, track.center().y - knob_h * 0.5),
+        Vec2::new(knob_w, knob_h),
+    );
+    let knob_radius = CornerRadius::same(7);
+    ui.painter().rect_filled(
+        knob.translate(Vec2::new(0.0, 0.75)),
+        knob_radius,
+        Color32::from_black_alpha(if pal.dark { 72 } else { 34 }),
+    );
+    ui.painter().rect_filled(knob, knob_radius, Color32::WHITE);
+
     if resp.has_focus() {
         ui.painter().rect_stroke(
-            rect.expand(3.0),
-            6,
+            track.expand(2.5),
+            CornerRadius::same(11),
             Stroke::new(1.5, pal.accent),
             StrokeKind::Inside,
         );
@@ -105,34 +112,14 @@ pub fn segmented(
     let target = *selected as f32;
 
     // Only the selection pill travels; its target hit areas stay fixed.
-    let key = ui.scope_id().with((&id_salt, "segment-position"));
-    let now = ui.input(|i| i.time);
-    let position = if crate::mac::reduce_motion() {
-        target
-    } else {
-        let before = ui
-            .data_mut(|data| data.get_temp::<SegmentMotion>(key))
-            .unwrap_or(SegmentMotion {
-                from: target,
-                target,
-                started: now - 1.0,
-            });
-        let motion = if (before.target - target).abs() > f32::EPSILON {
-            SegmentMotion {
-                from: segment_position(&before, now),
-                target,
-                started: now,
-            }
-        } else {
-            before
-        };
-        ui.data_mut(|data| data.insert_temp(key, motion));
-        let position = segment_position(&motion, now);
-        if (position - target).abs() > 0.001 {
-            ui.ctx().request_repaint();
-        }
-        position
-    };
+    let key = ui.scope_id().with((&id_salt, "segment-spring"));
+    let position = anim::spring_value(
+        ui.ctx(),
+        key,
+        target,
+        SpringConfig::SNAPPY,
+        crate::mac::reduce_motion(),
+    );
 
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(8), pal.control_bg);
@@ -142,13 +129,22 @@ pub fn segmented(
         Stroke::new(0.5, pal.control_stroke),
         StrokeKind::Inside,
     );
-    let pill_x = rect.left() + position * seg_width + 2.0;
-    let pill = egui::Rect::from_min_size(
+    let clamped_pos = position.clamp(-0.08, (options.len().saturating_sub(1)) as f32 + 0.08);
+    let pill_x = (rect.left() + clamped_pos * seg_width + 2.0).clamp(
+        rect.left() + 1.5,
+        (rect.right() - seg_width + 2.5).max(rect.left() + 1.5),
+    );
+    let pill = Rect::from_min_size(
         egui::pos2(pill_x, rect.top() + 2.0),
-        Vec2::new(seg_width - 4.0, rect.height() - 4.0),
+        Vec2::new((seg_width - 4.0).max(2.0), rect.height() - 4.0),
+    );
+    painter.rect_filled(
+        pill.translate(Vec2::new(0.0, 0.75)),
+        CornerRadius::same(6),
+        Color32::from_black_alpha(if pal.dark { 58 } else { 18 }),
     );
     let fill = if pal.dark {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+        Color32::from_rgba_unmultiplied(255, 255, 255, 36)
     } else {
         Color32::WHITE
     };
@@ -159,9 +155,9 @@ pub fn segmented(
         Stroke::new(
             0.5,
             if pal.dark {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 26)
+                Color32::from_rgba_unmultiplied(255, 255, 255, 28)
             } else {
-                Color32::from_black_alpha(24)
+                Color32::from_black_alpha(22)
             },
         ),
         StrokeKind::Inside,
@@ -169,7 +165,7 @@ pub fn segmented(
 
     let mut changed = false;
     for (index, label) in options.iter().enumerate() {
-        let seg = egui::Rect::from_min_size(
+        let seg = Rect::from_min_size(
             egui::pos2(rect.left() + index as f32 * seg_width, rect.top()),
             Vec2::new(seg_width, rect.height()),
         );
@@ -201,7 +197,6 @@ pub fn segmented(
             *selected = index;
             changed = true;
         }
-        // Text darkens as the pill approaches, so both move as one object.
         let weight = 1.0 - (position - index as f32).abs().clamp(0.0, 1.0);
         let color = mix(pal.weak, pal.text, weight);
         painter.text(
@@ -224,25 +219,33 @@ pub fn button(ui: &mut Ui, text: &str, primary: bool, pal: &Palette) -> Response
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font, Color32::WHITE);
-    // 24 pt matches the switches and the shortcut caps, so a row of controls
-    // shares one height and one centre line.
     let size = Vec2::new(galley.size().x + 24.0, 24.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let hover = ui.ctx().animate_bool_with_time_and_easing(
-        resp.id,
-        resp.hovered(),
-        if crate::mac::reduce_motion() {
-            0.0
-        } else {
-            0.10
-        },
-        egui::emath::easing::cubic_out,
-    );
-    let press = f32::from(resp.is_pointer_button_down_on());
-    let body = rect;
+    let instant = crate::mac::reduce_motion();
+    let hover = anim::spring_value(
+        ui.ctx(),
+        resp.id.with("btn-hover"),
+        f32::from(resp.hovered()),
+        SpringConfig::SNAPPY,
+        instant,
+    )
+    .clamp(0.0, 1.0);
+    let press = anim::spring_value(
+        ui.ctx(),
+        resp.id.with("btn-press"),
+        f32::from(resp.is_pointer_button_down_on()),
+        SpringConfig::SNAPPY,
+        instant,
+    )
+    .clamp(0.0, 1.0);
+    let body = if instant {
+        rect
+    } else {
+        rect.shrink(0.55 * press)
+    };
     let (base, label) = if primary {
         (
             pal.accent,
@@ -256,25 +259,29 @@ pub fn button(ui: &mut Ui, text: &str, primary: bool, pal: &Palette) -> Response
         (pal.control_bg, pal.text)
     };
     let mut fill = if primary {
-        mix(base, Color32::from_rgb(255, 255, 255), hover * 0.12)
+        mix(base, Color32::from_rgb(255, 255, 255), hover * 0.14)
     } else {
         mix(base, pal.text, hover * 0.08)
     };
-    fill = mix(fill, Color32::BLACK, press * 0.06);
+    fill = mix(fill, Color32::BLACK, press * 0.07);
     ui.painter().rect_filled(body, CornerRadius::same(7), fill);
-    ui.painter().rect_stroke(
-        body,
-        CornerRadius::same(7),
-        Stroke::new(
-            0.6,
-            if primary {
-                Color32::TRANSPARENT
-            } else {
-                pal.control_stroke
-            },
-        ),
-        StrokeKind::Inside,
-    );
+    if primary {
+        ui.painter().hline(
+            (body.left() + 6.0)..=(body.right() - 6.0),
+            body.top() + 0.75,
+            Stroke::new(
+                0.75,
+                Color32::from_white_alpha(if pal.dark { 64 } else { 88 }),
+            ),
+        );
+    } else {
+        ui.painter().rect_stroke(
+            body,
+            CornerRadius::same(7),
+            Stroke::new(0.6, pal.control_stroke),
+            StrokeKind::Inside,
+        );
+    }
     let origin = body.center() - galley.size() * 0.5;
     ui.painter()
         .galley_with_override_text_color(origin, galley, label);
@@ -295,12 +302,15 @@ mod tests {
     fn checkbox_paints_immediately_and_supports_keyboard_and_hit_padding() {
         let ctx = egui::Context::default();
         let mut on = false;
+        let mut time = 0.0;
         let mut run = |events: Vec<Event>, enabled| {
+            time += 1.0 / 60.0;
             let mut hit = Rect::NOTHING;
             let mut changed = false;
             let mut focused = false;
             let mut frame = ctx.run_ui(
                 egui::RawInput {
+                    time: Some(time),
                     events,
                     ..Default::default()
                 },
@@ -316,22 +326,20 @@ mod tests {
                 },
             );
             frame.textures_delta.clear();
-            let body = Rect::from_min_size(
-                egui::pos2(hit.max.x - 16.0, hit.center().y - 8.0),
-                Vec2::splat(16.0),
+            let track = Rect::from_min_size(
+                egui::pos2(hit.max.x - 32.0, hit.center().y - 9.0),
+                Vec2::new(32.0, 18.0),
             );
-            assert_eq!(hit.size(), Vec2::splat(24.0));
+            assert_eq!(hit.size(), Vec2::new(34.0, 24.0));
             assert!(frame
                 .shapes
                 .iter()
-                .any(|s| matches!(&s.shape, Shape::Rect(r) if r.rect == body)));
-            let check = frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Path(p) if p.points.len() == 3 && p.points.iter().all(|&pt| body.contains(pt))));
-            assert_eq!(
-                check, on,
-                "check must already agree with the value on the input frame"
-            );
+                .any(|s| matches!(&s.shape, Shape::Rect(r) if r.rect == track)));
             if focused {
-                assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.rect == body.expand(3.0) && r.stroke.width >= 1.5)));
+                assert!(frame
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Rect(r) if r.rect == track.expand(2.5) && r.stroke.width >= 1.5)));
             }
             if changed {
                 assert!(frame
@@ -359,7 +367,7 @@ mod tests {
         assert_eq!(run(key(Key::Tab), true), (hit, false, true, false));
         assert_eq!(run(key(Key::Space), true), (hit, true, true, true));
         assert_eq!(run(key(Key::Enter), true), (hit, true, true, false));
-        let pos = hit.left_center() + Vec2::new(1.0, 0.0); // outside the painted mark
+        let pos = hit.left_center() + Vec2::new(0.5, 0.0); // inside hit padding, outside visual track
         let click = |pressed| {
             vec![
                 Event::PointerMoved(pos),

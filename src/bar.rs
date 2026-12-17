@@ -1,3 +1,4 @@
+use crate::anim::{self, SpringConfig};
 use crate::icons::{paint_glyph, Glyph};
 use crate::model::{ColorMode, PopupConfig, Settings};
 use crate::theme::{fade, mix, Palette};
@@ -26,6 +27,8 @@ pub struct BarColors {
     pub fg: Color32,
     pub accent: Color32,
     pub hover_fg: Color32,
+    pub material_mode: u32,
+    pub opacity: f32,
 }
 
 pub fn colors(settings: &Settings, system_dark: bool) -> BarColors {
@@ -36,6 +39,12 @@ pub fn colors(settings: &Settings, system_dark: bool) -> BarColors {
         ColorMode::Light | ColorMode::Custom => false,
         ColorMode::Dark => true,
     };
+    let material_mode = match settings.color_mode {
+        ColorMode::Custom => 2,
+        _ if dark => 1,
+        _ => 0,
+    };
+    let opacity = settings.popup_opacity.clamp(0.35, 1.0);
     let (base, fg, accent, hover_fg) = match settings.color_mode {
         ColorMode::Custom => {
             let accent = rgb(settings.custom_accent);
@@ -52,28 +61,30 @@ pub fn colors(settings: &Settings, system_dark: bool) -> BarColors {
             )
         }
         _ if dark => (
-            Color32::from_rgb(45, 46, 51),
-            Color32::from_rgb(243, 244, 247),
-            Color32::from_rgb(63, 71, 86),
-            Color32::from_rgb(227, 237, 255),
+            Color32::from_rgb(36, 39, 43),
+            Color32::from_rgb(245, 246, 248),
+            Color32::from_rgb(72, 134, 114),
+            Color32::WHITE,
         ),
         _ => (
             Color32::from_rgb(252, 252, 253),
-            Color32::from_rgb(39, 40, 43),
-            Color32::from_rgb(225, 235, 250),
-            Color32::from_rgb(28, 73, 135),
+            Color32::from_rgb(32, 35, 38),
+            Color32::from_rgb(220, 236, 229),
+            Color32::from_rgb(15, 86, 61),
         ),
     };
     BarColors {
-        fill: fade(base, settings.popup_opacity.clamp(0.35, 1.0)),
+        fill: fade(base, opacity),
         stroke: if luminance(base) < 0.18 {
-            Color32::from_white_alpha(46)
+            Color32::from_white_alpha(48)
         } else {
-            Color32::from_black_alpha(34)
+            Color32::from_black_alpha(32)
         },
         fg,
         accent,
         hover_fg,
+        material_mode,
+        opacity,
     }
 }
 
@@ -165,13 +176,14 @@ fn paint_contents(
     layout: &RowLayout,
     alpha: f32,
     hover_index: Option<usize>,
+    preview_id: Option<Id>,
 ) {
     let radius = CornerRadius::same(cfg.corner_radius.round() as u8);
     let shadow = egui::epaint::Shadow {
         offset: [0, 6],
         blur: 18,
         spread: 0,
-        color: Color32::from_black_alpha((68.0 * alpha) as u8),
+        color: Color32::from_black_alpha((64.0 * alpha) as u8),
     };
     painter.add(shadow.as_shape(bar_rect, radius));
     painter.rect_filled(bar_rect, radius, fade(colors.fill, alpha));
@@ -183,14 +195,85 @@ fn paint_contents(
     );
 
     let reduce_motion = crate::mac::reduce_motion();
-    let mut left = bar_rect.left();
-    for (index, (item, &width)) in items.iter().zip(&layout.widths).enumerate() {
-        let button = Rect::from_min_size(
-            Pos2::new(left, bar_rect.top()),
-            Vec2::new(width, bar_rect.height()),
-        );
-        left += width;
-        let hovered = hover_index == Some(index) && item.enabled;
+    let button_rects: Vec<Rect> = {
+        let mut left = bar_rect.left();
+        layout
+            .widths
+            .iter()
+            .map(|&width| {
+                let r = Rect::from_min_size(
+                    Pos2::new(left, bar_rect.top()),
+                    Vec2::new(width, bar_rect.height()),
+                );
+                left += width;
+                r
+            })
+            .collect()
+    };
+
+    // Shared sliding highlight pill across buttons when previewing interactively.
+    let hovered_target = hover_index.filter(|&i| items.get(i).is_some_and(|item| item.enabled));
+    if let Some(pid) = preview_id {
+        let pill_alpha = anim::spring_value(
+            painter.ctx(),
+            pid.with("pill-alpha"),
+            f32::from(hovered_target.is_some()),
+            SpringConfig::SNAPPY,
+            reduce_motion,
+        )
+        .clamp(0.0, 1.0);
+        if let Some(idx) = hovered_target {
+            let target_rect = button_rects[idx];
+            let inset = Vec2::new(2.0_f32.min(target_rect.width() / 4.0), 3.0);
+            let pill_rect = target_rect.shrink2(inset);
+            let snap_pos = reduce_motion || pill_alpha <= 0.03;
+            let x = anim::spring_value(
+                painter.ctx(),
+                pid.with("pill-x"),
+                pill_rect.center().x - bar_rect.left(),
+                SpringConfig::SNAPPY,
+                snap_pos,
+            );
+            let w = anim::spring_value(
+                painter.ctx(),
+                pid.with("pill-w"),
+                pill_rect.width(),
+                SpringConfig::SNAPPY,
+                snap_pos,
+            );
+            painter
+                .ctx()
+                .data_mut(|d| d.insert_temp(pid.with("last-pill"), (x, w, pill_rect.height())));
+            let pill = Rect::from_center_size(
+                Pos2::new(bar_rect.left() + x, pill_rect.center().y),
+                Vec2::new(w.max(2.0), pill_rect.height()),
+            );
+            painter.rect_filled(
+                pill,
+                CornerRadius::same((cfg.corner_radius - 3.0).round().max(2.0) as u8),
+                fade(colors.accent, alpha * pill_alpha),
+            );
+        } else if pill_alpha > 0.02 {
+            if let Some((x, w, h)) = painter
+                .ctx()
+                .data(|d| d.get_temp::<(f32, f32, f32)>(pid.with("last-pill")))
+            {
+                let pill = Rect::from_center_size(
+                    Pos2::new(bar_rect.left() + x, bar_rect.center().y),
+                    Vec2::new(w.max(2.0), h),
+                );
+                painter.rect_filled(
+                    pill,
+                    CornerRadius::same((cfg.corner_radius - 3.0).round().max(2.0) as u8),
+                    fade(colors.accent, alpha * pill_alpha),
+                );
+            }
+        }
+    }
+
+    for (index, (item, &button)) in items.iter().zip(&button_rects).enumerate() {
+        let width = button.width();
+        let hovered = hovered_target == Some(index);
         let hover = if reduce_motion {
             if hovered {
                 1.0
@@ -198,16 +281,16 @@ fn paint_contents(
                 0.0
             }
         } else {
-            painter.ctx().animate_bool_with_time_and_easing(
+            anim::spring_value(
+                painter.ctx(),
                 painter.layer_id().id.with(("popbar-hover", index)),
-                hovered,
-                0.105,
-                egui::emath::easing::cubic_out,
+                f32::from(hovered),
+                SpringConfig::SNAPPY,
+                false,
             )
+            .clamp(0.0, 1.0)
         };
-        if hover > 0.01 {
-            // The highlight blooms out from the centre while the icon lifts,
-            // so hovering feels like the Dock rather than a static tint.
+        if preview_id.is_none() && hover > 0.01 {
             let base = button.shrink2(Vec2::new(2.0_f32.min(width / 4.0), 3.0));
             let pill = Rect::from_center_size(base.center(), base.size() * (0.92 + 0.08 * hover));
             painter.rect_filled(
@@ -239,8 +322,8 @@ fn paint_contents(
         let origin =
             button.center().x - (side + gap + label.as_ref().map_or(0.0, |g| g.size().x)) / 2.0;
         let icon = Rect::from_center_size(
-            Pos2::new(origin + side / 2.0, button.center().y - hover * 0.8),
-            Vec2::splat(side * (1.0 + 0.05 * hover)),
+            Pos2::new(origin + side / 2.0, button.center().y - hover * 1.1),
+            Vec2::splat(side * (1.0 + 0.08 * hover)),
         );
         paint_glyph(painter, icon, item.glyph, ink);
         if let Some(galley) = label {
@@ -289,10 +372,60 @@ fn column_title_rect(track: Rect, column: usize) -> Rect {
 /// and the label all share one 8 pt left inset.
 const LEADING_INSET: f32 = 8.0;
 
-// A bounded transition for each fixed hit rectangle. Zero duration also
-// synchronizes egui's cached value on disable or a change to Reduce Motion.
 fn hover_opacity(ctx: &Context, id: Id, hovered: bool, instant: bool) -> f32 {
-    ctx.animate_bool_with_time(id, hovered, if instant { 0.0 } else { 0.090 })
+    anim::spring_value(ctx, id, f32::from(hovered), SpringConfig::SNAPPY, instant).clamp(0.0, 1.0)
+}
+
+fn wake_lift(ctx: &Context, id: Id, ready: bool, index: usize, reduced: bool) -> f32 {
+    #[derive(Clone, Copy)]
+    struct Wake {
+        ready: bool,
+        started: Option<f64>,
+    }
+    let now = ctx.input(|i| i.time);
+    let prev = ctx.data(|d| d.get_temp::<Wake>(id));
+    if reduced {
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                id,
+                Wake {
+                    ready,
+                    started: None,
+                },
+            );
+        });
+        return 0.0;
+    }
+    let started = match prev {
+        None => None,
+        Some(w) if !w.ready && ready => Some(now),
+        Some(_) if !ready => None,
+        Some(w) => w.started,
+    };
+    let mut active_start = started;
+    let lift = if let Some(t0) = started {
+        let elapsed = (now - t0) as f32;
+        let progress = anim::stagger_progress(elapsed, index, 0.016, 0.13);
+        if progress < 1.0 {
+            ctx.request_repaint();
+            (1.0 - progress) * 2.4
+        } else {
+            active_start = None;
+            0.0
+        }
+    } else {
+        0.0
+    };
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            id,
+            Wake {
+                ready,
+                started: active_start,
+            },
+        );
+    });
+    lift
 }
 
 fn demo_icon_rect(slot: Rect, glyph: Glyph, hover: f32, pressure: f32, reduced: bool) -> Rect {
@@ -507,15 +640,32 @@ pub fn show_demo(
             Pos2::new(button.left() + inset, button.center().y - side * 0.5),
             Vec2::splat(side),
         );
+        let wake = wake_lift(ui.ctx(), id.with((index, "wake")), ready, index, reduced);
         let ink = if ready { pal.text } else { pal.weak };
         // A selection-specific action gets a stationary lens, not a tile or a
         // looping pulse. Availability comes from the caller, not column order.
         let matched = ready && matches!(item.glyph, Glyph::Link | Glyph::Folder | Glyph::Mail);
         if matched {
+            let lens_scale = anim::spring_value(
+                ui.ctx(),
+                id.with((index, "lens-pop")),
+                1.0,
+                SpringConfig::BOUNCY,
+                reduced,
+            )
+            .clamp(0.5, 1.15);
             painter.circle_filled(
                 icon_slot.center(),
-                11.0,
-                mix(pal.card_bg, pal.accent, if pal.dark { 0.16 } else { 0.12 }),
+                11.0 * lens_scale,
+                mix(pal.card_bg, pal.accent, if pal.dark { 0.18 } else { 0.13 }),
+            );
+        } else if !reduced {
+            let _ = anim::spring_value(
+                ui.ctx(),
+                id.with((index, "lens-pop")),
+                0.0,
+                SpringConfig::SNAPPY,
+                true,
             );
         }
         let stroke = if is_copy {
@@ -524,6 +674,22 @@ pub fn show_demo(
             0.0
         };
         if confirmed {
+            // Subtle expanding ring halo drawn as a path so it stays distinct from contextual circle lenses.
+            if !reduced && stroke < 0.99 {
+                let r = 8.0 + 6.5 * stroke;
+                let ring_alpha = (1.0 - stroke) * 0.42;
+                let pts: Vec<Pos2> = (0..=24)
+                    .map(|k| {
+                        let a = std::f32::consts::TAU * (k as f32 / 24.0);
+                        let (s, c) = a.sin_cos();
+                        icon_slot.center() + Vec2::new(c * r, s * r)
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(
+                    pts,
+                    Stroke::new(1.2, fade(pal.accent, ring_alpha)),
+                ));
+            }
             // Ink the short downstroke immediately, then draw the long upstroke
             // without inheriting the preceding hover/press displacement.
             let p = |x, y| icon_slot.min + Vec2::new(x, y) * side;
@@ -534,7 +700,8 @@ pub fn show_demo(
                 Stroke::new(2.0, pal.accent),
             ));
         } else {
-            let icon = demo_icon_rect(icon_slot, item.glyph, opacity, pressure, reduced);
+            let icon = demo_icon_rect(icon_slot, item.glyph, opacity, pressure, reduced)
+                .translate(Vec2::new(0.0, wake));
             paint_glyph(
                 &painter,
                 icon,
@@ -558,12 +725,144 @@ pub fn show_demo(
 }
 
 /// Center the settings preview in its well without spilling outside it.
+#[allow(dead_code)]
 pub fn paint_preview(
     painter: &Painter,
     area: Rect,
     settings: &Settings,
     items: &[BarItem],
     system_dark: bool,
+) {
+    paint_preview_with_hover(painter, area, settings, items, system_dark, None, None);
+}
+
+/// Interactive preview that smoothly morphs metrics/colors and lets the user
+/// test hover pill gliding across buttons right inside Settings -> Appearance.
+pub fn paint_preview_interactive(
+    ui: &mut Ui,
+    area: Rect,
+    settings: &Settings,
+    items: &[BarItem],
+    system_dark: bool,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let ctx = ui.ctx();
+    let instant = crate::mac::reduce_motion();
+    let id = Id::unique("settings-live-preview");
+    let target_cfg = PopupConfig::update(settings.popup_size);
+    let mut smoothed = settings.clone();
+    smoothed.popup_size = anim::spring_value(
+        ctx,
+        id.with("size"),
+        settings.popup_size,
+        SpringConfig::SMOOTH,
+        instant,
+    )
+    .clamp(0.0, 1.0);
+    smoothed.popup_opacity = anim::spring_value(
+        ctx,
+        id.with("opacity"),
+        settings.popup_opacity,
+        SpringConfig::SMOOTH,
+        instant,
+    )
+    .clamp(0.35, 1.0);
+    let target_colors = colors(&smoothed, system_dark);
+    let mut animated_colors = target_colors;
+    animated_colors.fill = anim::spring_color(
+        ctx,
+        id.with("fill"),
+        target_colors.fill,
+        SpringConfig::SMOOTH,
+        instant,
+    );
+    animated_colors.fg = anim::spring_color(
+        ctx,
+        id.with("fg"),
+        target_colors.fg,
+        SpringConfig::SMOOTH,
+        instant,
+    );
+    animated_colors.accent = anim::spring_color(
+        ctx,
+        id.with("accent"),
+        target_colors.accent,
+        SpringConfig::SMOOTH,
+        instant,
+    );
+    animated_colors.hover_fg = anim::spring_color(
+        ctx,
+        id.with("hover-fg"),
+        target_colors.hover_fg,
+        SpringConfig::SMOOTH,
+        instant,
+    );
+
+    let mut cfg = target_cfg;
+    cfg.button_height = anim::spring_value(
+        ctx,
+        id.with("bh"),
+        target_cfg.button_height,
+        SpringConfig::SMOOTH,
+        instant,
+    )
+    .max(20.0);
+    cfg.corner_radius = anim::spring_value(
+        ctx,
+        id.with("cr"),
+        target_cfg.corner_radius,
+        SpringConfig::SMOOTH,
+        instant,
+    )
+    .max(4.0);
+    let cap = (area.width() - 16.0).max(4.0);
+    if smoothed.show_labels {
+        let natural = RowLayout::for_preview(ctx, &cfg, items, true, f32::INFINITY)
+            .size
+            .x;
+        cfg = cfg.scaled((cap / natural).clamp(0.78, 1.0));
+    }
+    let layout = RowLayout::for_preview(ctx, &cfg, items, smoothed.show_labels, cap);
+    let rect = Rect::from_center_size(area.center(), layout.size);
+
+    let hover_index = ctx
+        .input(|i| i.pointer.hover_pos())
+        .filter(|pos| area.contains(*pos) && rect.contains(*pos))
+        .and_then(|pos| {
+            let mut left = rect.left();
+            layout.widths.iter().position(|&w| {
+                let hit = pos.x >= left && pos.x < left + w;
+                left += w;
+                hit
+            })
+        });
+    if hover_index.is_some() {
+        ctx.set_cursor_icon(CursorIcon::PointingHand);
+    }
+    paint_contents(
+        &ui.painter_at(area),
+        rect,
+        &cfg,
+        items,
+        &animated_colors,
+        &layout,
+        1.0,
+        hover_index,
+        Some(id),
+    );
+}
+
+#[allow(dead_code)]
+fn paint_preview_with_hover(
+    painter: &Painter,
+    area: Rect,
+    settings: &Settings,
+    items: &[BarItem],
+    system_dark: bool,
+    hover_index: Option<usize>,
+    preview_id: Option<Id>,
 ) {
     if items.is_empty() {
         return;
@@ -586,7 +885,8 @@ pub fn paint_preview(
         &colors(settings, system_dark),
         &layout,
         1.0,
-        None,
+        hover_index,
+        preview_id,
     );
 }
 

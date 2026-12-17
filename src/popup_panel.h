@@ -25,9 +25,13 @@ typedef struct {
     uint32_t highlight_text;
     uint32_t show_labels;
     uint32_t passive;
+    uint32_t material_mode; // 0 = light vibrancy, 1 = dark vibrancy, 2 = custom solid/translucent
+    uint32_t popup_under;   // 0 = above selection, 1 = below selection
+    double opacity;
 } PBStyle;
 
 void *pb_panel_create(void);
+void pb_panel_set_wake(void *handle, void (*wake)(void *), void *context);
 void pb_panel_destroy(void *handle);
 void pb_panel_hide(void *handle);
 void pb_panel_dismiss(void *handle);

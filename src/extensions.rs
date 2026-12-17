@@ -66,6 +66,16 @@ pub fn install_dir() -> Option<PathBuf> {
     Some(crate::model::support_dir()?.join("Extensions"))
 }
 
+pub fn open_install_dir() -> Result<(), String> {
+    let dir = install_dir().ok_or_else(|| "找不到用户扩展目录".to_owned())?;
+    fs::create_dir_all(&dir).map_err(|e| format!("无法准备扩展目录：{e}"))?;
+    Command::new("/usr/bin/open")
+        .arg(&dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法在访达中打开目录：{e}"))
+}
+
 pub fn discover() -> Vec<Extension> {
     let mut found: Vec<Extension> = Vec::new();
     for dir in search_dirs() {

@@ -11,6 +11,9 @@ const COMBINED_SESSION: i32 = 0;
 const LEFT_DOWN: u32 = 1;
 const LEFT_UP: u32 = 2;
 const RIGHT_DOWN: u32 = 3;
+const MOUSE_MOVED: u32 = 5;
+const KEY_DOWN: u32 = 10;
+const SCROLL_WHEEL: u32 = 22;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -82,6 +85,32 @@ pub fn mouse_presses() -> u32 {
         CGEventSourceCounterForEventType(COMBINED_SESSION, LEFT_DOWN).wrapping_add(
             CGEventSourceCounterForEventType(COMBINED_SESSION, RIGHT_DOWN),
         )
+    }
+}
+
+pub fn key_presses() -> u32 {
+    unsafe { CGEventSourceCounterForEventType(COMBINED_SESSION, KEY_DOWN) }
+}
+
+pub fn idle_seconds() -> f64 {
+    let mut min_idle = f64::INFINITY;
+    for kind in [
+        LEFT_DOWN,
+        LEFT_UP,
+        RIGHT_DOWN,
+        MOUSE_MOVED,
+        KEY_DOWN,
+        SCROLL_WHEEL,
+    ] {
+        let age = unsafe { CGEventSourceSecondsSinceLastEventType(COMBINED_SESSION, kind) };
+        if age.is_finite() && age >= 0.0 {
+            min_idle = min_idle.min(age);
+        }
+    }
+    if min_idle.is_finite() {
+        min_idle
+    } else {
+        0.0
     }
 }
 

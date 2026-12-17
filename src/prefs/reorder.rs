@@ -1,6 +1,14 @@
 //! Drop geometry uses the actual laid-out rows. Only the release commits a move.
-use crate::{model::ActionId, theme::Palette};
-use egui::{pos2, vec2, Align2, CursorIcon, Pos2, Rect, Stroke, Ui};
+use crate::{
+    anim::{self, SpringConfig},
+    icons::{paint_glyph, Glyph},
+    model::ActionId,
+    theme::{fade, Palette},
+};
+use egui::{
+    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, Stroke, StrokeKind, Ui,
+    Vec2,
+};
 
 /// A slot is the gap before the first row whose midpoint is below the pointer.
 /// The trailing switches, sticky header, and other sections are not drop targets.
@@ -56,42 +64,74 @@ pub(super) fn drag_frame(
     };
     ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
     let first = rows[0];
-    let y = if slot == 0 {
+    let target_y = if slot == 0 {
         first.top()
     } else if slot == rows.len() {
         rows[slot - 1].bottom()
     } else {
         (rows[slot - 1].bottom() + rows[slot].top()) / 2.0
     };
+    // Spring-glide the insertion indicator smoothly between row gaps.
+    let y = first.top()
+        + anim::spring_value(
+            ui.ctx(),
+            Id::unique("reorder-insert-y"),
+            target_y - first.top(),
+            SpringConfig::SNAPPY,
+            crate::mac::reduce_motion(),
+        );
     let ink = ui.painter();
+    ink.hline(
+        (first.left() + 4.0)..=(first.right() - 2.0),
+        y,
+        Stroke::new(4.5, fade(pal.accent, 0.20)),
+    );
     ink.hline(
         (first.left() + 4.0)..=(first.right() - 2.0),
         y,
         Stroke::new(2.0, pal.accent),
     );
-    ink.circle_filled(pos2(first.left() + 4.0, y), 2.5, pal.accent);
+    ink.circle_filled(pos2(first.left() + 4.0, y), 3.0, pal.accent);
 
-    // A small name tag follows the hand. The actual rows, switches and paint/hit
-    // geometry remain stationary; there is no spring or animation after release.
+    // Floating Konva-style dragged chip with dual soft shadow and glyph preview.
     let galley = ink.layout_no_wrap(
         id.title().to_owned(),
         crate::theme::label_font(12.0),
         pal.on_accent,
     );
-    let size = galley.size() + vec2(16.0, 6.0);
+    let size = galley.size() + vec2(34.0, 8.0);
     let area = viewport.intersect(Rect::from_x_y_ranges(first.x_range(), viewport.y_range()));
     if area.width() >= size.x && area.height() >= size.y {
         let x = (p.x + 14.0).clamp(area.left(), area.right() - size.x);
-        let y = if p.y - size.y - 7.0 >= area.top() {
-            p.y - size.y - 7.0
+        let chip_y = if p.y - size.y - 8.0 >= area.top() {
+            p.y - size.y - 8.0
         } else {
-            (p.y + 7.0).min(area.bottom() - size.y)
+            (p.y + 8.0).min(area.bottom() - size.y)
         };
-        let tag = Rect::from_min_size(pos2(x, y), size);
-        ink.rect_filled(tag, 6.0, pal.accent);
+        let tag = Rect::from_min_size(pos2(x, chip_y), size);
+        for (spread, alpha) in [(3.0, 0.14), (1.0, 0.24)] {
+            ink.rect_filled(
+                tag.translate(vec2(0.0, 2.0)).expand(spread),
+                CornerRadius::same((7.0 + spread) as u8),
+                Color32::from_black_alpha((255.0 * alpha) as u8),
+            );
+        }
+        ink.rect_filled(tag, CornerRadius::same(7), pal.accent);
+        ink.rect_stroke(
+            tag,
+            CornerRadius::same(7),
+            Stroke::new(0.6, Color32::from_white_alpha(64)),
+            StrokeKind::Inside,
+        );
+        let glyph_rect =
+            Rect::from_center_size(pos2(tag.left() + 13.0, tag.center().y), Vec2::splat(13.0));
+        paint_glyph(ink, glyph_rect, Glyph::from(id), pal.on_accent);
         ink.galley(
-            Align2::CENTER_CENTER
-                .anchor_size(tag.center(), galley.size())
+            Align2::LEFT_CENTER
+                .anchor_size(
+                    pos2(glyph_rect.right() + 5.0, tag.center().y),
+                    galley.size(),
+                )
                 .min,
             galley,
             pal.on_accent,

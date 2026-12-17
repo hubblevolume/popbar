@@ -101,6 +101,12 @@ fn main() -> eframe::Result<()> {
         spectrum,
     });
     let capturing = screenshot.is_some();
+    if !capturing && !PREVIEW_BUILD {
+        if mac::activate_existing_instance() {
+            return Ok(());
+        }
+        login::migrate_legacy_agent();
+    }
     let normal_size = [520.0, 332.0];
     let min_size = [480.0, 310.0];
     let viewport = egui::ViewportBuilder::default()

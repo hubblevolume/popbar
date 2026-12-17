@@ -4,14 +4,17 @@ mod reorder;
 mod reorder_tests;
 mod spectrum;
 
+use crate::anim::{self, SpringConfig};
 use crate::bar::{self, BarItem};
 use crate::extensions::{Extension, ScriptKind};
 use crate::icons::{paint_glyph, Glyph};
-use crate::model::{ActionId, ActionKey, ColorMode, Settings};
-use crate::theme::{main_emphasis_font, Palette};
+use crate::login::{self, LoginStatus};
+use crate::model::{ActionId, ActionKey, ColorMode, HotkeyPreset, SearchEngine, Settings};
+use crate::theme::{fade, main_emphasis_font, mix, Palette};
 use crate::widgets;
 use egui::{
-    Align, Align2, Context, FontId, Layout, Rect, Response, RichText, Sense, Stroke, Ui, Vec2,
+    Align, Align2, Color32, Context, CornerRadius, FontId, Layout, Margin, Rect, Response,
+    RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use std::borrow::Cow;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -30,6 +33,8 @@ pub struct InlineResponse {
     pub changed: bool,
     pub run: Option<ActionKey>,
     pub add_extension: bool,
+    pub refresh_extensions: bool,
+    pub open_extensions_dir: bool,
     /// Screen y of each heading, in document order (not clipped viewport coordinates).
     pub sections: Vec<(Section, f32)>,
 }
@@ -41,7 +46,8 @@ pub struct Prefs {
     spectrum: Option<spectrum::Draft>,
     selected_action: Option<ActionId>,
     dragging_action: Option<ActionId>,
-    login_enabled: Option<bool>,
+    dropped_flash: Option<(ActionId, f64)>,
+    login_status: Option<LoginStatus>,
     login_note: Option<String>,
     confirming_reset: bool,
     reset_note: bool,
@@ -223,10 +229,13 @@ pub fn inline(
             out.sections.push((which, y));
         };
         heading(ui, Section::Extensions, "扩展", &mut prefs.pending);
-        let (changed, run, add) = extension_list(ui, settings, extensions, has_text, pal);
+        let (changed, run, add, refresh, open_dir) =
+            extension_list(ui, settings, extensions, has_text, pal);
         out.changed |= changed;
         out.run = run;
         out.add_extension = add;
+        out.refresh_extensions = refresh;
+        out.open_extensions_dir = open_dir;
         heading(ui, Section::Trigger, "触发与权限", &mut prefs.pending);
         out.changed |= trigger(ui, settings, selection_authorized, status_available, pal);
         heading(ui, Section::Appearance, "外观", &mut prefs.pending);
@@ -235,6 +244,31 @@ pub fn inline(
         out.changed |= software(ui, prefs, settings, extensions, pal);
     });
     out
+}
+
+fn card<R>(ui: &mut Ui, pal: &Palette, vpad: i8, body: impl FnOnce(&mut Ui) -> R) -> R {
+    let resp = egui::Frame::new()
+        .fill(pal.card_bg)
+        .stroke(Stroke::new(0.75, pal.card_stroke))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(10, vpad))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+            body(ui)
+        });
+    let r = resp.response.rect;
+    ui.painter().hline(
+        (r.left() + 10.0)..=(r.right() - 10.0),
+        r.top() + 0.8,
+        Stroke::new(0.6, pal.specular),
+    );
+    ui.painter().hline(
+        (r.left() + 10.0)..=(r.right() - 10.0),
+        r.bottom() + 0.5,
+        Stroke::new(1.0, pal.shadow_tint),
+    );
+    resp.inner
 }
 
 fn minor(ui: &mut Ui, text: impl Into<String>, pal: &Palette) -> Response {
@@ -478,134 +512,165 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
     let mut keyboard_move = None;
     let mut rows = Vec::with_capacity(n);
     let mut stopped = None;
-    for (i, action) in settings.actions.iter_mut().enumerate() {
-        if i != 0 {
-            rule(ui, pal);
-        }
-        let key = row_id(action.id);
-        ui.push_id(action.id.english(), |ui| {
-            row(
-                ui,
-                36.0,
-                |ui| {
-                    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 24.0));
-                    rows.push(rect);
-                    let primary = egui::PointerButton::Primary;
-                    let resp = ui.interact(rect, key, Sense::click_and_drag());
-                    if resp.drag_started_by(primary) {
-                        prefs.dragging_action = Some(action.id);
-                        prefs.selected_action = Some(action.id);
-                        resp.request_focus();
-                    } else if resp.clicked() {
-                        prefs.selected_action = Some(action.id);
-                        resp.request_focus();
-                    }
-                    if resp.drag_stopped_by(primary) {
-                        stopped = Some(action.id);
-                    }
-                    if resp.hovered() && prefs.dragging_action.is_none() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-                    }
-                    if resp.has_focus() && prefs.dragging_action.is_none() {
-                        prefs.selected_action = Some(action.id);
-                        ui.memory_mut(|m| {
-                            m.set_focus_lock_filter(
-                                key,
-                                egui::EventFilter {
-                                    vertical_arrows: true,
-                                    ..Default::default()
-                                },
+    let now = ui.input(|i| i.time);
+    let instant = crate::mac::reduce_motion();
+    card(ui, pal, 7, |ui| {
+        for (i, action) in settings.actions.iter_mut().enumerate() {
+            if i != 0 {
+                rule(ui, pal);
+            }
+            let key = row_id(action.id);
+            ui.push_id(action.id.english(), |ui| {
+                row(
+                    ui,
+                    38.0,
+                    |ui| {
+                        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 24.0));
+                        rows.push(rect);
+                        let primary = egui::PointerButton::Primary;
+                        let resp = ui.interact(rect, key, Sense::click_and_drag());
+                        if resp.drag_started_by(primary) {
+                            prefs.dragging_action = Some(action.id);
+                            prefs.selected_action = Some(action.id);
+                            resp.request_focus();
+                        } else if resp.clicked() {
+                            prefs.selected_action = Some(action.id);
+                            resp.request_focus();
+                        }
+                        if resp.drag_stopped_by(primary) {
+                            stopped = Some(action.id);
+                        }
+                        if resp.hovered() && prefs.dragging_action.is_none() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                        }
+                        if resp.has_focus() && prefs.dragging_action.is_none() {
+                            prefs.selected_action = Some(action.id);
+                            ui.memory_mut(|m| {
+                                m.set_focus_lock_filter(
+                                    key,
+                                    egui::EventFilter {
+                                        vertical_arrows: true,
+                                        ..Default::default()
+                                    },
+                                )
+                            });
+                            if ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp)
+                            }) {
+                                keyboard_move = Some((i, -1));
+                            } else if ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown)
+                            }) {
+                                keyboard_move = Some((i, 1));
+                            }
+                            if ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+                            }) {
+                                next = Some(i.saturating_sub(1));
+                            }
+                            if ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                            }) {
+                                next = Some((i + 1).min(n - 1));
+                            }
+                        }
+                        let is_dragged_source = prefs.dragging_action == Some(action.id);
+                        let chosen = prefs.selected_action == Some(action.id);
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::ListBoxOption,
+                                true,
+                                chosen,
+                                action.id.title(),
                             )
                         });
-                        if ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp))
-                        {
-                            keyboard_move = Some((i, -1));
-                        } else if ui.input_mut(|i| {
-                            i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown)
-                        }) {
-                            keyboard_move = Some((i, 1));
-                        }
-                        if ui
-                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
-                        {
-                            next = Some(i.saturating_sub(1));
-                        }
-                        if ui.input_mut(|i| {
-                            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
-                        }) {
-                            next = Some((i + 1).min(n - 1));
-                        }
-                    }
-                    let chosen = prefs.selected_action == Some(action.id);
-                    resp.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::Role::ListBoxOption,
-                            true,
-                            chosen,
-                            action.id.title(),
-                        )
-                    });
-                    let painter = ui.painter();
-                    if chosen || resp.hovered() {
-                        painter.rect_filled(
-                            rect,
-                            5,
-                            if chosen {
-                                crate::theme::mix(
-                                    pal.card_bg,
-                                    pal.accent,
-                                    if pal.dark { 0.16 } else { 0.10 },
-                                )
+                        let painter = ui.painter();
+                        if is_dragged_source {
+                            painter.rect_filled(rect, 6, pal.group_bg);
+                            painter.rect_stroke(
+                                rect,
+                                6,
+                                Stroke::new(1.0, fade(pal.accent, 0.45)),
+                                StrokeKind::Inside,
+                            );
+                        } else if chosen || resp.hovered() {
+                            let hover_t = anim::spring_value(
+                                ui.ctx(),
+                                key.with("hover"),
+                                f32::from(chosen || resp.hovered()),
+                                SpringConfig::SNAPPY,
+                                instant,
+                            )
+                            .clamp(0.0, 1.0);
+                            let fill = if chosen {
+                                mix(pal.card_bg, pal.accent, if pal.dark { 0.16 } else { 0.10 })
                             } else {
                                 pal.control_bg
-                            },
-                        );
-                    }
-                    if resp.has_focus() {
-                        painter.rect_stroke(
+                            };
+                            painter.rect_filled(rect, 6, fade(fill, hover_t));
+                        }
+                        if let Some((flash_id, at)) = prefs.dropped_flash {
+                            if flash_id == action.id {
+                                let age = (now - at) as f32;
+                                if !instant && age < 0.28 {
+                                    let alpha = 1.0 - anim::cubic_out(age / 0.28);
+                                    painter.rect_filled(rect, 6, fade(pal.accent, alpha * 0.24));
+                                    ui.ctx().request_repaint();
+                                } else {
+                                    prefs.dropped_flash = None;
+                                }
+                            }
+                        }
+                        if resp.has_focus() {
+                            painter.rect_stroke(
+                                rect,
+                                6,
+                                Stroke::new(1.2, pal.accent),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        let dim = if is_dragged_source { 0.38 } else { 1.0 };
+                        reorder::grip(
+                            ui,
                             rect,
-                            5,
-                            Stroke::new(1.2, pal.accent),
-                            egui::StrokeKind::Inside,
+                            fade(
+                                if chosen || resp.hovered() {
+                                    pal.accent
+                                } else {
+                                    pal.weak
+                                },
+                                dim,
+                            ),
                         );
-                    }
-                    reorder::grip(
-                        ui,
-                        rect,
-                        if chosen || resp.hovered() {
-                            pal.accent
-                        } else {
-                            pal.weak
-                        },
-                    );
-                    let mark = Rect::from_center_size(
-                        rect.left_center() + egui::vec2(32.0, 0.0),
-                        Vec2::splat(15.0),
-                    );
-                    paint_glyph(
-                        painter,
-                        mark,
-                        Glyph::from(action.id),
-                        if chosen { pal.accent } else { pal.weak },
-                    );
-                    painter.text(
-                        rect.left_center() + egui::vec2(48.0, 0.0),
-                        Align2::LEFT_CENTER,
-                        action.id.title(),
-                        crate::theme::label_font(13.0),
-                        pal.text,
-                    );
-                    if prefs.dragging_action.is_none() {
-                        resp.on_hover_text(action.id.subtitle());
-                    }
-                },
-                |ui| {
-                    changed |=
-                        widgets::switch(ui, &mut action.enabled, action.id.title(), pal).changed();
-                },
-            );
-        });
-    }
+                        let mark = Rect::from_center_size(
+                            rect.left_center() + egui::vec2(32.0, 0.0),
+                            Vec2::splat(15.0),
+                        );
+                        paint_glyph(
+                            painter,
+                            mark,
+                            Glyph::from(action.id),
+                            fade(if chosen { pal.accent } else { pal.weak }, dim),
+                        );
+                        painter.text(
+                            rect.left_center() + egui::vec2(48.0, 0.0),
+                            Align2::LEFT_CENTER,
+                            action.id.title(),
+                            crate::theme::label_font(13.0),
+                            fade(pal.text, dim),
+                        );
+                        if prefs.dragging_action.is_none() {
+                            resp.on_hover_text(action.id.subtitle());
+                        }
+                    },
+                    |ui| {
+                        changed |= widgets::switch(ui, &mut action.enabled, action.id.title(), pal)
+                            .changed();
+                    },
+                );
+            });
+        }
+    });
     if let Some(id) = prefs.dragging_action {
         let (focused, held, point) =
             ui.input(|i| (i.focused, i.pointer.primary_down(), i.pointer.latest_pos()));
@@ -613,7 +678,12 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
             if let Some(slot) = point.and_then(|p| reorder::drag_frame(ui, &rows, id, p, held, pal))
             {
                 if !held && stopped == Some(id) {
-                    changed |= settings.drop_action(id, slot);
+                    if settings.drop_action(id, slot) {
+                        changed = true;
+                        if !instant {
+                            prefs.dropped_flash = Some((id, now));
+                        }
+                    }
                     ui.memory_mut(|m| m.request_focus(row_id(id)));
                 }
             }
@@ -672,75 +742,93 @@ fn extension_list(
     extensions: &[Extension],
     has_text: bool,
     pal: &Palette,
-) -> (bool, Option<ActionKey>, bool) {
+) -> (bool, Option<ActionKey>, bool, bool, bool) {
     let mut changed = false;
     let mut run = None;
     let mut add = false;
-    row(
-        ui,
-        85.0,
-        |ui| {
-            minor(ui, "支持拖入 .popclipext 或 .popclipextz", pal);
-        },
-        |ui| {
-            add = widgets::button(ui, "添加扩展…", false, pal).clicked();
-        },
-    );
-    if extensions.is_empty() {
-        minor(ui, "尚未发现扩展。添加后即可在这里启用和运行。", pal);
-    }
-    for ext in extensions {
-        rule(ui, pal);
-        ui.push_id(&ext.identifier, |ui| {
-            let mut enabled = settings.extension_enabled(&ext.identifier);
-            let reason = unavailable_reason(ext, enabled, has_text);
-            row(
-                ui,
-                103.0,
-                |ui| {
-                    ui.horizontal(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-                        paint_glyph(
-                            ui.painter(),
-                            rect,
-                            Glyph::extension(&ext.identifier),
-                            pal.weak,
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&ext.name)
-                                    .font(crate::theme::label_font(13.0))
-                                    .color(pal.text),
+    let mut refresh = false;
+    let mut open_dir = false;
+    card(ui, pal, 8, |ui| {
+        row(
+            ui,
+            215.0,
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("拖入 .popclipext / .popclipextz")
+                            .size(11.0)
+                            .color(pal.weak),
+                    )
+                    .truncate(),
+                );
+            },
+            |ui| {
+                add = widgets::button(ui, "添加扩展…", false, pal).clicked();
+                open_dir = widgets::button(ui, "目录", false, pal)
+                    .on_hover_text("在访达中打开 PopBar 扩展文件夹")
+                    .clicked();
+                refresh = widgets::button(ui, "刷新", false, pal)
+                    .on_hover_text("重新扫描已安装的扩展")
+                    .clicked();
+            },
+        );
+        if extensions.is_empty() {
+            minor(ui, "尚未发现扩展。添加后即可在这里启用和运行。", pal);
+        }
+        for ext in extensions {
+            rule(ui, pal);
+            ui.push_id(&ext.identifier, |ui| {
+                let mut enabled = settings.extension_enabled(&ext.identifier);
+                let reason = unavailable_reason(ext, enabled, has_text);
+                row(
+                    ui,
+                    103.0,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                            paint_glyph(
+                                ui.painter(),
+                                rect,
+                                Glyph::extension(&ext.identifier),
+                                pal.weak,
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&ext.name)
+                                        .font(crate::theme::label_font(13.0))
+                                        .color(pal.text),
+                                )
+                                .truncate(),
                             )
-                            .truncate(),
-                        )
-                        .on_hover_text(&ext.name);
-                    });
-                    // A visible reason, not just a mouse-only tooltip.
-                    minor(ui, reason.as_deref().unwrap_or(&ext.description), pal);
-                },
-                |ui| {
-                    if widgets::switch(ui, &mut enabled, &ext.name, pal).changed() {
-                        settings.set_extension_enabled(&ext.identifier, enabled);
-                        changed = true;
-                    }
-                    let resp = ui
-                        .add_enabled_ui(reason.is_none(), |ui| {
-                            widgets::button(ui, "执行", false, pal)
-                        })
-                        .inner;
-                    if resp
-                        .on_hover_text(format!("使用所选文字执行{}", ext.name))
-                        .on_disabled_hover_text(reason.as_deref().unwrap_or(""))
-                        .clicked()
-                    {
-                        run = Some(ActionKey::Extension(ext.identifier.clone()));
-                    }
-                },
-            );
-        });
-    }
-    (changed, run, add)
+                            .on_hover_text(&ext.name);
+                        });
+                        // A visible reason, not just a mouse-only tooltip.
+                        minor(ui, reason.as_deref().unwrap_or(&ext.description), pal);
+                    },
+                    |ui| {
+                        if widgets::switch(ui, &mut enabled, &ext.name, pal).changed() {
+                            settings.set_extension_enabled(&ext.identifier, enabled);
+                            changed = true;
+                        }
+                        let resp = ui
+                            .add_enabled_ui(reason.is_none(), |ui| {
+                                widgets::button(ui, "执行", false, pal)
+                            })
+                            .inner;
+                        if resp
+                            .on_hover_text(format!("使用所选文字执行{}", ext.name))
+                            .on_disabled_hover_text(reason.as_deref().unwrap_or(""))
+                            .clicked()
+                        {
+                            run = Some(ActionKey::Extension(ext.identifier.clone()));
+                        }
+                    },
+                );
+            });
+        }
+    });
+    (changed, run, add, refresh, open_dir)
 }
 
 fn toggle(
@@ -803,78 +891,163 @@ fn trigger(
     pal: &Palette,
 ) -> bool {
     let mut changed = false;
-    // One toggle per row: at this width a second column would put the switch
-    // against the neighbour's label and read as that row's control.
-    changed |= toggle(
-        ui,
-        "自动激活命令",
-        "选中文字后点亮主页命令",
-        &mut settings.auto_show,
-        true,
-        pal,
-    );
-    ui.add_space(6.0);
-    changed |= toggle(
-        ui,
-        "跨 App 选中即弹出",
-        "读取前台 App 选区，不改动剪贴板",
-        &mut settings.external_selection,
-        true,
-        pal,
-    );
-    ui.add_space(6.0);
-    changed |= toggle(
-        ui,
-        "复制时弹出（⌘C）",
-        "无需辅助功能权限",
-        &mut settings.external_clipboard,
-        true,
-        pal,
-    );
-    ui.add_space(6.0);
-    let menu_only_requested = settings.menu_bar_only;
-    changed |= toggle(
-        ui,
-        "仅在菜单栏显示",
-        if status_available {
-            "隐藏 Dock 图标，可从访达重开"
-        } else {
-            "菜单栏入口不可用，保留 Dock 图标"
-        },
-        &mut settings.menu_bar_only,
-        status_available || menu_only_requested,
-        pal,
-    );
-    rule(ui, pal);
-    row(
-        ui,
-        185.0,
-        |ui| {
-            label(ui, "辅助功能权限", pal);
-            minor(
+    let adhoc = !authorized && crate::mac::signing_is_adhoc();
+    card(ui, pal, 7, |ui| {
+        row(
+            ui,
+            185.0,
+            |ui| {
+                ui.horizontal(|ui| {
+                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    let dot_color = if authorized {
+                        pal.accent
+                    } else {
+                        Color32::from_rgb(225, 162, 54)
+                    };
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 3.8, dot_color);
+                    label(ui, "辅助功能权限", pal);
+                });
+                minor(
+                    ui,
+                    if authorized {
+                        "已授权 · 支持跨 App 选区"
+                    } else if adhoc {
+                        "未授权 · 临时签名更新后需移除旧条目再重加"
+                    } else {
+                        "未授权 · 仍可使用 ⌘C 或快捷键触发"
+                    },
+                    pal,
+                );
+            },
+            |ui| {
+                if widgets::button(ui, "系统设置…", false, pal).clicked() {
+                    crate::mac::open_accessibility_settings();
+                }
+                let req = ui
+                    .add_enabled_ui(!authorized, |ui| {
+                        widgets::button(ui, "请求授权…", false, pal)
+                    })
+                    .inner;
+                if req.on_disabled_hover_text("辅助功能已授权").clicked() {
+                    crate::mac::prompt_accessibility();
+                }
+            },
+        );
+    });
+    ui.add_space(5.0);
+    card(ui, pal, 7, |ui| {
+        changed |= toggle(
+            ui,
+            "跨 App 选中即弹出",
+            "读取前台 App 选区，不改动剪贴板",
+            &mut settings.external_selection,
+            true,
+            pal,
+        );
+        ui.add_space(3.0);
+        changed |= toggle(
+            ui,
+            "复制时弹出（⌘C）",
+            "无需辅助功能权限",
+            &mut settings.external_clipboard,
+            true,
+            pal,
+        );
+        ui.add_space(3.0);
+        changed |= toggle(
+            ui,
+            "全局快捷键唤起",
+            "无需辅助功能权限，随时呼出当前选区或剪贴板",
+            &mut settings.global_hotkey_enabled,
+            true,
+            pal,
+        );
+        if settings.global_hotkey_enabled {
+            let mut preset_idx = HotkeyPreset::ALL
+                .iter()
+                .position(|p| *p == settings.global_hotkey_preset)
+                .unwrap_or(0);
+            if widgets::segmented(
                 ui,
-                if authorized {
-                    "已授权 · 支持跨 App 选区"
-                } else {
-                    "未授权 · 仍可使用 ⌘C 触发"
-                },
+                "hotkey-preset",
+                &mut preset_idx,
+                &HotkeyPreset::ALL.map(HotkeyPreset::label),
                 pal,
-            );
-        },
-        |ui| {
-            if widgets::button(ui, "系统设置…", false, pal).clicked() {
-                crate::mac::open_accessibility_settings();
+            ) {
+                settings.global_hotkey_preset = HotkeyPreset::ALL[preset_idx];
+                changed = true;
             }
-            let req = ui
-                .add_enabled_ui(!authorized, |ui| {
-                    widgets::button(ui, "请求授权…", false, pal)
-                })
-                .inner;
-            if req.on_disabled_hover_text("辅助功能已授权").clicked() {
-                crate::mac::prompt_accessibility();
+        }
+        ui.add_space(3.0);
+        changed |= toggle(
+            ui,
+            "自动激活命令",
+            "主页选中文字后点亮九格命令",
+            &mut settings.auto_show,
+            true,
+            pal,
+        );
+        ui.add_space(3.0);
+        let menu_only_requested = settings.menu_bar_only;
+        changed |= toggle(
+            ui,
+            "仅在菜单栏显示",
+            if status_available {
+                "隐藏 Dock 图标，可从访达重开"
+            } else {
+                "菜单栏入口不可用，保留 Dock 图标"
+            },
+            &mut settings.menu_bar_only,
+            status_available || menu_only_requested,
+            pal,
+        );
+    });
+    ui.add_space(5.0);
+    card(ui, pal, 7, |ui| {
+        label(ui, "默认搜索引擎", pal);
+        let mut engine_idx = SearchEngine::ALL
+            .iter()
+            .position(|e| *e == settings.search_engine)
+            .unwrap_or(0);
+        if widgets::segmented(
+            ui,
+            "search-engine",
+            &mut engine_idx,
+            &SearchEngine::ALL.map(SearchEngine::label),
+            pal,
+        ) {
+            settings.search_engine = SearchEngine::ALL[engine_idx];
+            changed = true;
+        }
+        if settings.search_engine == SearchEngine::Custom {
+            ui.horizontal(|ui| {
+                let tpl_label = minor(ui, "模板", pal);
+                let edit = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut settings.custom_search_url)
+                            .desired_width((ui.available_width() - 40.0).max(120.0))
+                            .hint_text("https://kagi.com/search?q={q}")
+                            .char_limit(240),
+                    )
+                    .labelled_by(tpl_label.id);
+                if edit.changed() {
+                    changed = true;
+                }
+            });
+            let trimmed = settings.custom_search_url.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            let valid = (lower.starts_with("https://") || lower.starts_with("http://"))
+                && trimmed.contains("{q}");
+            if !valid {
+                minor(
+                    ui,
+                    "需以 https:// 或 http:// 开头并包含 {q}，否则暂按 Google 打开",
+                    pal,
+                );
             }
-        },
-    );
+        }
+    });
     changed
 }
 
@@ -981,99 +1154,114 @@ fn appearance(
     extensions: &[Extension],
     pal: &Palette,
 ) -> bool {
-    // Keep role swatches in one place whether or not a draft is open. When opened,
-    // its complete transaction (picker, sample, Hex, apply/cancel) comes first.
-    let was_open = prefs.spectrum.is_some();
-    let mut changed = spectrum::show(ui, &mut prefs.spectrum, settings, pal);
-    if !was_open && prefs.spectrum.is_some() {
-        prefs.pending = Some(Section::Appearance);
-        ui.ctx().request_repaint();
-    }
-    rule(ui, pal);
-    ui.columns(2, |cols| {
-        changed |= percent_control(
-            &mut cols[0],
-            "大小",
-            0,
-            &mut prefs.percent_drafts[0],
-            &mut settings.popup_size,
-            pal,
-        );
-        changed |= percent_control(
-            &mut cols[1],
-            "不透明度",
-            35,
-            &mut prefs.percent_drafts[1],
-            &mut settings.popup_opacity,
-            pal,
-        );
-    });
-    rule(ui, pal);
-    label(ui, "配色模式", pal);
-    const MODES: [ColorMode; 5] = [
-        ColorMode::Auto,
-        ColorMode::AutoInverse,
-        ColorMode::Light,
-        ColorMode::Dark,
-        ColorMode::Custom,
-    ];
-    // Selecting Custom opens the editor. Even the mode switch stays transactional.
-    let mut mode = if prefs.spectrum.is_some() {
-        4
-    } else {
-        MODES
-            .iter()
-            .position(|m| *m == settings.color_mode)
-            .unwrap_or_default()
-    };
-    if widgets::segmented(ui, "mode", &mut mode, &MODES.map(ColorMode::label), pal) {
-        if MODES[mode] == ColorMode::Custom {
-            prefs.open_spectrum(settings);
+    let mut changed = false;
+    card(ui, pal, 4, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        // Keep role swatches in one place whether or not a draft is open. When opened,
+        // its complete transaction (picker, sample, Hex, apply/cancel) comes first.
+        let was_open = prefs.spectrum.is_some();
+        changed |= spectrum::show(ui, &mut prefs.spectrum, settings, pal);
+        if !was_open && prefs.spectrum.is_some() {
+            prefs.pending = Some(Section::Appearance);
             ui.ctx().request_repaint();
+        }
+        rule(ui, pal);
+        ui.columns(2, |cols| {
+            changed |= percent_control(
+                &mut cols[0],
+                "大小",
+                0,
+                &mut prefs.percent_drafts[0],
+                &mut settings.popup_size,
+                pal,
+            );
+            changed |= percent_control(
+                &mut cols[1],
+                "不透明度",
+                35,
+                &mut prefs.percent_drafts[1],
+                &mut settings.popup_opacity,
+                pal,
+            );
+        });
+        rule(ui, pal);
+        label(ui, "配色模式", pal);
+        const MODES: [ColorMode; 5] = [
+            ColorMode::Auto,
+            ColorMode::AutoInverse,
+            ColorMode::Light,
+            ColorMode::Dark,
+            ColorMode::Custom,
+        ];
+        // Selecting Custom opens the editor. Even the mode switch stays transactional.
+        let mut mode = if prefs.spectrum.is_some() {
+            4
         } else {
-            prefs.cancel_spectrum();
-            changed |= settings.color_mode != MODES[mode];
-            settings.color_mode = MODES[mode];
+            MODES
+                .iter()
+                .position(|m| *m == settings.color_mode)
+                .unwrap_or_default()
+        };
+        if widgets::segmented(ui, "mode", &mut mode, &MODES.map(ColorMode::label), pal) {
+            if MODES[mode] == ColorMode::Custom {
+                prefs.open_spectrum(settings);
+                ui.ctx().request_repaint();
+            } else {
+                prefs.cancel_spectrum();
+                changed |= settings.color_mode != MODES[mode];
+                settings.color_mode = MODES[mode];
+            }
         }
-    }
-    rule(ui, pal);
-    ui.columns(2, |cols| {
-        label(&mut cols[0], "弹出位置", pal);
-        let mut location = usize::from(settings.popup_under);
-        if widgets::segmented(
-            &mut cols[0],
-            "position",
-            &mut location,
-            &["选区上方", "选区下方"],
-            pal,
-        ) {
-            settings.popup_under = location == 1;
-            changed = true;
+        rule(ui, pal);
+        ui.columns(2, |cols| {
+            label(&mut cols[0], "弹出位置", pal);
+            let mut location = usize::from(settings.popup_under);
+            if widgets::segmented(
+                &mut cols[0],
+                "position",
+                &mut location,
+                &["选区上方", "选区下方"],
+                pal,
+            ) {
+                settings.popup_under = location == 1;
+                changed = true;
+            }
+            changed |= toggle(
+                &mut cols[1],
+                "显示操作名称",
+                "图标旁显示文字",
+                &mut settings.show_labels,
+                true,
+                pal,
+            );
+        });
+        if prefs.spectrum.is_none() {
+            rule(ui, pal);
+            ui.horizontal(|ui| {
+                label(ui, "实时预览", pal);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    minor(ui, "悬停预览条可体验滑动高亮", pal);
+                });
+            });
+            preview_well(ui, settings, extensions, pal);
         }
-        changed |= toggle(
-            &mut cols[1],
-            "显示操作名称",
-            "图标旁显示文字",
-            &mut settings.show_labels,
-            true,
-            pal,
-        );
     });
-    rule(ui, pal);
-    if prefs.spectrum.is_none() {
-        label(ui, "实时预览", pal);
-        preview_well(ui, settings, extensions, pal);
-    }
     changed
 }
 
 fn preview_well(ui: &mut Ui, settings: &Settings, extensions: &[Extension], pal: &Palette) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 82.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 7, pal.group_bg);
+    painter.rect_filled(rect, 8, pal.group_bg);
+    painter.rect_stroke(
+        rect,
+        8,
+        Stroke::new(0.5, pal.control_stroke),
+        StrokeKind::Inside,
+    );
     let mut items: Vec<_> = settings
         .actions
         .iter()
@@ -1107,9 +1295,9 @@ fn preview_well(ui: &mut Ui, settings: &Settings, extensions: &[Extension], pal:
         return;
     }
     let sign = if settings.popup_under { 1.0 } else { -1.0 };
-    let sample = rect.center() - egui::vec2(0.0, sign * 27.0);
+    let sample = rect.center() - egui::vec2(0.0, sign * 20.0);
     painter.rect_filled(
-        Rect::from_center_size(sample, egui::vec2(78.0, 18.0)),
+        Rect::from_center_size(sample, egui::vec2(76.0, 15.0)),
         4,
         pal.hover_bg,
     );
@@ -1117,12 +1305,12 @@ fn preview_well(ui: &mut Ui, settings: &Settings, extensions: &[Extension], pal:
         sample,
         Align2::CENTER_CENTER,
         "示例选区",
-        FontId::proportional(11.5),
+        FontId::proportional(10.5),
         pal.weak,
     );
-    bar::paint_preview(
-        &painter,
-        rect.translate(egui::vec2(0.0, sign * 10.0)),
+    bar::paint_preview_interactive(
+        ui,
+        rect.translate(egui::vec2(0.0, sign * 8.0)),
         settings,
         &items,
         pal.dark,
@@ -1138,140 +1326,157 @@ fn software(
 ) -> bool {
     let mut changed = false;
     let preview = crate::PREVIEW_BUILD;
-    row(
-        ui,
-        100.0,
-        |ui| {
-            label(ui, crate::APP_TITLE, pal);
-            minor(
-                ui,
-                format!(
-                    "版本 {} · {}",
-                    env!("CARGO_PKG_VERSION"),
-                    if preview { "预览版" } else { "正式版" }
-                ),
-                pal,
-            );
-        },
-        |ui| {
-            let busy = prefs.update_rx.is_some();
-            let resp = ui
-                .add_enabled_ui(!preview && !busy, |ui| {
-                    widgets::button(ui, "检查更新", false, pal)
-                })
-                .inner;
-            if resp
-                .on_disabled_hover_text(if preview {
-                    "预览版不检查更新"
-                } else {
-                    "正在查询版本"
-                })
-                .clicked()
-            {
-                prefs.start_check(ui.ctx());
-            }
-        },
-    );
-    if let Some(note) = &prefs.update_message {
-        minor(ui, note, pal);
-    }
-    rule(ui, pal);
-    ui.columns(2, |cols| {
-        let mut auto = !preview && settings.auto_update;
-        if toggle_inline(
-            &mut cols[0],
-            "自动检查更新",
-            if preview {
-                "预览版不检查更新"
-            } else {
-                "启动时查询公开发布版本"
-            },
-            &mut auto,
-            !preview,
-            pal,
-        ) {
-            settings.auto_update = auto;
-            changed = true;
-        }
-        let prev = *prefs
-            .login_enabled
-            .get_or_insert_with(|| !preview && crate::login::is_enabled());
-        let mut login = prev;
-        if toggle_inline(
-            &mut cols[1],
-            "登录时启动",
-            if preview {
-                "预览版不修改登录项"
-            } else {
-                "下次登录 macOS 生效"
-            },
-            &mut login,
-            !preview,
-            pal,
-        ) {
-            match crate::login::set_enabled(login) {
-                Ok(()) => {
-                    prefs.login_enabled = Some(login);
-                    prefs.login_note = None;
-                }
-                Err(error) => prefs.login_note = Some(error),
-            }
-        }
-    });
-    if let Some(note) = &prefs.login_note {
-        minor(ui, note, pal);
-    }
-    rule(ui, pal);
-    if prefs.confirming_reset {
-        minor(
-            ui,
-            "恢复默认设置？将重置动作顺序、启停、触发和外观；保留扩展文件及系统登录项。",
-            pal,
-        );
-        ui.horizontal(|ui| {
-            if widgets::button(ui, "取消", false, pal).clicked() {
-                prefs.confirming_reset = false;
-            }
-            if widgets::button(ui, "确认恢复", true, pal).clicked() {
-                *settings = Settings::fresh();
-                settings.sync_extensions(
-                    &extensions
-                        .iter()
-                        .map(|e| e.identifier.clone())
-                        .collect::<Vec<_>>(),
-                );
-                prefs.percent_drafts = Default::default();
-                prefs.cancel_spectrum();
-                prefs.selected_action = None;
-                prefs.confirming_reset = false;
-                prefs.reset_note = true;
-                changed = true;
-            }
-        });
-    } else {
-        let restored = prefs.reset_note;
+    card(ui, pal, 8, |ui| {
         row(
             ui,
-            120.0,
+            100.0,
             |ui| {
+                label(ui, crate::APP_TITLE, pal);
                 minor(
                     ui,
-                    if restored {
-                        "已恢复默认设置"
-                    } else {
-                        "重置 PopBar 偏好，不移除扩展"
-                    },
+                    format!(
+                        "版本 {} · {}",
+                        env!("CARGO_PKG_VERSION"),
+                        if preview { "预览版" } else { "正式版" }
+                    ),
                     pal,
                 );
             },
             |ui| {
-                if widgets::button(ui, "恢复默认设置", false, pal).clicked() {
-                    prefs.confirming_reset = true;
-                    prefs.reset_note = false;
+                let busy = prefs.update_rx.is_some();
+                let resp = ui
+                    .add_enabled_ui(!preview && !busy, |ui| {
+                        widgets::button(ui, "检查更新", false, pal)
+                    })
+                    .inner;
+                if resp
+                    .on_disabled_hover_text(if preview {
+                        "预览版不检查更新"
+                    } else {
+                        "正在查询版本"
+                    })
+                    .clicked()
+                {
+                    prefs.start_check(ui.ctx());
                 }
             },
         );
-    }
+        if let Some(note) = &prefs.update_message {
+            minor(ui, note, pal);
+        }
+        rule(ui, pal);
+        let status = *prefs.login_status.get_or_insert_with(|| {
+            if preview {
+                LoginStatus::Disabled
+            } else {
+                login::status()
+            }
+        });
+        ui.columns(2, |cols| {
+            let mut auto = !preview && settings.auto_update;
+            if toggle_inline(
+                &mut cols[0],
+                "自动检查更新",
+                if preview {
+                    "预览版不检查更新"
+                } else {
+                    "启动时查询公开发布版本"
+                },
+                &mut auto,
+                !preview,
+                pal,
+            ) {
+                settings.auto_update = auto;
+                changed = true;
+            }
+            let mut login_on = !matches!(status, LoginStatus::Disabled);
+            let login_desc = if preview {
+                "预览版不修改登录项"
+            } else if status == LoginStatus::RequiresApproval {
+                "请在系统设置 › 登录项中允许 PopBar"
+            } else {
+                "使用系统原生登录项启动"
+            };
+            if toggle_inline(
+                &mut cols[1],
+                "登录时启动",
+                login_desc,
+                &mut login_on,
+                !preview,
+                pal,
+            ) {
+                match login::set_enabled(login_on) {
+                    Ok(next_status) => {
+                        prefs.login_status = Some(next_status);
+                        prefs.login_note = None;
+                    }
+                    Err(error) => prefs.login_note = Some(error),
+                }
+            }
+        });
+        if status == LoginStatus::RequiresApproval {
+            ui.horizontal(|ui| {
+                minor(ui, "需要在系统登录项设置中确认允许 PopBar", pal);
+                if widgets::button(ui, "登录项设置…", false, pal).clicked() {
+                    crate::mac::open_login_items_settings();
+                }
+            });
+        }
+        if let Some(note) = &prefs.login_note {
+            minor(ui, note, pal);
+        }
+        rule(ui, pal);
+        if prefs.confirming_reset {
+            minor(
+                ui,
+                "恢复默认设置？将重置动作顺序、启停、触发和外观；保留扩展文件及系统登录项。",
+                pal,
+            );
+            ui.horizontal(|ui| {
+                if widgets::button(ui, "取消", false, pal).clicked() {
+                    prefs.confirming_reset = false;
+                }
+                if widgets::button(ui, "确认恢复", true, pal).clicked() {
+                    *settings = Settings::fresh();
+                    settings.sync_extensions(
+                        &extensions
+                            .iter()
+                            .map(|e| e.identifier.clone())
+                            .collect::<Vec<_>>(),
+                    );
+                    prefs.percent_drafts = Default::default();
+                    prefs.cancel_spectrum();
+                    prefs.selected_action = None;
+                    prefs.confirming_reset = false;
+                    prefs.reset_note = true;
+                    changed = true;
+                }
+            });
+        } else {
+            let restored = prefs.reset_note;
+            row(
+                ui,
+                120.0,
+                |ui| {
+                    minor(
+                        ui,
+                        if restored {
+                            "已恢复默认设置"
+                        } else {
+                            "重置 PopBar 偏好，不移除扩展"
+                        },
+                        pal,
+                    );
+                },
+                |ui| {
+                    if widgets::button(ui, "恢复默认设置", false, pal).clicked() {
+                        prefs.confirming_reset = true;
+                        prefs.reset_note = false;
+                    }
+                },
+            );
+        }
+    });
     changed
 }
 
@@ -1508,7 +1713,7 @@ mod tests {
         let ctx = Context::default();
         crate::theme::install_fonts(&ctx);
         let mut prefs = Prefs {
-            login_enabled: Some(false),
+            login_status: Some(LoginStatus::Disabled),
             ..Default::default()
         };
         let mut settings = Settings::fresh();

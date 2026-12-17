@@ -21,23 +21,19 @@ the menu-bar status item, Accessibility and clipboard APIs).
 
 ## Features
 
-- **Try a selection** — the 520 × 332 pt workspace opens with “书店” selected. Switch between editable text, link and email examples; each remembers its draft and selection for the session. A folded-paper mark and the nine fixed commands respond to what you select. Hover a disabled command to see what it needs. Reduce Motion keeps the cues without moving the icons.
+- **Try a selection** — the 520 × 332 pt workspace opens with “书店” selected. Switch between editable text, link and email examples; each remembers its draft and selection for the session. A folded-paper mark, semantic badge, and nine fixed commands respond to what you select with spring motion and staggered cues. Hover a disabled command to see what it needs. Reduce Motion keeps the cues without moving the icons.
 - **Customize the cross-app toolbar** — in **操作 → 自定义浮条**, drag a command by its six-dot grip or name. Release at the insertion line to save; press Esc to cancel. Hold near the list edge to scroll, or select a row and use Option–↑/↓ or the arrow buttons. Row checkboxes only control visibility. The new order survives a restart and leaves the practice grid unchanged.
-- **Selection toolbar** — appears next to the cursor when you select text.
-- **Nine built-in actions** — Search, Open Link, Cut, Copy, Paste, Reveal in
-  Finder, Dictionary, Email, Spelling.
-- **Two ways to trigger**
-  - *Clipboard mode* (default, no permission needed): press ⌘C in any app and
-    the bar appears with the copied text.
-  - *Accessibility mode* (opt-in): watches real selections in other apps.
-- **PopClip-style extensions** — discovers `.popclipext` bundles and runs their
-  AppleScript or shell scripts. Drop a `.popclipext` folder or a
-  `.popclipextz`/`.zip` onto the window to install one.
-- **Appearance** — adjustable size and opacity, automatic/light/dark colours or a custom colour wheel with live preview, Apply and Cancel,
-  bar above or below the selection, optional labels.
-- **Menu-bar mode** — hide the Dock icon even when macOS temporarily hides the menu-bar item. To reopen the window, open PopBar again from Finder or Spotlight. Opening the window does not turn the mode off. Launch at login is a separate setting.
-- **Microsoft Word aware** — asks Word for the full selection so translating a
-  paragraph that spans a page break still sends the whole text.
+- **Frosted-glass selection toolbar** — appears next to the cursor with macOS `NSVisualEffectView` vibrancy, a shared spring-sliding highlight pill across buttons, Dock-like subtle neighbor lift, and key-press auto-dismissal.
+- **Nine built-in actions** — Search (with selectable Google / Bing / Baidu / DuckDuckGo / custom URL template), Open Link, Cut, Copy, Paste, Reveal in Finder, Dictionary, Email, Spelling.
+- **Three ways to trigger**
+  - *Clipboard mode* (default, no permission needed): press ⌘C in any app and the bar appears with the copied text.
+  - *Global summon hotkey* (optional, permission-free): press `⌥P`, `⌥Space`, `⌃⌥P`, or `⌘⇧P` to summon the bar on demand.
+  - *Accessibility mode* (opt-in): watches real selections in other apps with adaptive idle backoff.
+- **PopClip-style extensions** — discovers `.popclipext` bundles and runs their AppleScript or shell scripts. Drop a `.popclipext` folder or a `.popclipextz`/`.zip` onto the window to install one, or refresh / reveal the extensions folder from settings.
+- **Appearance** — adjustable size and opacity, automatic/light/dark vibrancy or custom colour presets and colour wheel with interactive live preview, Apply and Cancel, bar above or below the selection, optional labels, and macOS pill switches.
+- **Native launch at login & persistent local signing** — uses `SMAppService` on macOS 13+ with automatic legacy LaunchAgent migration, single-instance activation, and an optional helper script (`scripts/ensure-local-signing-cert.sh`) for local builds so Accessibility grants survive rebuilds and restarts.
+- **Menu-bar mode** — hide the Dock icon even when macOS temporarily hides the menu-bar item. To reopen the window, open PopBar again from Finder or Spotlight. Opening the window does not turn the mode off.
+- **Microsoft Word aware** — asks Word for the full selection so translating a paragraph that spans a page break still sends the whole text.
 
 The interface is currently in Simplified Chinese. Localisation PRs are welcome.
 
@@ -109,19 +105,27 @@ Settings are plain JSON; deleting the file restores the defaults.
 
 ```
 src/
-  main.rs            app entry point, icon export, activation policy
-  app.rs             main window, selection handling, action execution
-  bar.rs             the floating action bar and its layout
-  prefs.rs           inline settings sections
-  theme.rs           palette and fonts
-  widgets.rs         custom drawing helpers
-  model.rs           settings and action definitions
+  main.rs            app entry point, single-instance guard, icon export, activation policy
+  app.rs             main window, selection handling, action dispatch, hotkey polling
+  anim.rs            damped spring physics solver and stagger helpers
+  bar.rs             floating bar preview and 3×3 practice grid
+  lens.rs            editable specimen card, foldmark animation, semantic badges
+  prefs.rs           card-grouped single-page settings and live preview
+  prefs/
+    reorder.rs       drag-to-reorder geometry, spring insertion line, floating chip
+    spectrum.rs      custom color ring, SV square, and color presets
+  theme.rs           light/dark palette tokens and system font stack
+  widgets.rs         macOS pill switches, spring segmented bars, tactile buttons
+  model.rs           settings, search engine presets, hotkeys, atomic save
   icons.rs           the app icon and action glyphs (drawn in code)
+  login.rs           SMAppService login item and legacy LaunchAgent migration
   extensions.rs      .popclipext discovery, installation, script running
-  clipwatch.rs       pasteboard watcher
-  selectionwatch.rs  Accessibility-based selection watching
+  clipwatch.rs       pasteboard watcher, idle/keypress counters, pointer helpers
+  selectionwatch.rs  Accessibility-based selection watching with idle backoff
   word.rs            Microsoft Word Apple Events bridge
-  mac.rs / *.m       Objective-C shims (panel, status item, pasteboard, AX)
+  mac.rs / *.m       Objective-C shims (vibrancy panel, status item, hotkey, login item)
+scripts/
+  ensure-local-signing-cert.sh  creates/verifies local code-signing cert for stable TCC grants
 build.rs             compiles the Objective-C sources and links frameworks
 package.sh           builds and signs dist/PopBar.app
 ```
@@ -144,17 +148,18 @@ is a macOS-only project, so the CI runs on macOS.
 
 ### 功能
 
-- **划词试验台**：520 × 332 pt 的主窗口默认选中「书店」。文字、链接和邮箱示例都可以编辑，切换后再回来，草稿和选区仍在。右侧折签和九个固定位置的命令会随选区改变；悬停在灰色命令上可查看启用条件。「减少动态效果」保留提示，图标不再位移。
-- **自定义跨 App 浮条**：在「操作 → 自定义浮条」按住六点抓手或命令名称拖动，在插入线处松手即保存，重开后顺序仍在。贴近列表边缘可自动滚动，按 Esc 可取消；也能选中一行后用 ⌥↑ / ⌥↓ 或列表上方箭头微调。行尾开关只管显隐，首页九格不跟着换位。
-- 内置 9 个操作：搜索、打开链接、剪切、拷贝、粘贴、在访达中显示、词典、电子邮件、拼写。
-- **两种唤起方式**
+- **划词试验台**：520 × 332 pt 的主窗口默认选中「书店」。文字、链接和邮箱示例都可以编辑，切换后再回来，草稿和选区仍在。试验台采用渐变卡面与语义微胶囊，右侧折签和九个固定位置的命令会随选区以弹簧动效和错峰微抬响应；悬停在灰色命令上可查看启用条件。「减少动态效果」保留全部提示，图标不再位移。
+- **自定义跨 App 浮条**：在「操作 → 自定义浮条」按住六点抓手或命令名称拖动，弹簧插入线会跟随缝隙，在目标位置松手即保存，重开后顺序仍在。贴近列表边缘可自动滚动，按 Esc 可取消；也能选中一行后用 ⌥↑ / ⌥↓ 或列表上方箭头微调。行尾胶囊开关只管显隐，首页九格不跟着换位。
+- **毛玻璃原生浮条**：浅色/深色模式下启用 macOS `NSVisualEffectView` 毛玻璃材质与共享滑动弹簧高亮胶囊，悬停时图标轻弹微抬，按下键盘即可顺滑收起。
+- **内置 9 个操作**：搜索（支持切换 Google / Bing / 百度 / DuckDuckGo / 自定义 `{q}` URL 模板）、打开链接、剪切、拷贝、粘贴、在访达中显示、词典、电子邮件、拼写。
+- **三种唤起方式**
   - 剪贴板模式（默认，**无需授权**）：在任意 App 里按 ⌘C，操作栏就会出现在光标旁。
-  - 辅助功能模式（可选开启）：直接监听其他 App 的选区，选中即出现。
-- **兼容 PopClip 扩展**：自动读取 `.popclipext`，运行其中的 AppleScript 或 shell 脚本；
-  把 `.popclipext` 文件夹或 `.popclipextz`/`.zip` 拖进窗口即可安装。
-- **外观可调**：可输入或微调大小与不透明度，支持自动、浅色、深色配色，也可用色环和方块直接取色，预览后应用或取消。可选浮条位置和文字标签。
-- **菜单栏模式**：隐藏 Dock 图标。即使 macOS 暂时不显示菜单栏图标，这个选项也会保留。可以从访达或聚焦搜索再次打开 PopBar 窗口，不必关闭菜单栏模式。支持开机自启。
-- 针对 Word 做了适配：跨页选中时通过 Apple Events 取回完整选区。
+  - 全局快捷键模式（可选，**无需授权**）：按 `⌥P` / `⌥Space` / `⌃⌥P` / `⌘⇧P` 随时呼出当前剪贴板文字的操作栏。
+  - 辅助功能模式（可选开启）：以空闲自适应降频轮询监听其他 App 的实时选区，选中即出现。
+- **兼容 PopClip 扩展**：自动读取 `.popclipext`，运行其中的 AppleScript 或 shell 脚本；把 `.popclipext` 文件夹或 `.popclipextz`/`.zip` 拖进窗口即可安装，支持在设置中一键刷新或打开扩展目录。
+- **外观可调**：可输入或微调大小与不透明度，支持自动、浅色、深色毛玻璃配色，也可用预设圆点、色环和方块直接取色，实时预览支持鼠标悬停试滑。
+- **菜单栏与原生登录项**：隐藏 Dock 图标且支持单实例唤醒；macOS 13+ 使用系统原生 `SMAppService` 登录项开机自启，本地从源码构建可运行 `./scripts/ensure-local-signing-cert.sh` 建立持久签名证书，避免重启或更新后重复请求辅助功能授权。
+- **Word 适配**：跨页选中时通过 Apple Events 取回完整选区。
 
 界面目前是简体中文，欢迎提交其他语言的本地化。
 

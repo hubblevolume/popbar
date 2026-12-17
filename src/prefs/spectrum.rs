@@ -1,6 +1,7 @@
 //! The entire three-color edit is transient. Only `commit` can change real settings.
 use super::{label, minor, parse_rgb};
 use crate::{
+    anim::{self, SpringConfig},
     bar,
     icons::{paint_glyph, Glyph},
     model::{ColorMode, PopupConfig, Settings},
@@ -8,14 +9,60 @@ use crate::{
     widgets,
 };
 use egui::{
-    pos2, vec2, Align2, Color32, EventFilter, Key, Mesh, Modifiers, Painter, Pos2, Rect, Response,
-    Sense, Stroke, StrokeKind, Ui, Vec2,
+    pos2, vec2, Align2, Color32, CursorIcon, EventFilter, Id, Key, Mesh, Modifiers, Painter, Pos2,
+    Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use std::f32::consts::TAU;
 
 const NAMES: [&str; 3] = ["背景", "文字", "高亮"];
 // Four points around the actual 120pt ring keep the keyboard focus outline unclipped.
 const PICKER_SIDE: f32 = 128.0;
+
+struct ThemePreset {
+    name: &'static str,
+    bg: [u8; 3],
+    fg: [u8; 3],
+    accent: [u8; 3],
+}
+
+const PRESETS: [ThemePreset; 6] = [
+    ThemePreset {
+        name: "雪松白",
+        bg: [250, 251, 248],
+        fg: [28, 34, 31],
+        accent: [17, 114, 79],
+    },
+    ThemePreset {
+        name: "黑曜石",
+        bg: [31, 36, 34],
+        fg: [241, 245, 242],
+        accent: [47, 110, 86],
+    },
+    ThemePreset {
+        name: "玉墨",
+        bg: [26, 58, 47],
+        fg: [239, 248, 242],
+        accent: [72, 184, 134],
+    },
+    ThemePreset {
+        name: "暖砂",
+        bg: [247, 242, 232],
+        fg: [46, 38, 30],
+        accent: [196, 120, 58],
+    },
+    ThemePreset {
+        name: "雾蓝",
+        bg: [33, 43, 56],
+        fg: [237, 243, 250],
+        accent: [61, 124, 201],
+    },
+    ThemePreset {
+        name: "极夜",
+        bg: [20, 21, 23],
+        fg: [245, 246, 248],
+        accent: [59, 130, 246],
+    },
+];
 
 #[derive(Clone, Copy, Debug)]
 struct Hsv {
@@ -110,6 +157,11 @@ impl Slot {
         self.rgba[..3].copy_from_slice(&rgb);
         self.hex = hex(rgb);
     }
+    fn set_rgb(&mut self, rgb: [u8; 3]) {
+        self.rgba[..3].copy_from_slice(&rgb);
+        self.hsv = Hsv::from_rgb(rgb, self.hsv);
+        self.hex = hex(rgb);
+    }
 }
 pub(super) struct Draft {
     slots: [Slot; 3],
@@ -121,6 +173,11 @@ impl Draft {
             slots: current(settings).map(Slot::new),
             active: 0,
         }
+    }
+    fn apply_preset(&mut self, preset: &ThemePreset) {
+        self.slots[0].set_rgb(preset.bg);
+        self.slots[1].set_rgb(preset.fg);
+        self.slots[2].set_rgb(preset.accent);
     }
     fn values(&self) -> [[u8; 4]; 3] {
         self.slots.each_ref().map(|slot| slot.rgba)
@@ -192,7 +249,14 @@ fn swatches(ui: &mut Ui, editor: &mut Option<Draft>, settings: &Settings, pal: &
             p.rect_stroke(
                 chip,
                 4,
-                Stroke::new(0.8, pal.control_stroke),
+                Stroke::new(
+                    0.9,
+                    if pal.dark {
+                        Color32::from_white_alpha(68)
+                    } else {
+                        Color32::from_black_alpha(46)
+                    },
+                ),
                 StrokeKind::Inside,
             );
             let invalid = editor
@@ -307,7 +371,7 @@ fn picker(ui: &mut Ui, slot: &mut Slot, pal: &Palette) {
     let c = rect.center();
     let outer = size * 0.5 - 4.0;
     let inner = outer * 0.78;
-    let square = Rect::from_center_size(c, Vec2::splat(inner * 1.31));
+    let square = Rect::from_center_size(c, Vec2::splat(inner * 1.24));
     // Inner square registered last: it takes priority over the ring's bounding rect.
     let ring = ui.interact(
         rect,
@@ -320,6 +384,7 @@ fn picker(ui: &mut Ui, slot: &mut Slot, pal: &Palette) {
         Sense::click_and_drag(),
     );
     let mut modified = false;
+    let mut direct_drag = false;
     let origin = ui.input(|i| i.pointer.press_origin());
     if ring.is_pointer_button_down_on() || ring.clicked_by(egui::PointerButton::Primary) {
         if let Some(at) = ring.interact_pointer_pos() {
@@ -328,6 +393,7 @@ fn picker(ui: &mut Ui, slot: &mut Slot, pal: &Palette) {
                 ring.request_focus();
                 slot.hsv.h = hue_at(at - c);
                 modified = true;
+                direct_drag = ring.is_pointer_button_down_on();
             }
         }
     }
@@ -337,6 +403,7 @@ fn picker(ui: &mut Ui, slot: &mut Slot, pal: &Palette) {
             slot.hsv.s = ((at.x - square.left()) / square.width()).clamp(0.0, 1.0);
             slot.hsv.v = (1.0 - (at.y - square.top()) / square.height()).clamp(0.0, 1.0);
             modified = true;
+            direct_drag = sv.is_pointer_button_down_on();
         }
     }
     let (x, y) = arrow_input(ui, &ring);
@@ -388,16 +455,33 @@ fn picker(ui: &mut Ui, slot: &mut Slot, pal: &Palette) {
             StrokeKind::Outside,
         );
     }
-    marker(p, c + dir(slot.hsv.h) * ((inner + outer) * 0.5), 4.4);
-    marker(
-        p,
-        square.min
-            + vec2(
-                slot.hsv.s * square.width(),
-                (1.0 - slot.hsv.v) * square.height(),
+    let instant = crate::mac::reduce_motion() || direct_drag;
+    let ring_target = c + dir(slot.hsv.h) * ((inner + outer) * 0.5);
+    let sv_target = square.min
+        + vec2(
+            slot.hsv.s * square.width(),
+            (1.0 - slot.hsv.v) * square.height(),
+        );
+    let marker_pos = |tag: &str, target: Pos2| {
+        Pos2::new(
+            anim::spring_value(
+                ui.ctx(),
+                Id::unique((tag, "x")),
+                target.x,
+                SpringConfig::SNAPPY,
+                instant,
             ),
-        4.4,
-    );
+            anim::spring_value(
+                ui.ctx(),
+                Id::unique((tag, "y")),
+                target.y,
+                SpringConfig::SNAPPY,
+                instant,
+            ),
+        )
+    };
+    marker(p, marker_pos("spectrum-ring", ring_target), 4.4);
+    marker(p, marker_pos("spectrum-sv", sv_target), 4.4);
 }
 
 fn contrast(a: [u8; 3], b: [u8; 3]) -> f32 {
@@ -555,8 +639,54 @@ pub(super) fn show(
                     if ratio < 4.5 {
                         minor(ui, format!("文字对比偏低（{ratio:.1}:1）"), pal);
                     }
-                    minor(ui, "色环选色相，方块选明暗与饱和度。", pal)
-                        .on_hover_text("Tab 切换控件，方向键微调；Esc 取消。");
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        minor(ui, "预设", pal).on_hover_text("一键套用精选浮条配色；仍可继续微调");
+                        for (idx, preset) in PRESETS.iter().enumerate() {
+                            let (dot_rect, resp) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            let active = draft.slots[0].rgba[..3] == preset.bg
+                                && draft.slots[1].rgba[..3] == preset.fg
+                                && draft.slots[2].rgba[..3] == preset.accent;
+                            let p = ui.painter();
+                            p.circle_filled(dot_rect.center(), 6.5, color(preset.bg));
+                            p.circle_filled(
+                                dot_rect.center() + vec2(2.0, 2.0),
+                                2.4,
+                                color(preset.accent),
+                            );
+                            p.circle_stroke(
+                                dot_rect.center(),
+                                6.8,
+                                Stroke::new(
+                                    if active || resp.hovered() || resp.has_focus() {
+                                        1.4
+                                    } else {
+                                        0.7
+                                    },
+                                    if active || resp.has_focus() {
+                                        pal.accent
+                                    } else {
+                                        pal.control_stroke
+                                    },
+                                ),
+                            );
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Button,
+                                    true,
+                                    format!("预设配色 {}", preset.name),
+                                )
+                            });
+                            if resp.on_hover_text(preset.name).clicked() {
+                                let _ = idx;
+                                draft.apply_preset(preset);
+                            }
+                        }
+                    });
                 });
             });
         });

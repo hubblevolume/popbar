@@ -4,7 +4,7 @@ use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::TCFType;
 use core_foundation::string::CFString;
 use egui::{Color32, Pos2, Rect, Vec2};
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -32,6 +32,9 @@ struct Style {
     highlight_text: u32,
     show_labels: u32,
     passive: u32,
+    material_mode: u32,
+    popup_under: u32,
+    opacity: f64,
 }
 
 extern "C" {
@@ -47,6 +50,16 @@ extern "C" {
     fn pb_visible_frame(x: f64, y: f64, frame: *mut f64) -> u32;
     fn pb_copy_spelling_guesses(utf8: *const c_char) -> CFArrayRef;
     fn pb_reduce_motion() -> u32;
+    fn pb_login_item_supported() -> u32;
+    fn pb_login_item_status() -> i32;
+    fn pb_login_item_set_enabled(enabled: u32, err_buf: *mut c_char, err_len: usize) -> u32;
+    fn pb_open_login_items_settings();
+    fn pb_activate_existing_instance() -> u32;
+    fn pb_signing_is_adhoc() -> u32;
+    fn pb_hotkey_set_callback(wake: extern "C" fn(*mut c_void), context: *mut c_void);
+    fn pb_hotkey_register(key_code: u32, modifiers: u32) -> u32;
+    fn pb_hotkey_unregister();
+    fn pb_hotkey_take_triggered() -> u32;
     fn pb_status_create(
         view: *mut c_void,
         wake: extern "C" fn(*mut c_void),
@@ -59,6 +72,11 @@ extern "C" {
     fn pb_status_open_window(handle: *mut c_void);
     fn pb_restore_regular_activation();
     fn pb_panel_create() -> *mut c_void;
+    fn pb_panel_set_wake(
+        handle: *mut c_void,
+        wake: extern "C" fn(*mut c_void),
+        context: *mut c_void,
+    );
     fn pb_panel_destroy(handle: *mut c_void);
     fn pb_panel_hide(handle: *mut c_void);
     fn pb_panel_dismiss(handle: *mut c_void);
@@ -77,6 +95,14 @@ extern "C" {
         count: usize,
     );
     fn pb_panel_take_click(handle: *mut c_void) -> i32;
+}
+
+extern "C" fn wake_egui(context: *mut c_void) {
+    if context.is_null() {
+        return;
+    }
+    let context = unsafe { &*context.cast::<egui::Context>() };
+    context.request_repaint_of(egui::ViewportId::ROOT);
 }
 
 pub fn track_foreground() {
@@ -101,6 +127,80 @@ pub fn open_accessibility_settings() {
     let _ = std::process::Command::new("/usr/bin/open")
         .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
         .spawn();
+}
+
+pub fn open_login_items_settings() {
+    unsafe { pb_open_login_items_settings() }
+}
+
+pub fn login_item_supported() -> bool {
+    unsafe { pb_login_item_supported() != 0 }
+}
+
+pub fn login_item_status() -> i32 {
+    unsafe { pb_login_item_status() }
+}
+
+pub fn login_item_set_enabled(enabled: bool) -> Result<(), String> {
+    let mut buf = [0u8; 256];
+    let ok = unsafe {
+        pb_login_item_set_enabled(u32::from(enabled), buf.as_mut_ptr().cast(), buf.len())
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let msg = CStr::from_bytes_until_nul(&buf)
+        .ok()
+        .and_then(|s| s.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("无法更新系统登录项");
+    Err(format!("无法更新开机自启：{msg}"))
+}
+
+pub fn activate_existing_instance() -> bool {
+    unsafe { pb_activate_existing_instance() != 0 }
+}
+
+pub fn signing_is_adhoc() -> bool {
+    unsafe { pb_signing_is_adhoc() != 0 }
+}
+
+pub struct GlobalHotkey {
+    _context: Box<egui::Context>,
+    _main_thread: PhantomData<Rc<()>>,
+}
+
+impl GlobalHotkey {
+    pub fn new(ctx: egui::Context) -> Self {
+        let mut context = Box::new(ctx);
+        let ptr = std::ptr::from_mut(context.as_mut()).cast();
+        unsafe { pb_hotkey_set_callback(wake_egui, ptr) };
+        Self {
+            _context: context,
+            _main_thread: PhantomData,
+        }
+    }
+
+    pub fn set(&self, key_code: u32, modifiers: u32) -> bool {
+        unsafe { pb_hotkey_register(key_code, modifiers) != 0 }
+    }
+
+    pub fn clear(&self) {
+        unsafe { pb_hotkey_unregister() }
+    }
+
+    pub fn take_triggered(&self) -> bool {
+        unsafe { pb_hotkey_take_triggered() != 0 }
+    }
+}
+
+impl Drop for GlobalHotkey {
+    fn drop(&mut self) {
+        unsafe {
+            pb_hotkey_unregister();
+            pb_hotkey_set_callback(wake_egui, std::ptr::null_mut());
+        }
+    }
 }
 
 pub fn clipboard_count() -> i64 {
@@ -197,18 +297,14 @@ pub struct StatusItem {
 impl StatusItem {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Option<Self> {
         use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-        extern "C" fn wake(context: *mut c_void) {
-            // The native item is removed before the boxed context is dropped.
-            let context = unsafe { &*context.cast::<egui::Context>() };
-            context.request_repaint_of(egui::ViewportId::ROOT);
-        }
         let RawWindowHandle::AppKit(window) = cc.window_handle().ok()?.as_raw() else {
             return None;
         };
         let mut context = Box::new(cc.egui_ctx.clone());
         let context_ptr = std::ptr::from_mut(context.as_mut()).cast();
-        let handle =
-            NonNull::new(unsafe { pb_status_create(window.ns_view.as_ptr(), wake, context_ptr) })?;
+        let handle = NonNull::new(unsafe {
+            pb_status_create(window.ns_view.as_ptr(), wake_egui, context_ptr)
+        })?;
         Some(Self {
             handle,
             _context: context,
@@ -251,6 +347,7 @@ pub fn restore_regular_activation() {
 
 pub struct Panel {
     handle: NonNull<c_void>,
+    _context: Box<egui::Context>,
     _main_thread: PhantomData<Rc<()>>,
 }
 
@@ -267,12 +364,13 @@ impl PanelContent {
         colors: BarColors,
         labels: bool,
         max_width: f32,
+        popup_under: bool,
     ) -> Self {
         let titles: Vec<_> = items.iter().map(|item| cstring(&item.title)).collect();
         let layout = RowLayout::new(cfg, items.len(), labels, max_width, |i| {
             label_width(&titles[i], cfg.font_size)
         });
-        let style = style(cfg, colors, layout.labels, false);
+        let style = style(cfg, colors, layout.labels, false, popup_under);
         let items = items
             .iter()
             .zip(titles)
@@ -292,8 +390,9 @@ impl PanelContent {
         colors: BarColors,
         max_width: f32,
         passive: bool,
+        popup_under: bool,
     ) -> Self {
-        let style = style(cfg, colors, true, passive);
+        let style = style(cfg, colors, true, passive, popup_under);
         let items = words
             .map(|(word, enabled)| {
                 let title = cstring(&word);
@@ -324,9 +423,14 @@ impl PanelContent {
 }
 
 impl Panel {
-    pub fn new() -> Option<Self> {
+    pub fn new(ctx: egui::Context) -> Option<Self> {
+        let handle = NonNull::new(unsafe { pb_panel_create() })?;
+        let mut context = Box::new(ctx);
+        let ptr = std::ptr::from_mut(context.as_mut()).cast();
+        unsafe { pb_panel_set_wake(handle.as_ptr(), wake_egui, ptr) };
         Some(Self {
-            handle: NonNull::new(unsafe { pb_panel_create() })?,
+            handle,
+            _context: context,
             _main_thread: PhantomData,
         })
     }
@@ -370,11 +474,20 @@ impl Panel {
 
 impl Drop for Panel {
     fn drop(&mut self) {
-        unsafe { pb_panel_destroy(self.handle.as_ptr()) }
+        unsafe {
+            pb_panel_set_wake(self.handle.as_ptr(), wake_egui, std::ptr::null_mut());
+            pb_panel_destroy(self.handle.as_ptr());
+        }
     }
 }
 
-fn style(cfg: &PopupConfig, colors: BarColors, labels: bool, passive: bool) -> Style {
+fn style(
+    cfg: &PopupConfig,
+    colors: BarColors,
+    labels: bool,
+    passive: bool,
+    popup_under: bool,
+) -> Style {
     Style {
         height: f64::from(cfg.button_height),
         radius: f64::from(cfg.corner_radius),
@@ -389,6 +502,9 @@ fn style(cfg: &PopupConfig, colors: BarColors, labels: bool, passive: bool) -> S
         highlight_text: rgba(colors.hover_fg),
         show_labels: u32::from(labels),
         passive: u32::from(passive),
+        material_mode: colors.material_mode,
+        popup_under: u32::from(popup_under),
+        opacity: f64::from(colors.opacity),
     }
 }
 

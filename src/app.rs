@@ -1,10 +1,11 @@
+use crate::anim::{self, SpringConfig};
 use crate::bar;
 use crate::clipwatch::{self, PointerInfo};
 use crate::extensions::{self, Extension};
 use crate::icons::Glyph;
 use crate::lens::{self, Kind, Sample};
-use crate::mac::{self, Guess, Panel, PanelContent, StatusCommand, StatusItem};
-use crate::model::{self, ActionId, ActionKey, Settings};
+use crate::mac::{self, GlobalHotkey, Guess, Panel, PanelContent, StatusCommand, StatusItem};
+use crate::model::{self, ActionId, ActionKey, HotkeyPreset, Settings};
 use crate::prefs::{self, Prefs, Section};
 use crate::selectionwatch::{self, Change as SelectionChange, EditAction, Source};
 use crate::theme::{self, fade, Palette};
@@ -86,6 +87,7 @@ struct FloatBar {
     pending_edit: bool,
     action_status: Option<ActionStatus>,
     pressed: u32,
+    key_presses: u32,
     outside_since: Option<Instant>,
     starting_pointer: Option<Pos2>,
 }
@@ -126,6 +128,8 @@ pub struct PopBarApp {
     float: Option<FloatBar>,
     selection_watch: Option<selectionwatch::Watcher>,
     selection_authorized: bool,
+    hotkey: Option<GlobalHotkey>,
+    hotkey_applied: Option<(bool, HotkeyPreset)>,
     status_item: Option<StatusItem>,
     // Effective AppKit mode, not the saved preference. They can differ if a
     // native entry point could not be created on this launch.
@@ -186,7 +190,10 @@ impl PopBarApp {
         if screenshot.is_none() {
             prefs.check_on_launch(&cc.egui_ctx, &settings);
         }
-        Self {
+        let hotkey = screenshot
+            .is_none()
+            .then(|| GlobalHotkey::new(cc.egui_ctx.clone()));
+        let mut app = Self {
             settings,
             prefs,
             document: document.to_owned(),
@@ -226,10 +233,43 @@ impl PopBarApp {
             float: None,
             selection_watch: None,
             selection_authorized: false,
+            hotkey,
+            hotkey_applied: None,
             status_item,
             menu_bar_active: menu_window_hidden,
             menu_window_hidden,
             quitting: false,
+        };
+        app.sync_hotkey(&cc.egui_ctx);
+        app
+    }
+
+    fn sync_hotkey(&mut self, ctx: &Context) {
+        let Some(hotkey) = &self.hotkey else {
+            return;
+        };
+        let target = (
+            self.settings.global_hotkey_enabled,
+            self.settings.global_hotkey_preset,
+        );
+        if self.hotkey_applied == Some(target) {
+            return;
+        }
+        self.hotkey_applied = Some(target);
+        if target.0 {
+            let (code, mods) = target.1.carbon_binding();
+            if !hotkey.set(code, mods) {
+                self.toast = Some(Toast {
+                    text: format!(
+                        "全局快捷键 {} 已被占用，请在触发设置中更换组合",
+                        target.1.label()
+                    ),
+                    at: ctx.input(|i| i.time),
+                    ok: false,
+                });
+            }
+        } else {
+            hotkey.clear();
         }
     }
 
@@ -496,8 +536,11 @@ impl PopBarApp {
                 },
                 ActionId::Search => {
                     let query = percent(text.trim());
-                    match open_argv(&[format!("https://www.google.com/search?q={query}").as_str()])
-                    {
+                    let url = self
+                        .settings
+                        .search_engine
+                        .url(&query, &self.settings.custom_search_url);
+                    match open_argv(&[url.as_str()]) {
                         Ok(()) => message = Some(("已在浏览器中搜索".to_owned(), true)),
                         Err(err) => message = Some((format!("无法打开浏览器：{err}"), false)),
                     }
@@ -643,26 +686,27 @@ impl PopBarApp {
             if selected {
                 // Animate offsets within the bar, not screen coordinates: scrolling, resizes
                 // and reanchoring never make the underline trail the window itself.
-                let timing = if mac::reduce_motion() || self.screenshot.is_some() {
-                    0.0
-                } else {
-                    0.135
-                };
+                let instant = mac::reduce_motion() || self.screenshot.is_some();
                 let center = rect.center().x;
-                let l = nav.ctx().animate_value_with_time(
+                let l = anim::spring_value(
+                    nav.ctx(),
                     Id::unique("lens-nav-leading"),
                     slot.left() + 8.0 - center,
-                    timing,
+                    SpringConfig::SNAPPY,
+                    instant,
                 );
-                let r = nav.ctx().animate_value_with_time(
+                let r = anim::spring_value(
+                    nav.ctx(),
                     Id::unique("lens-nav-trailing"),
                     slot.right() - 8.0 - center,
-                    timing,
+                    SpringConfig::SNAPPY,
+                    instant,
                 );
+                nav.painter().rect_filled(body, 6.0, pal.accent_soft);
                 let y = rect.bottom() - 1.5;
                 nav.painter().line_segment(
                     [Pos2::new(center + l, y), Pos2::new(center + r, y)],
-                    Stroke::new(2.0, pal.accent),
+                    Stroke::new(2.2, pal.accent),
                 );
             }
             if self.demo_keyboard && resp.has_focus() {
@@ -734,12 +778,42 @@ impl PopBarApp {
         } else {
             kind.caption(count)
         };
-        let available = if paused {
-            (footer.width() - 90.0).max(16.0)
+        let badge_width = 46.0;
+        let available = (if paused {
+            footer.width() - 90.0
         } else {
             footer.width()
-        };
-        let status = Rect::from_min_size(footer.min, Vec2::new(available, footer.height()));
+        } - badge_width
+            - 6.0)
+            .max(16.0);
+        let badge = Rect::from_min_size(
+            egui::pos2(footer.left(), footer.center().y - 9.0),
+            Vec2::new(badge_width, 18.0),
+        );
+        ui.painter()
+            .rect_filled(badge, CornerRadius::same(9), Color32::from_white_alpha(20));
+        ui.painter().rect_stroke(
+            badge,
+            CornerRadius::same(9),
+            Stroke::new(0.5, Color32::from_white_alpha(28)),
+            StrokeKind::Inside,
+        );
+        ui.painter().circle_filled(
+            egui::pos2(badge.left() + 9.0, badge.center().y),
+            2.8,
+            kind.color(),
+        );
+        ui.painter().text(
+            egui::pos2(badge.left() + 16.0, badge.center().y),
+            Align2::LEFT_CENTER,
+            kind.badge_label(),
+            theme::label_font(10.5),
+            lens::PAPER_INK,
+        );
+        let status = Rect::from_min_size(
+            egui::pos2(badge.right() + 6.0, footer.top()),
+            Vec2::new(available, footer.height()),
+        );
         let mut status_ui = ui.new_child(
             UiBuilder::new()
                 .max_rect(status)
@@ -902,8 +976,8 @@ impl PopBarApp {
                 for rect in &selection.rects {
                     painter.rect_filled(
                         *rect,
-                        CornerRadius::same(2),
-                        selected.gamma_multiply(0.32),
+                        CornerRadius::same(4),
+                        selected.gamma_multiply(0.34),
                     );
                 }
             }
@@ -1128,9 +1202,92 @@ impl PopBarApp {
             }
         }
 
+        if self
+            .hotkey
+            .as_ref()
+            .is_some_and(GlobalHotkey::take_triggered)
+        {
+            if self.float.as_ref().is_some_and(|f| !f.choices.is_empty()) {
+                self.float = None;
+                if let Some(panel) = &mut self.panel {
+                    panel.dismiss();
+                }
+                return;
+            }
+            if let Some(anchor) = clipwatch::pointer() {
+                let clipboard_ok =
+                    mac::clipboard_has_public_text() || (vm && mac::clipboard_has_bridged_text());
+                let text = if clipboard_ok && (!secure || vm) {
+                    get_clipboard().ok().filter(|t| {
+                        let trimmed = t.trim();
+                        !trimmed.is_empty() && t.len() <= 3 * 51_200 && !t.contains('\0')
+                    })
+                } else {
+                    None
+                };
+                if let Some(text) = text {
+                    let pid = foreground.unwrap_or(0);
+                    self.summon_float(ctx, text, anchor, pid, None, now);
+                    return;
+                }
+                let anchor_pos = pointer_pos(anchor);
+                let screen = mac::work_area(anchor_pos).or_else(|| {
+                    anchor.display.map(|(x, y, w, h)| {
+                        Rect::from_min_size(
+                            Pos2::new(x as f32, y as f32),
+                            Vec2::new(w as f32, h as f32),
+                        )
+                    })
+                });
+                let cfg = model::PopupConfig::update(self.settings.popup_size);
+                let mut colors =
+                    bar::colors(&self.settings, matches!(ctx.theme(), egui::Theme::Dark));
+                colors.material_mode = 2;
+                let content = PanelContent::words(
+                    std::iter::once(("先复制或选中一段文字".to_owned(), false)),
+                    &cfg,
+                    colors,
+                    max_width(screen),
+                    true,
+                    self.settings.popup_under,
+                );
+                let pos = float_window_pos(
+                    anchor_pos,
+                    content.size,
+                    screen,
+                    self.settings.popup_under,
+                    cfg.pointer_distance,
+                );
+                let panel = self
+                    .panel
+                    .get_or_insert_with(|| Panel::new(ctx.clone()).expect("panel"));
+                panel.show(pos, &content);
+                self.float = Some(FloatBar {
+                    text: String::new(),
+                    pid: foreground.unwrap_or(0),
+                    source: None,
+                    anchor: anchor_pos,
+                    screen,
+                    bounds: Rect::from_min_size(pos, content.size),
+                    expires: now + Duration::from_millis(1600),
+                    choices: Vec::new(),
+                    pending_edit: false,
+                    action_status: None,
+                    pressed: clipwatch::mouse_presses(),
+                    key_presses: clipwatch::key_presses(),
+                    outside_since: None,
+                    starting_pointer: Some(anchor_pos),
+                });
+                return;
+            }
+        }
+
         let dismiss = self.float.as_mut().is_some_and(|float| {
             if float.choices.is_empty() {
                 return false;
+            }
+            if clipwatch::key_presses() != float.key_presses {
+                return true;
             }
             let Some(pointer) = clipwatch::pointer().map(pointer_pos) else {
                 return false;
@@ -1191,6 +1348,7 @@ impl PopBarApp {
             colors,
             self.settings.show_labels,
             max_width(screen),
+            self.settings.popup_under,
         );
         self.float = Some(FloatBar {
             text,
@@ -1208,13 +1366,14 @@ impl PopBarApp {
             pending_edit: false,
             action_status: None,
             pressed: clipwatch::mouse_presses(),
+            key_presses: clipwatch::key_presses(),
             outside_since: None,
             starting_pointer: clipwatch::pointer().map(pointer_pos),
         });
-        self.present_float(&content, cfg.pointer_distance);
+        self.present_float(ctx, &content, cfg.pointer_distance);
     }
 
-    fn present_float(&mut self, content: &PanelContent, gap: f32) {
+    fn present_float(&mut self, ctx: &Context, content: &PanelContent, gap: f32) {
         let Some(float) = &mut self.float else { return };
         let pos = float_window_pos(
             float.anchor,
@@ -1225,7 +1384,7 @@ impl PopBarApp {
         );
         float.bounds = Rect::from_min_size(pos, content.size);
         if self.panel.is_none() {
-            self.panel = Panel::new();
+            self.panel = Panel::new(ctx.clone());
         }
         if let Some(panel) = &mut self.panel {
             panel.show(pos, content);
@@ -1257,6 +1416,7 @@ impl PopBarApp {
         if !ok {
             colors.fill = Color32::from_rgb(133, 44, 49);
             colors.fg = Color32::WHITE;
+            colors.material_mode = 2;
         }
         let content = PanelContent::words(
             std::iter::once((message, false)),
@@ -1264,8 +1424,9 @@ impl PopBarApp {
             colors,
             max_width(float.screen),
             true,
+            self.settings.popup_under,
         );
-        self.present_float(&content, cfg.pointer_distance);
+        self.present_float(ctx, &content, cfg.pointer_distance);
     }
 
     fn start_external_edit(&mut self, ctx: &Context, action: EditAction, now: Instant) {
@@ -1347,14 +1508,20 @@ impl PopBarApp {
                         true,
                     )
                 });
-                let content =
-                    PanelContent::words(words, &cfg, colors, max_width(float.screen), false);
+                let content = PanelContent::words(
+                    words,
+                    &cfg,
+                    colors,
+                    max_width(float.screen),
+                    false,
+                    self.settings.popup_under,
+                );
                 float.choices = guesses
                     .into_iter()
                     .map(|guess| Some(FloatChoice::Suggestion(guess)))
                     .collect();
                 float.expires = now + Duration::from_secs(12);
-                self.present_float(&content, cfg.pointer_distance);
+                self.present_float(ctx, &content, cfg.pointer_distance);
             }
             FloatChoice::Action(key) => {
                 let Some(float) = &mut self.float else { return };
@@ -1421,11 +1588,18 @@ impl PopBarApp {
             self.toast = None;
             return;
         }
-        let alpha = if mac::reduce_motion() || age < 2.38 {
+        let reduce = mac::reduce_motion();
+        let enter = if reduce || age >= 0.16 {
             1.0
         } else {
-            crate::anim::cubic_out((2.5 - age) / 0.12)
+            anim::cubic_out(age / 0.16)
         };
+        let exit = if reduce || age < 2.38 {
+            1.0
+        } else {
+            anim::cubic_out((2.5 - age) / 0.12)
+        };
+        let alpha = enter.min(exit);
         if alpha <= 0.01 {
             return;
         }
@@ -1433,19 +1607,25 @@ impl PopBarApp {
         let font = FontId::proportional(12.0);
         let galley =
             ctx.fonts_mut(|f| f.layout_no_wrap(toast.text.clone(), font.clone(), Color32::WHITE));
-        let size = Vec2::new(galley.size().x + 28.0, 30.0);
+        let size = Vec2::new(galley.size().x + 42.0, 30.0);
         let screen = ctx.viewport_rect();
-        let center = Pos2::new(screen.center().x, screen.bottom() - 62.0);
+        let y_shift = if reduce { 0.0 } else { (1.0 - enter) * 8.0 };
+        let center = Pos2::new(screen.center().x, screen.bottom() - 62.0 + y_shift);
         let fill = if toast.ok {
             if pal.dark {
-                Color32::from_rgb(58, 58, 60)
+                Color32::from_rgb(50, 56, 53)
             } else {
-                Color32::from_rgb(40, 40, 43)
+                Color32::from_rgb(36, 41, 39)
             }
         } else if pal.dark {
-            Color32::from_rgb(94, 44, 46)
+            Color32::from_rgb(98, 44, 46)
         } else {
-            Color32::from_rgb(158, 52, 56)
+            Color32::from_rgb(156, 48, 52)
+        };
+        let dot = if toast.ok {
+            Color32::from_rgb(111, 224, 175)
+        } else {
+            Color32::from_rgb(255, 165, 160)
         };
         egui::Area::new(Id::unique("popbar-toast"))
             .order(egui::Order::Tooltip)
@@ -1462,15 +1642,26 @@ impl PopBarApp {
                 }
                 ui.painter()
                     .rect_filled(rect, CornerRadius::same(15), fade(fill, alpha));
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    &toast.text,
-                    font,
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(15),
+                    Stroke::new(0.6, fade(Color32::from_white_alpha(38), alpha)),
+                    StrokeKind::Inside,
+                );
+                ui.painter().circle_filled(
+                    Pos2::new(rect.left() + 14.0, rect.center().y),
+                    3.2,
+                    fade(dot, alpha),
+                );
+                ui.painter().galley_with_override_text_color(
+                    Pos2::new(rect.left() + 24.0, rect.center().y - galley.size().y / 2.0),
+                    galley,
                     fade(Color32::WHITE, alpha),
                 );
             });
-        if age < 2.38 {
+        if !reduce && age < 0.16 {
+            ctx.request_repaint();
+        } else if age < 2.38 {
             ctx.request_repaint_after(Duration::from_secs_f32(2.38 - age));
         } else {
             ctx.request_repaint();
@@ -1543,10 +1734,10 @@ impl eframe::App for PopBarApp {
         }
         // An off-screen status item is normal under AppKit. Its geometry
         // is not user input and must never change the activation policy.
-        // While only the status item is visible, keep a slow heartbeat so a
-        // menu-bar command is handled even if the wake-only repaint is missed.
+        // While only the status item is visible, keep a low-frequency fallback
+        // heartbeat (menu clicks and hotkeys wake immediately via callbacks).
         if self.menu_window_hidden {
-            ctx.request_repaint_after(Duration::from_millis(350));
+            ctx.request_repaint_after(Duration::from_millis(2000));
         }
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -1573,7 +1764,7 @@ impl eframe::App for PopBarApp {
         let active = mac::foreground_pid().filter(|pid| *pid != std::process::id());
         self.update_external_bar(ctx, active, Instant::now());
         if self.float.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(28));
+            ctx.request_repaint_after(Duration::from_millis(55));
         }
     }
 
@@ -1582,7 +1773,7 @@ impl eframe::App for PopBarApp {
             // This command is applied after any first-frame show by eframe.
             if self.menu_window_hidden {
                 ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
-                ui.ctx().request_repaint_after(Duration::from_millis(350));
+                ui.ctx().request_repaint_after(Duration::from_millis(2000));
             }
             return;
         }
@@ -1712,7 +1903,7 @@ impl eframe::App for PopBarApp {
                 nav_y = desk.response.rect.bottom().max(viewport.top());
                 ui.allocate_space(egui::vec2(ui.available_width(), 36.0));
                 egui::Frame::new()
-                    .inner_margin(Margin::symmetric(20, 10))
+                    .inner_margin(Margin::symmetric(20, 6))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 5.0;
@@ -1764,10 +1955,28 @@ impl eframe::App for PopBarApp {
                     self.settings.menu_bar_only = previous_mode;
                     self.apply_display_mode(&ctx, requested);
                 }
+                self.sync_hotkey(&ctx);
                 self.settings.save();
             }
             if let Some(key) = response.run {
                 self.perform_action(&ctx, key);
+            }
+            if response.refresh_extensions {
+                self.refresh_extensions();
+                self.toast = Some(Toast {
+                    text: format!("已刷新，共发现 {} 个扩展", self.extensions.len()),
+                    at: now,
+                    ok: true,
+                });
+            }
+            if response.open_extensions_dir {
+                if let Err(err) = extensions::open_install_dir() {
+                    self.toast = Some(Toast {
+                        text: err,
+                        at: now,
+                        ok: false,
+                    });
+                }
             }
             if response.add_extension {
                 let status = self.action_status.clone();
