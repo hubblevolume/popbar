@@ -1,10 +1,10 @@
 use crate::anim::{self, SpringConfig};
 use crate::icons::{paint_moving_glyph, Glyph};
 use crate::model::{ColorMode, PopupConfig, Settings};
-use crate::theme::{fade, mix, Palette};
+use crate::theme::{fade, mix, Palette, RADIUS_CONTROL};
 use egui::{
-    Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Id, Painter, Pos2, Rect, Role,
-    Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
+    Align2, Color32, Context, CornerRadius, CursorIcon, Id, Painter, Pos2, Rect, Role, Sense,
+    Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
 };
 
 #[derive(Clone, Debug)]
@@ -156,7 +156,7 @@ impl RowLayout {
                 fonts
                     .layout_no_wrap(
                         items[index].title.clone(),
-                        FontId::proportional(cfg.font_size),
+                        crate::theme::label_font(cfg.font_size),
                         Color32::WHITE,
                     )
                     .size()
@@ -311,7 +311,7 @@ fn paint_contents(
         let label = layout.labels.then(|| {
             let mut job = egui::text::LayoutJob::simple_singleline(
                 item.title.clone(),
-                FontId::proportional(cfg.font_size),
+                crate::theme::label_font(cfg.font_size),
                 ink,
             );
             job.wrap.max_width = (width - side - cfg.label_gap - 2.0 * cfg.padding).max(0.0);
@@ -345,21 +345,25 @@ fn paint_contents(
 const COLUMN_TITLES: [&str; 3] = ["查阅", "编辑", "打开与发送"];
 const COLS: usize = COLUMN_TITLES.len();
 const CELLS: usize = COLS * COLS;
-const HEADER_HEIGHT: f32 = 18.0;
-const ROW_HEIGHT: f32 = 30.0;
-const ROW_GAP: f32 = 2.0;
-const V_INSET: f32 = 2.0;
-/// The title band, three full-size command rows, and the space between them.
-pub const DEMO_TRACK_HEIGHT: f32 = HEADER_HEIGHT + 3.0 * ROW_HEIGHT + 2.0 * (ROW_GAP + V_INSET);
+const HEADER_HEIGHT: f32 = 20.0;
+const ROW_HEIGHT: f32 = 32.0;
+const ROW_GAP: f32 = 6.0;
+/// What a key and a gap grow to when the window has the room.
+const ROOMY_HEIGHT: f32 = 44.0;
+const ROOMY_GAP: f32 = 8.0;
+/// The title band, three rows of keys at their smallest, and the space between them.
+pub const DEMO_TRACK_HEIGHT: f32 = HEADER_HEIGHT + 3.0 * ROW_HEIGHT + 2.0 * ROW_GAP;
+pub const DEMO_TRACK_GROWTH: f32 = 3.0 * (ROOMY_HEIGHT - ROW_HEIGHT) + 2.0 * (ROOMY_GAP - ROW_GAP);
 
 fn cell_rect(track: Rect, index: usize) -> Rect {
     let slot = Vec2::new((index % COLS) as f32, (index / COLS) as f32);
-    let gap = Vec2::new(10.0, ROW_GAP);
-    let inset = Vec2::new(0.0, V_INSET);
     let mut rows = track;
     rows.min.y = (rows.min.y + HEADER_HEIGHT).min(rows.max.y);
-    let size = ((rows.size() - 2.0 * inset - 2.0 * gap) / COLS as f32).max(Vec2::ZERO);
-    Rect::from_min_size(rows.min + inset + slot * (size + gap), size)
+    // The same gap both ways, or the block reads as rows instead of a grid.
+    let grown = ((track.height() - DEMO_TRACK_HEIGHT) / DEMO_TRACK_GROWTH).clamp(0.0, 1.0);
+    let gap = Vec2::splat(egui::lerp(ROW_GAP..=ROOMY_GAP, grown));
+    let size = ((rows.size() - 2.0 * gap) / COLS as f32).max(Vec2::ZERO);
+    Rect::from_min_size(rows.min + slot * (size + gap), size)
 }
 
 fn column_title_rect(track: Rect, column: usize) -> Rect {
@@ -373,9 +377,16 @@ fn column_title_rect(track: Rect, column: usize) -> Rect {
     )
 }
 
-/// Every row starts on the same vertical line: the group caption, the glyph
-/// and the label all share one 8 pt left inset.
-const LEADING_INSET: f32 = 8.0;
+/// Captions start where the straight part of a key's edge does, not at its round corner.
+const TITLE_INSET: f32 = 2.0;
+/// A key's face: glyph, gap and label, centred together.
+const KEY_GLYPH: f32 = 16.0;
+const KEY_GAP: f32 = 7.0;
+
+/// The body of a command that cannot run right now: a recess, not a raised key.
+fn idle_key(pal: &Palette) -> Color32 {
+    fade(pal.text, if pal.dark { 0.03 } else { 0.025 })
+}
 
 fn hover_opacity(ctx: &Context, id: Id, hovered: bool, instant: bool) -> f32 {
     anim::spring_value(ctx, id, f32::from(hovered), SpringConfig::SNAPPY, instant).clamp(0.0, 1.0)
@@ -530,13 +541,17 @@ pub fn show_demo(
     let pointer = ui.input(|i| i.pointer.hover_pos());
     let painter = ui.painter().with_clip_rect(track);
     let clip = painter.clip_rect();
+    // The shade a key casts may leave the track, but never the page's own viewport.
+    let grid = ui
+        .painter()
+        .with_clip_rect(ui.clip_rect().intersect(track.expand(8.0)));
     // Group captions only. No dividers and no per-group accent marks: the
     // three columns are read from alignment and whitespace alone.
     for (column, title) in COLUMN_TITLES.iter().enumerate() {
         let header = column_title_rect(track, column);
         if header.intersects(clip) {
             painter.text(
-                Pos2::new(header.left() + LEADING_INSET, header.center().y),
+                Pos2::new(header.left() + TITLE_INSET, header.top() + 7.0),
                 Align2::LEFT_CENTER,
                 *title,
                 crate::theme::caption_font(crate::theme::TEXT_CAPTION),
@@ -588,6 +603,12 @@ pub fn show_demo(
         }
         let painter = painter.with_clip_rect(button);
         let pointer_inside = pointer.is_some_and(|pos| hit.contains(pos));
+        if ready {
+            let key = crate::theme::surface(button, RADIUS_CONTROL, pal.glass_card, 5.0, pal);
+            grid.add(key);
+        } else {
+            painter.rect_filled(button, RADIUS_CONTROL, idle_key(pal));
+        }
         let hovered = ready && pointer_inside && response.hovered();
         let pressed = (hovered && response.is_pointer_button_down_on())
             || (ready && response.clicked() && !response.clicked_by(egui::PointerButton::Primary));
@@ -610,10 +631,9 @@ pub fn show_demo(
         )
         .max(pressure);
         if opacity > 0.0 {
-            // A quiet wash, not a button face: the row stays flat until hovered.
             // It is ink at low alpha, so it reads the same on glass and on a solid window.
             let strength = if pressed { 0.11 } else { 0.07 };
-            painter.rect_filled(button, 7, fade(pal.text, strength * opacity));
+            painter.rect_filled(button, RADIUS_CONTROL, fade(pal.text, strength * opacity));
         }
         if hovered {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -632,24 +652,31 @@ pub fn show_demo(
         if focused {
             painter.rect_stroke(
                 button.shrink(0.5),
-                7,
+                RADIUS_CONTROL,
                 Stroke::new(1.5, pal.accent),
                 StrokeKind::Inside,
             );
         }
 
-        // Reserve the same leading slot in every row. Tight gutters keep the
-        // six-character Finder command intact on a narrow preview track.
-        let inset = LEADING_INSET;
-        let (side, gap, font_size) = (16.0, 7.0, 13.0);
+        // Centre on the resting name: a passing 已拷贝 must not shift the face. One weight
+        // whether or not the command can run, so waking up moves nothing either.
+        let font = crate::theme::label_font(crate::theme::TEXT_LABEL);
+        let name = painter
+            .layout_no_wrap(item.title.clone(), font.clone(), pal.text)
+            .size()
+            .x;
+        let (side, gap) = (KEY_GLYPH, KEY_GAP);
         let icon_slot = Rect::from_min_size(
-            Pos2::new(button.left() + inset, button.center().y - side * 0.5),
+            Pos2::new(
+                button.center().x - (side + gap + name) / 2.0,
+                button.center().y - side * 0.5,
+            ),
             Vec2::splat(side),
         );
         let wake = wake_lift(ui.ctx(), id.with((index, "wake")), ready, index, reduced);
         let ink = if ready { pal.text } else { pal.weak };
-        // A selection-specific action gets a stationary lens, not a tile or a
-        // looping pulse. Availability comes from the caller, not column order.
+        // The action this selection calls for has its whole key tinted. Availability
+        // comes from the caller, not column order.
         let matched = ready && matches!(item.glyph, Glyph::Link | Glyph::Folder | Glyph::Mail);
         if matched {
             let lens_scale = anim::spring_value(
@@ -659,12 +686,8 @@ pub fn show_demo(
                 SpringConfig::BOUNCY,
                 reduced,
             )
-            .clamp(0.5, 1.15);
-            painter.circle_filled(
-                icon_slot.center(),
-                11.0 * lens_scale,
-                fade(pal.accent, if pal.dark { 0.18 } else { 0.13 }),
-            );
+            .clamp(0.0, 1.0);
+            painter.rect_filled(button, RADIUS_CONTROL, fade(pal.accent_soft, lens_scale));
         } else if !reduced {
             let _ = anim::spring_value(
                 ui.ctx(),
@@ -720,11 +743,7 @@ pub fn show_demo(
             Pos2::new(icon_slot.right() + gap, button.center().y),
             Align2::LEFT_CENTER,
             title,
-            if ready {
-                crate::theme::label_font(font_size)
-            } else {
-                FontId::proportional(font_size)
-            },
+            font,
             ink,
         );
     }
@@ -914,6 +933,16 @@ mod tests {
         })
     }
 
+    /// Whether a rectangle is the tint that marks a command this selection calls for.
+    fn is_lens(items: &[BarItem], track: Rect, r: &egui::epaint::RectShape, pal: &Palette) -> bool {
+        r.fill != Color32::TRANSPARENT
+            && r.fill != idle_key(pal)
+            && items.iter().enumerate().any(|(i, item)| {
+                matches!(item.glyph, Glyph::Mail | Glyph::Folder | Glyph::Link)
+                    && cell_rect(track, i) == r.rect
+            })
+    }
+
     fn key_event(key: egui::Key) -> egui::Event {
         egui::Event::Key {
             key,
@@ -966,13 +995,13 @@ mod tests {
             );
             assert!(clip.contains_rect(text) && header.contains_rect(text));
             assert!(text.bottom() < cell_rect(track, column).top());
-            assert!((text.left() - header.left() - LEADING_INSET).abs() <= 1.0);
+            assert!((text.left() - header.left() - TITLE_INSET).abs() <= 1.0);
         }
         for (i, (label, clip)) in commands.iter().enumerate() {
             let rect = ctx.read_response(id.with(i)).unwrap().rect;
             assert_eq!(rect, cell_rect(track, i));
-            assert!((110.0..=116.0).contains(&track.height()));
-            assert_eq!(rect.height(), ROW_HEIGHT);
+            assert!((rect.height() - ROW_HEIGHT).abs() < 0.01);
+            assert_eq!(rect.size(), cell_rect(track, 0).size());
             assert!(track.contains_rect(rect));
             if i % COLS != 0 {
                 assert!(cell_rect(track, i - 1).right() < rect.left());
@@ -982,8 +1011,32 @@ mod tests {
             }
             assert_eq!(label.galley.text(), items[i].title);
             assert!(clip.contains_rect(Rect::from_min_size(label.pos, label.galley.size())));
-            assert!(label.pos.x - rect.left() >= 30.0);
+            // Glyph, gap and label are centred as one group.
+            let face = KEY_GLYPH + KEY_GAP + label.galley.size().x;
+            let middle = label.pos.x - KEY_GLYPH - KEY_GAP + face / 2.0;
+            assert!((middle - rect.center().x).abs() <= 1.0);
         }
+    }
+
+    #[test]
+    fn waking_a_command_moves_neither_its_glyph_nor_its_label() {
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let track = Rect::from_min_size(Pos2::new(16.0, 16.0), Vec2::new(440.0, DEMO_TRACK_HEIGHT));
+        let items = commands();
+        let labels = |active| {
+            let mut frame = ctx.run_ui(Default::default(), |ui| {
+                let pal = crate::theme::main_palette(&ctx);
+                show_demo(ui, track, &items, &pal, active, Id::unique("wake"), None);
+            });
+            frame.textures_delta.clear();
+            let texts = frame.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((t.pos, t.galley.size())),
+                _ => None,
+            });
+            texts.collect::<Vec<_>>()
+        };
+        assert_eq!(labels(false), labels(true));
     }
 
     #[test]
@@ -1078,7 +1131,12 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(surfaces.len(), 1); // no resting tiles or activation strip
+            // Besides disabled recesses and contextual tints, focus is only an outline.
+            let surfaces: Vec<_> = surfaces
+                .into_iter()
+                .filter(|r| r.fill != idle_key(&pal) && !is_lens(&items, track, r, &pal))
+                .collect();
+            assert_eq!(surfaces.len(), 1);
             assert_eq!(surfaces[0].rect, cell.shrink(0.5));
             assert_eq!(surfaces[0].fill, Color32::TRANSPARENT);
             assert_eq!(surfaces[0].stroke, Stroke::new(1.5, pal.accent));
@@ -1167,7 +1225,8 @@ mod tests {
                         _ => None,
                     })
                     .unwrap();
-                let expected_x = rect.left() + LEADING_INSET + 16.0 + 7.0;
+                let face = KEY_GLYPH + KEY_GAP + text.galley.size().x;
+                let expected_x = rect.center().x - face / 2.0 + KEY_GLYPH + KEY_GAP;
                 assert!((text.pos.x - expected_x).abs() <= 0.51);
             }
             let tints: Vec<_> = frame
@@ -1177,7 +1236,9 @@ mod tests {
                     egui::Shape::Rect(r)
                         if track.contains_rect(r.rect)
                             && r.rect.width() > a.width() / 2.0
-                            && r.fill != Color32::TRANSPARENT =>
+                            && r.fill != Color32::TRANSPARENT
+                            && r.fill != idle_key(&crate::theme::main_palette(&ctx))
+                            && !is_lens(&items, track, r, &crate::theme::main_palette(&ctx)) =>
                     {
                         Some((r.rect, r.fill))
                     }
@@ -1186,7 +1247,7 @@ mod tests {
                 .collect();
             (clicked, tints)
         };
-        assert_eq!(run(0.0, gap, None), (None, vec![])); // active, no static tiles
+        assert_eq!(run(0.0, gap, None), (None, vec![])); // resting keys carry no tint
         let pal = crate::theme::main_palette(&ctx);
         run(0.01, a.center(), None); // the wash leaves rest gently, not with a jump
         let (_, tints) = run(0.018, a.center(), None);
@@ -1436,8 +1497,10 @@ mod tests {
                 .shapes
                 .iter()
                 .filter_map(|s| match &s.shape {
-                    egui::Shape::Circle(c) => {
-                        (0..items.len()).find(|&i| cell_rect(track, i).contains(c.center))
+                    egui::Shape::Rect(r)
+                        if is_lens(items, track, r, &crate::theme::main_palette(&ctx)) =>
+                    {
+                        (0..items.len()).find(|&i| cell_rect(track, i) == r.rect)
                     }
                     _ => None,
                 })

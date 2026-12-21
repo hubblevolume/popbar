@@ -1,9 +1,25 @@
 use crate::anim::{self, SpringConfig};
-use crate::theme::{mix, Palette};
+use crate::theme::{self, mix, Palette, RADIUS_CONTROL, RADIUS_INNER};
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui,
-    Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, Painter, Pos2, Rect, Response, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
 };
+
+/// The recess a row of choices sits in.
+pub fn track(painter: &Painter, rect: Rect, pal: &Palette) {
+    painter.rect_filled(rect, RADIUS_CONTROL, pal.control_bg);
+    painter.rect_stroke(
+        rect,
+        RADIUS_CONTROL,
+        Stroke::new(0.5, pal.control_stroke),
+        StrokeKind::Inside,
+    );
+}
+
+/// The one way the window shows what is selected: a raised glass capsule.
+pub fn capsule(painter: &Painter, rect: Rect, radius: u8, pal: &Palette) {
+    painter.add(theme::surface(rect, radius, pal.raised, 3.0, pal));
+}
 
 pub fn switch(ui: &mut Ui, on: &mut bool, name: &str, pal: &Palette) -> Response {
     let (hit, mut resp) = ui.allocate_exact_size(Vec2::new(34.0, 24.0), Sense::click());
@@ -35,12 +51,7 @@ pub fn switch(ui: &mut Ui, on: &mut bool, name: &str, pal: &Palette) -> Response
     let hover = resp.hovered() || resp.is_pointer_button_down_on();
     let pressed = resp.is_pointer_button_down_on();
 
-    let off_fill = if pal.dark {
-        Color32::from_rgb(66, 71, 80)
-    } else {
-        Color32::from_rgb(206, 211, 218)
-    };
-    let track_fill = mix(off_fill, pal.accent, t);
+    let track_fill = mix(pal.switch_off, pal.accent, t);
     let track_fill = if hover {
         mix(
             track_fill,
@@ -110,7 +121,17 @@ pub fn segmented(
     let total_width = ui.available_width();
     let height = 26.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total_width, height), Sense::hover());
-    let seg_width = rect.width() / options.len() as f32;
+    let font = theme::label_font(theme::TEXT_LABEL);
+    let texts: Vec<f32> = options
+        .iter()
+        .map(|label| {
+            ui.painter()
+                .layout_no_wrap((*label).to_owned(), font.clone(), pal.text)
+                .size()
+                .x
+        })
+        .collect();
+    let slots = segments(rect, &texts);
     let target = *selected as f32;
 
     // Only the selection pill travels; its target hit areas stay fixed.
@@ -124,53 +145,24 @@ pub fn segmented(
     );
 
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(8), pal.control_bg);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(0.5, pal.control_stroke),
-        StrokeKind::Inside,
-    );
-    let clamped_pos = position.clamp(-0.08, (options.len().saturating_sub(1)) as f32 + 0.08);
-    let pill_x = (rect.left() + clamped_pos * seg_width + 2.0).clamp(
-        rect.left() + 1.5,
-        (rect.right() - seg_width + 2.5).max(rect.left() + 1.5),
-    );
-    let pill = Rect::from_min_size(
-        egui::pos2(pill_x, rect.top() + 2.0),
-        Vec2::new((seg_width - 4.0).max(2.0), rect.height() - 4.0),
-    );
-    painter.rect_filled(
-        pill.translate(Vec2::new(0.0, 0.75)),
-        CornerRadius::same(6),
-        Color32::from_black_alpha(if pal.dark { 58 } else { 18 }),
-    );
-    let fill = if pal.dark {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 36)
-    } else {
-        Color32::WHITE
-    };
-    painter.rect_filled(pill, CornerRadius::same(6), fill);
-    painter.rect_stroke(
-        pill,
-        CornerRadius::same(6),
-        Stroke::new(
-            0.5,
-            if pal.dark {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 28)
-            } else {
-                Color32::from_black_alpha(22)
-            },
-        ),
-        StrokeKind::Inside,
-    );
+    track(painter, rect, pal);
+    let last = options.len() - 1;
+    let at = position.clamp(0.0, last as f32);
+    let (from, to) = (slots[at.floor() as usize], slots[at.ceil() as usize]);
+    // A spring may lean a hair past the end; the capsule leans with it.
+    let lean = (position - at).clamp(-0.05, 0.05) * from.width();
+    let pill = Rect::from_x_y_ranges(
+        egui::lerp(from.left()..=to.left(), at.fract())
+            ..=egui::lerp(from.right()..=to.right(), at.fract()),
+        rect.y_range(),
+    )
+    .translate(Vec2::new(lean, 0.0))
+    .shrink(2.0);
+    capsule(painter, pill, RADIUS_INNER, pal);
 
     let mut changed = false;
     for (index, label) in options.iter().enumerate() {
-        let seg = Rect::from_min_size(
-            egui::pos2(rect.left() + index as f32 * seg_width, rect.top()),
-            Vec2::new(seg_width, rect.height()),
-        );
+        let seg = slots[index];
         let resp = ui.interact(
             seg,
             ui.scope_id().with((&id_salt, "segment", index)),
@@ -190,8 +182,8 @@ pub fn segmented(
         if resp.has_focus() {
             painter.rect_stroke(
                 seg.shrink(2.0),
-                CornerRadius::same(6),
-                Stroke::new(1.25, pal.accent),
+                RADIUS_INNER,
+                Stroke::new(1.5, pal.accent),
                 StrokeKind::Inside,
             );
         }
@@ -206,19 +198,51 @@ pub fn segmented(
             Align2::CENTER_CENTER,
             *label,
             // One weight for every segment: only the ink changes, so no label jumps.
-            crate::theme::label_font(12.5),
+            font.clone(),
             color,
         );
     }
     changed
 }
 
+/// Equal segments while every label fits its own; otherwise each keeps its label and the
+/// spare width is shared, so one long name never spills into its neighbours.
+fn segments(rect: Rect, texts: &[f32]) -> Vec<Rect> {
+    let count = texts.len() as f32;
+    let equal = rect.width() / count;
+    let fits = texts.iter().all(|text| text + 12.0 <= equal);
+    let spare = (rect.width() - texts.iter().sum::<f32>()) / count;
+    let mut left = rect.left();
+    texts
+        .iter()
+        .map(|text| {
+            let width = if fits { equal } else { (text + spare).max(1.0) };
+            let slot =
+                Rect::from_min_size(Pos2::new(left, rect.top()), Vec2::new(width, rect.height()));
+            left += width;
+            slot
+        })
+        .collect()
+}
+
 pub fn button(ui: &mut Ui, text: &str, primary: bool, pal: &Palette) -> Response {
-    let font = crate::theme::label_font(12.5);
+    named_button(ui, text, text, 12.0, primary, pal)
+}
+
+/// A button whose face is a sign rather than its name.
+pub fn named_button(
+    ui: &mut Ui,
+    text: &str,
+    name: &str,
+    padding: f32,
+    primary: bool,
+    pal: &Palette,
+) -> Response {
+    let font = theme::label_font(theme::TEXT_LABEL);
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font, Color32::WHITE);
-    let size = Vec2::new(galley.size().x + 24.0, 24.0);
+    let size = Vec2::new((galley.size().x + 2.0 * padding).max(24.0), 24.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -251,12 +275,12 @@ pub fn button(ui: &mut Ui, text: &str, primary: bool, pal: &Palette) -> Response
         (pal.control_bg, pal.text)
     };
     let mut fill = if primary {
-        mix(base, Color32::from_rgb(255, 255, 255), hover * 0.14)
+        mix(base, Color32::WHITE, hover * 0.14)
     } else {
         mix(base, pal.text, hover * 0.08)
     };
     fill = mix(fill, Color32::BLACK, press * 0.07);
-    ui.painter().rect_filled(body, CornerRadius::same(7), fill);
+    ui.painter().rect_filled(body, RADIUS_CONTROL, fill);
     if primary {
         ui.painter().hline(
             (body.left() + 6.0)..=(body.right() - 6.0),
@@ -269,8 +293,8 @@ pub fn button(ui: &mut Ui, text: &str, primary: bool, pal: &Palette) -> Response
     } else {
         ui.painter().rect_stroke(
             body,
-            CornerRadius::same(7),
-            Stroke::new(0.6, pal.control_stroke),
+            RADIUS_CONTROL,
+            Stroke::new(0.5, pal.control_stroke),
             StrokeKind::Inside,
         );
     }
@@ -278,10 +302,14 @@ pub fn button(ui: &mut Ui, text: &str, primary: bool, pal: &Palette) -> Response
     ui.painter()
         .galley_with_override_text_color(origin, galley, label);
     if resp.has_focus() {
-        ui.painter()
-            .rect_stroke(body, 7, Stroke::new(1.5, pal.accent), StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            body,
+            RADIUS_CONTROL,
+            Stroke::new(1.5, pal.accent),
+            StrokeKind::Inside,
+        );
     }
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
     resp
 }
 
@@ -289,6 +317,19 @@ pub fn button(ui: &mut Ui, text: &str, primary: bool, pal: &Palette) -> Response
 mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers, PointerButton, Rect, Shape};
+
+    #[test]
+    fn segments_fill_the_track_and_long_labels_keep_their_room() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(326.0, 26.0));
+        let equal = segments(rect, &[30.0, 30.0]);
+        assert_eq!(equal[0].width(), equal[1].width());
+        let texts = [46.0, 30.0, 26.0, 78.0, 39.0];
+        let slots = segments(rect, &texts);
+        assert!((slots[4].right() - rect.right()).abs() < 0.01);
+        for (slot, text) in slots.iter().zip(texts) {
+            assert!(slot.width() >= text + 12.0, "{slot:?} for {text}");
+        }
+    }
 
     #[test]
     fn checkbox_paints_immediately_and_supports_keyboard_and_hit_padding() {

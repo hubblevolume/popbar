@@ -1,8 +1,9 @@
 //! The home specimen: a real editable selection on a pane of glass.
 //! Only the selection indicator moves; controls, text and hit areas stay put.
 use crate::anim::{self, SpringConfig};
-use crate::icons::{paint_app_mark, paint_glyph, Glyph};
-use crate::theme::{self, Palette};
+use crate::icons::{paint_glyph, paint_turned_glyph, Glyph};
+use crate::theme::{self, Palette, RADIUS_CARD, RADIUS_CONTROL, RADIUS_INNER};
+use crate::widgets;
 use egui::{
     pos2, vec2, Align2, Color32, FontId, Id, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
     Vec2,
@@ -119,7 +120,7 @@ pub fn icon_button(
     .clamp(0.0, 1.0);
     let p = ui.painter();
     if hover > 0.0 {
-        p.rect_filled(rect, 7, theme::fade(pal.text, 0.08 * hover));
+        p.rect_filled(rect, RADIUS_CONTROL, theme::fade(pal.text, 0.08 * hover));
     }
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -127,14 +128,14 @@ pub fn icon_button(
     if response.has_focus() {
         p.rect_stroke(
             rect.shrink(0.5),
-            7,
+            RADIUS_CONTROL,
             Stroke::new(1.5, pal.accent),
             StrokeKind::Inside,
         );
     }
     paint_glyph(
         p,
-        Rect::from_center_size(rect.center(), Vec2::splat(15.0)),
+        Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
         glyph,
         theme::mix(pal.weak, pal.text, hover),
     );
@@ -146,12 +147,8 @@ pub fn header(ui: &mut Ui, pal: &Palette, current: Sample, instant: bool) -> Hea
     let rect = ui.allocate_space(vec2(ui.available_width(), 28.0)).1;
     let cy = rect.center().y;
     let p = ui.painter();
-    paint_app_mark(
-        p,
-        Rect::from_center_size(pos2(rect.left() + 9.0, cy), Vec2::splat(18.0)),
-    );
     p.text(
-        pos2(rect.left() + 26.0, cy),
+        pos2(rect.left() + 2.0, cy),
         Align2::LEFT_CENTER,
         "划词试验台",
         theme::main_emphasis_font(theme::TEXT_TITLE),
@@ -170,16 +167,10 @@ pub fn header(ui: &mut Ui, pal: &Palette, current: Sample, instant: bool) -> Hea
         pos2(control.left() - 8.0, cy),
         Align2::RIGHT_CENTER,
         "示例",
-        FontId::proportional(11.5),
+        FontId::proportional(theme::TEXT_CAPTION),
         pal.weak,
     );
-    p.rect_filled(control, 8.0, pal.control_bg);
-    p.rect_stroke(
-        control,
-        8.0,
-        Stroke::new(0.5, pal.control_stroke),
-        StrokeKind::Inside,
-    );
+    widgets::track(p, control, pal);
     let mut chosen = None;
     let segment = |idx: usize| {
         Rect::from_min_size(
@@ -219,30 +210,14 @@ pub fn header(ui: &mut Ui, pal: &Palette, current: Sample, instant: bool) -> Hea
     )
     .clamp(-0.08, 2.08);
     let slot = segment(0).translate(vec2(value * 44.0, 0.0)).shrink(2.0);
-    p.rect_filled(
-        slot.translate(vec2(0.0, 0.8)),
-        6.0,
-        Color32::from_black_alpha(if pal.dark { 56 } else { 18 }),
-    );
-    let thumb = if pal.dark {
-        Color32::from_rgb(86, 92, 102)
-    } else {
-        Color32::WHITE
-    };
-    p.rect_filled(slot, 6.0, thumb);
-    p.rect_stroke(
-        slot,
-        6.0,
-        Stroke::new(0.5, pal.control_stroke),
-        StrokeKind::Inside,
-    );
+    widgets::capsule(p, slot, RADIUS_INNER, pal);
     for s in Sample::ALL {
         let seg = segment(s.index());
         p.text(
             seg.center(),
             Align2::CENTER_CENTER,
             s.label(),
-            theme::label_font(12.0),
+            theme::label_font(theme::TEXT_LABEL),
             theme::mix(
                 pal.weak,
                 pal.text,
@@ -252,7 +227,7 @@ pub fn header(ui: &mut Ui, pal: &Palette, current: Sample, instant: bool) -> Hea
         if ui.memory(|m| m.has_focus(Id::unique(("lens-sample", s.index())))) {
             p.rect_stroke(
                 seg.shrink(1.0),
-                7.0,
+                RADIUS_INNER,
                 Stroke::new(1.5, pal.accent),
                 StrokeKind::Inside,
             );
@@ -268,7 +243,7 @@ pub fn header(ui: &mut Ui, pal: &Palette, current: Sample, instant: bool) -> Hea
         instant,
     );
     if hover > 0.01 {
-        p.rect_filled(reset, 7, theme::fade(pal.control_bg, hover));
+        p.rect_filled(reset, RADIUS_CONTROL, theme::fade(pal.control_bg, hover));
     }
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -276,7 +251,7 @@ pub fn header(ui: &mut Ui, pal: &Palette, current: Sample, instant: bool) -> Hea
     if response.has_focus() {
         p.rect_stroke(
             reset.shrink(0.5),
-            7,
+            RADIUS_CONTROL,
             Stroke::new(1.5, pal.accent),
             StrokeKind::Inside,
         );
@@ -301,11 +276,17 @@ pub fn header(ui: &mut Ui, pal: &Palette, current: Sample, instant: bool) -> Hea
     );
     let spinning = !instant && (angle_turns - turns).abs() > 0.005;
     if spinning {
-        paint_rotated_restore(p, reset.center(), 5.1, -angle_turns * TAU, pal.accent);
+        paint_turned_glyph(
+            p,
+            Rect::from_center_size(reset.center(), Vec2::splat(16.0)),
+            Glyph::Restore,
+            -angle_turns * TAU,
+            pal.accent,
+        );
     } else {
         paint_glyph(
             p,
-            Rect::from_center_size(reset.center(), Vec2::splat(15.0)),
+            Rect::from_center_size(reset.center(), Vec2::splat(16.0)),
             Glyph::Restore,
             if hovered { pal.text } else { pal.weak },
         );
@@ -320,28 +301,8 @@ pub fn header(ui: &mut Ui, pal: &Palette, current: Sample, instant: bool) -> Hea
     }
 }
 
-fn paint_rotated_restore(p: &Painter, center: Pos2, radius: f32, angle: f32, color: Color32) {
-    let stroke = Stroke::new(1.55, color);
-    let start = -2.45 + angle;
-    let span = TAU * 0.77;
-    let arc: Vec<Pos2> = (0..=20)
-        .map(|i| {
-            let a = start + span * i as f32 / 20.0;
-            let (s, c) = a.sin_cos();
-            center + vec2(c * radius, s * radius)
-        })
-        .collect();
-    p.add(egui::Shape::line(arc, stroke));
-    let (s, c) = start.sin_cos();
-    let tip = center + vec2(c * radius, s * radius);
-    let dir = vec2(-s, c);
-    let inward = vec2(-c, -s);
-    p.line_segment([tip, tip + inward * 3.0 - dir * 0.6], stroke);
-    p.line_segment([tip, tip + dir * 2.8 + inward * 0.8], stroke);
-}
-
 /// Least height of the specimen card; it takes the room the window has to spare.
-pub const CARD_HEIGHT: f32 = 84.0;
+pub const CARD_HEIGHT: f32 = 80.0;
 
 /// The highlight behind selected text; quieter once the editor has lost focus.
 pub fn selection(pal: &Palette, focused: bool) -> Color32 {
@@ -350,13 +311,7 @@ pub fn selection(pal: &Palette, focused: bool) -> Color32 {
 }
 
 pub fn card(p: &Painter, rect: Rect, pal: &Palette) {
-    p.rect_filled(rect, 12, pal.glass_card);
-    p.rect_stroke(
-        rect,
-        12,
-        Stroke::new(0.75, pal.glass_stroke),
-        StrokeKind::Inside,
-    );
+    p.add(theme::surface(rect, RADIUS_CARD, pal.glass_card, 14.0, pal));
 }
 
 /// What the selection is: a small mark and one word, both in the accent.
@@ -373,7 +328,7 @@ pub fn kind_mark(p: &Painter, left: Pos2, kind: Kind, pal: &Palette, alpha: f32)
         left + vec2(20.0, 0.0),
         Align2::LEFT_CENTER,
         kind.badge_label(),
-        theme::label_font(11.5),
+        theme::label_font(theme::TEXT_CAPTION),
         ink,
     );
 }

@@ -216,7 +216,7 @@ fn swatches(ui: &mut Ui, editor: &mut Option<Draft>, settings: &Settings, pal: &
             let p = ui.painter();
             p.rect_filled(
                 rect,
-                6,
+                crate::theme::RADIUS_CONTROL,
                 if selected {
                     pal.hover_bg
                 } else {
@@ -225,7 +225,7 @@ fn swatches(ui: &mut Ui, editor: &mut Option<Draft>, settings: &Settings, pal: &
             );
             p.rect_stroke(
                 rect,
-                6,
+                crate::theme::RADIUS_CONTROL,
                 Stroke::new(
                     if selected || resp.has_focus() {
                         1.5
@@ -271,7 +271,7 @@ fn swatches(ui: &mut Ui, editor: &mut Option<Draft>, settings: &Settings, pal: &
                 pos2(chip.right() + 6.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 title,
-                crate::theme::label_font(12.5),
+                crate::theme::label_font(crate::theme::TEXT_LABEL),
                 pal.text,
             );
             resp.widget_info(|| {
@@ -512,7 +512,7 @@ fn sample(ui: &mut Ui, draft: &Draft, settings: &Settings, pal: &Palette) -> f32
     if ui.is_rect_visible(rect) {
         let p = ui.painter_at(rect);
         // Opaque on purpose: the contrast warning is computed against this very tone.
-        p.rect_filled(rect, 7, pal.group_bg);
+        p.rect_filled(rect, crate::theme::RADIUS_CONTROL, pal.group_bg);
         let width = (rect.width() - 10.0).clamp(24.0, 230.0);
         let bar = Rect::from_center_size(rect.center(), vec2(width, cfg.button_height));
         p.rect_filled(bar, cfg.corner_radius, colors.fill);
@@ -617,6 +617,7 @@ pub(super) fn show(
                                 .id_salt(("hex", draft.active))
                                 .desired_width(70.0)
                                 .font(egui::TextStyle::Monospace)
+                                .align(egui::Align2::LEFT_CENTER)
                                 .char_limit(24),
                         );
                         if edit.changed() {

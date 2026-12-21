@@ -10,11 +10,11 @@ use crate::extensions::{Extension, ScriptKind};
 use crate::icons::{paint_glyph, Glyph};
 use crate::login::{self, LoginStatus};
 use crate::model::{ActionId, ActionKey, ColorMode, HotkeyPreset, SearchEngine, Settings};
-use crate::theme::{fade, Palette};
+use crate::theme::{self, fade, Palette};
 use crate::widgets;
 use egui::{
-    Align, Align2, Color32, Context, CornerRadius, FontId, Layout, Margin, Rect, Response,
-    RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+    Align, Align2, Context, FontId, Layout, Margin, Rect, Response, RichText, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
 };
 use std::borrow::Cow;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -244,21 +244,33 @@ pub fn page(
 }
 
 fn card<R>(ui: &mut Ui, pal: &Palette, vpad: i8, body: impl FnOnce(&mut Ui) -> R) -> R {
-    egui::Frame::new()
-        .fill(pal.glass_card)
-        .stroke(Stroke::new(0.75, pal.glass_stroke))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(12, vpad))
+    let pane = ui.painter().add(egui::Shape::Noop);
+    let shown = egui::Frame::new()
+        .inner_margin(Margin::symmetric(14, vpad))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+            // A row starts as tall as its buttons, so its text is centred against them.
+            ui.spacing_mut().interact_size.y = 24.0;
             body(ui)
-        })
-        .inner
+        });
+    let glass = theme::surface(
+        shown.response.rect,
+        theme::RADIUS_CARD,
+        pal.glass_card,
+        14.0,
+        pal,
+    );
+    ui.painter().set(pane, glass);
+    shown.inner
 }
 
 fn minor(ui: &mut Ui, text: impl Into<String>, pal: &Palette) -> Response {
-    ui.label(RichText::new(text).size(11.0).color(pal.weak))
+    ui.label(
+        RichText::new(text)
+            .size(theme::TEXT_CAPTION)
+            .color(pal.weak),
+    )
 }
 fn label(ui: &mut Ui, text: &str, pal: &Palette) -> Response {
     ui.label(
@@ -267,83 +279,47 @@ fn label(ui: &mut Ui, text: &str, pal: &Palette) -> Response {
             .color(pal.text),
     )
 }
-fn rule(ui: &mut Ui, pal: &Palette) {
-    ui.add_space(2.0);
+/// A hairline midway between two rows. Tight cards pass a smaller breath.
+fn rule_with(ui: &mut Ui, breath: f32, pal: &Palette) {
+    ui.add_space((breath - ui.spacing().item_spacing.y).max(0.0));
     let y = ui.cursor().top();
     ui.painter()
         .hline(ui.max_rect().x_range(), y, Stroke::new(0.5, pal.separator));
-    ui.add_space(3.0);
+    ui.add_space(breath);
+}
+fn rule(ui: &mut Ui, pal: &Palette) {
+    rule_with(ui, 6.0, pal);
 }
 
+/// A one-sign stepper button, spoken by its full name.
 fn small_button(
     ui: &mut Ui,
-    text: &str,
+    sign: &str,
     name: &str,
     enabled: bool,
     hint: &str,
     pal: &Palette,
 ) -> bool {
-    let ink = if enabled { pal.text } else { pal.weak };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), crate::theme::label_font(12.0), ink);
-    let size = Vec2::new((galley.size().x + 16.0).max(24.0), 24.0);
-    let (rect, resp) = ui.allocate_exact_size(
-        size,
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
-    if enabled {
-        ui.painter().rect_filled(rect, 7, pal.control_bg);
-        ui.painter().rect_stroke(
-            rect,
-            7,
-            Stroke::new(0.5, pal.control_stroke),
-            egui::StrokeKind::Inside,
-        );
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            ui.painter()
-                .rect_filled(rect, 7, crate::theme::mix(pal.control_bg, pal.text, 0.05));
-        }
-    }
-    if resp.has_focus() {
-        ui.painter().rect_stroke(
-            rect,
-            7,
-            Stroke::new(1.5, pal.accent),
-            egui::StrokeKind::Inside,
-        );
-    }
-    ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, ink);
-    let resp = resp.on_hover_text(name);
-    if enabled {
-        resp.clicked()
-    } else {
-        resp.on_disabled_hover_text(hint);
-        false
-    }
+    ui.add_enabled_ui(enabled, |ui| {
+        widgets::named_button(ui, sign, name, 8.0, false, pal)
+    })
+    .inner
+    .on_hover_text(name)
+    .on_disabled_hover_text(hint)
+    .clicked()
 }
 
 /// A glyph control with no chip: the reorder pair reads as a stepper and the
 /// disabled direction still occupies the same slot, so the pair never shifts.
 fn bare_button(
     ui: &mut Ui,
-    glyph: &str,
+    glyph: Glyph,
     name: &str,
     enabled: bool,
     hint: &str,
     pal: &Palette,
 ) -> bool {
     let ink = if enabled { pal.text } else { pal.weak };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(glyph.to_owned(), crate::theme::label_font(13.0), ink);
     let (rect, resp) = ui.allocate_exact_size(
         egui::vec2(24.0, 24.0),
         if enabled {
@@ -355,18 +331,19 @@ fn bare_button(
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        ui.painter().rect_filled(rect, 6, pal.hover_bg);
+        ui.painter()
+            .rect_filled(rect, theme::RADIUS_CONTROL, pal.hover_bg);
     }
     if resp.has_focus() {
         ui.painter().rect_stroke(
             rect,
-            6,
+            theme::RADIUS_CONTROL,
             Stroke::new(1.5, pal.accent),
             egui::StrokeKind::Inside,
         );
     }
-    ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, ink);
+    let mark = Rect::from_center_size(rect.center(), Vec2::splat(14.0));
+    paint_glyph(ui.painter(), mark, glyph, ink);
     let resp = resp.on_hover_text(name);
     if enabled {
         resp.clicked()
@@ -407,6 +384,7 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
     let enabled = settings.actions.iter().filter(|a| a.enabled).count();
     // One stationary inspector for the selected command; keep both buttons in
     // place when its name or rank changes so repeated moves never miss.
+    ui.spacing_mut().interact_size.y = 24.0;
     ui.horizontal(|ui| {
         minor(
             ui,
@@ -419,7 +397,7 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if bare_button(
                 ui,
-                "↓",
+                Glyph::Down,
                 "下移选中的命令",
                 selected.is_some_and(|i| i + 1 < n),
                 "已是最后一项",
@@ -429,7 +407,7 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
             }
             if bare_button(
                 ui,
-                "↑",
+                Glyph::Up,
                 "上移选中的命令",
                 selected.is_some_and(|i| i > 0),
                 "已是第一项",
@@ -453,7 +431,7 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
     card(ui, pal, 7, |ui| {
         for (i, action) in settings.actions.iter_mut().enumerate() {
             if i != 0 {
-                rule(ui, pal);
+                rule_with(ui, 5.0, pal);
             }
             let key = row_id(action.id);
             ui.push_id(action.id.english(), |ui| {
@@ -522,10 +500,10 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
                         });
                         let painter = ui.painter();
                         if is_dragged_source {
-                            painter.rect_filled(rect, 7, pal.glass_group);
+                            painter.rect_filled(rect, theme::RADIUS_CONTROL, pal.glass_group);
                             painter.rect_stroke(
                                 rect,
-                                6,
+                                theme::RADIUS_CONTROL,
                                 Stroke::new(1.0, fade(pal.accent, 0.45)),
                                 StrokeKind::Inside,
                             );
@@ -545,11 +523,19 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
                             let hover = wash("hover", resp.hovered() && !chosen);
                             let pick = wash("chosen", chosen);
                             if hover > 0.0 {
-                                painter.rect_filled(rect, 7, fade(pal.text, 0.07 * hover));
+                                painter.rect_filled(
+                                    rect,
+                                    theme::RADIUS_CONTROL,
+                                    fade(pal.text, 0.07 * hover),
+                                );
                             }
                             if pick > 0.0 {
                                 let strength = if pal.dark { 0.16 } else { 0.10 };
-                                painter.rect_filled(rect, 7, fade(pal.accent, strength * pick));
+                                painter.rect_filled(
+                                    rect,
+                                    theme::RADIUS_CONTROL,
+                                    fade(pal.accent, strength * pick),
+                                );
                             }
                         }
                         if let Some((flash_id, at)) = prefs.dropped_flash {
@@ -557,7 +543,11 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
                                 let age = (now - at) as f32;
                                 if !instant && age < 0.28 {
                                     let alpha = 1.0 - anim::cubic_out(age / 0.28);
-                                    painter.rect_filled(rect, 6, fade(pal.accent, alpha * 0.24));
+                                    painter.rect_filled(
+                                        rect,
+                                        theme::RADIUS_CONTROL,
+                                        fade(pal.accent, alpha * 0.24),
+                                    );
                                     ui.ctx().request_repaint();
                                 } else {
                                     prefs.dropped_flash = None;
@@ -567,7 +557,7 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
                         if resp.has_focus() {
                             painter.rect_stroke(
                                 rect,
-                                6,
+                                theme::RADIUS_CONTROL,
                                 Stroke::new(1.2, pal.accent),
                                 StrokeKind::Inside,
                             );
@@ -587,7 +577,7 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
                         );
                         let mark = Rect::from_center_size(
                             rect.left_center() + egui::vec2(32.0, 0.0),
-                            Vec2::splat(15.0),
+                            Vec2::splat(16.0),
                         );
                         paint_glyph(
                             painter,
@@ -599,7 +589,7 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
                             rect.left_center() + egui::vec2(48.0, 0.0),
                             Align2::LEFT_CENTER,
                             action.id.title(),
-                            crate::theme::label_font(13.0),
+                            theme::label_font(theme::TEXT_LABEL),
                             fade(pal.text, dim),
                         );
                         if prefs.dragging_action.is_none() {
@@ -696,14 +686,16 @@ fn extension_list(
             ui,
             215.0,
             |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("拖入 .popclipext / .popclipextz")
-                            .size(11.0)
-                            .color(pal.weak),
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("拖入 .popclipext / .popclipextz")
+                                .size(theme::TEXT_CAPTION)
+                                .color(pal.weak),
+                        )
+                        .truncate(),
                     )
-                    .truncate(),
-                );
+                });
             },
             |ui| {
                 add = widgets::button(ui, "添加扩展…", false, pal).clicked();
@@ -729,7 +721,7 @@ fn extension_list(
                     |ui| {
                         ui.horizontal(|ui| {
                             let (rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                             paint_glyph(
                                 ui.painter(),
                                 rect,
@@ -739,7 +731,7 @@ fn extension_list(
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&ext.name)
-                                        .font(crate::theme::label_font(13.0))
+                                        .font(theme::label_font(theme::TEXT_LABEL))
                                         .color(pal.text),
                                 )
                                 .truncate(),
@@ -788,7 +780,7 @@ fn toggle(
         36.0,
         |ui| {
             // The caption belongs to its own title, not to the next row's.
-            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.spacing_mut().item_spacing.y = 3.0;
             label(ui, title, pal);
             if !description.is_empty() {
                 minor(ui, description, pal);
@@ -804,30 +796,6 @@ fn toggle(
     changed
 }
 
-/// Two-up layouts cannot right-align a switch: the neighbour's label sits
-/// closer to it than its own. Put the switch directly after its label instead.
-fn toggle_inline(
-    ui: &mut Ui,
-    title: &str,
-    description: &str,
-    value: &mut bool,
-    available: bool,
-    pal: &Palette,
-) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        label(ui, title, pal);
-        let resp = ui
-            .add_enabled_ui(available, |ui| widgets::switch(ui, value, title, pal))
-            .inner;
-        changed = resp.on_disabled_hover_text(description).changed();
-    });
-    if !description.is_empty() {
-        minor(ui, description, pal);
-    }
-    changed
-}
-
 fn trigger(
     ui: &mut Ui,
     settings: &mut Settings,
@@ -840,30 +808,33 @@ fn trigger(
     card(ui, pal, 8, |ui| {
         row(
             ui,
-            185.0,
+            188.0,
             |ui| {
-                ui.horizontal(|ui| {
-                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                    let dot_color = if authorized {
-                        pal.accent
-                    } else {
-                        Color32::from_rgb(225, 162, 54)
-                    };
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 3.8, dot_color);
-                    label(ui, "辅助功能权限", pal);
-                });
-                minor(
-                    ui,
-                    if authorized {
-                        "已授权 · 支持跨 App 选区"
-                    } else if adhoc {
-                        "未授权 · 临时签名更新后需移除旧条目再重加"
-                    } else {
-                        "未授权 · 仍可使用 ⌘C 或快捷键触发"
-                    },
-                    pal,
+                ui.spacing_mut().item_spacing.y = 3.0;
+                label(ui, "辅助功能权限", pal);
+                let (light, state) = if authorized {
+                    (pal.accent, "已授权 · 支持跨 App 选区")
+                } else if adhoc {
+                    (pal.warn, "未授权 · 临时签名更新后需移除旧条目再重加")
+                } else {
+                    (pal.warn, "未授权 · 仍可使用 ⌘C 或快捷键触发")
+                };
+                // The light belongs to the state, so the title starts where every title does.
+                let font = FontId::proportional(theme::TEXT_CAPTION);
+                let line = ui.fonts_mut(|f| f.row_height(&font));
+                let galley = ui.painter().layout(
+                    state.to_owned(),
+                    font,
+                    pal.weak,
+                    (ui.available_width() - 11.0).max(1.0),
                 );
+                let (rect, resp) =
+                    ui.allocate_exact_size(galley.size() + egui::vec2(11.0, 0.0), Sense::hover());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, state));
+                ui.painter()
+                    .circle_filled(rect.min + egui::vec2(3.0, line / 2.0), 3.0, light);
+                ui.painter()
+                    .galley(rect.min + egui::vec2(11.0, 0.0), galley, pal.weak);
             },
             |ui| {
                 if widgets::button(ui, "系统设置…", false, pal).clicked() {
@@ -880,7 +851,7 @@ fn trigger(
             },
         );
     });
-    ui.add_space(8.0);
+    ui.add_space(12.0);
     card(ui, pal, 8, |ui| {
         changed |= toggle(
             ui,
@@ -948,23 +919,37 @@ fn trigger(
             pal,
         );
     });
-    ui.add_space(8.0);
+    ui.add_space(12.0);
     card(ui, pal, 8, |ui| {
-        label(ui, "默认搜索引擎", pal);
-        let mut engine_idx = SearchEngine::ALL
-            .iter()
-            .position(|e| *e == settings.search_engine)
-            .unwrap_or(0);
-        if widgets::segmented(
-            ui,
-            "search-engine",
-            &mut engine_idx,
-            &SearchEngine::ALL.map(SearchEngine::label),
-            pal,
-        ) {
-            settings.search_engine = SearchEngine::ALL[engine_idx];
-            changed = true;
-        }
+        ui.spacing_mut().interact_size.y = 26.0;
+        // Zoomed in, the choices need the whole width, so the title moves above them.
+        let beside = ui.available_width() >= 390.0;
+        let layout = if beside {
+            Layout::left_to_right(Align::Center)
+        } else {
+            Layout::top_down(Align::Min)
+        };
+        let height = if beside { 26.0 } else { 0.0 };
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), height), layout, |ui| {
+            label(ui, "默认搜索引擎", pal);
+            if beside {
+                ui.add_space(8.0);
+            }
+            let mut engine_idx = SearchEngine::ALL
+                .iter()
+                .position(|e| *e == settings.search_engine)
+                .unwrap_or(0);
+            if widgets::segmented(
+                ui,
+                "search-engine",
+                &mut engine_idx,
+                &SearchEngine::ALL.map(SearchEngine::label),
+                pal,
+            ) {
+                settings.search_engine = SearchEngine::ALL[engine_idx];
+                changed = true;
+            }
+        });
         if settings.search_engine == SearchEngine::Custom {
             ui.horizontal(|ui| {
                 let tpl_label = minor(ui, "模板", pal);
@@ -973,6 +958,7 @@ fn trigger(
                         egui::TextEdit::singleline(&mut settings.custom_search_url)
                             .desired_width((ui.available_width() - 40.0).max(120.0))
                             .hint_text("https://kagi.com/search?q={q}")
+                            .align(Align2::LEFT_CENTER)
                             .char_limit(240),
                     )
                     .labelled_by(tpl_label.id);
@@ -1035,6 +1021,7 @@ fn percent_control(
                 .add(
                     egui::TextEdit::singleline(&mut text)
                         .desired_width(40.0)
+                        .align(Align2::LEFT_CENTER)
                         .char_limit(5),
                 )
                 .labelled_by(name.id);
@@ -1201,10 +1188,10 @@ fn preview_well(ui: &mut Ui, settings: &Settings, extensions: &[Extension], pal:
         return;
     }
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 8, pal.glass_group);
+    painter.rect_filled(rect, theme::RADIUS_CONTROL, pal.glass_group);
     painter.rect_stroke(
         rect,
-        8,
+        theme::RADIUS_CONTROL,
         Stroke::new(0.5, pal.control_stroke),
         StrokeKind::Inside,
     );
@@ -1235,7 +1222,7 @@ fn preview_well(ui: &mut Ui, settings: &Settings, extensions: &[Extension], pal:
             rect.center(),
             Align2::CENTER_CENTER,
             "尚未启用任何操作",
-            FontId::proportional(12.0),
+            FontId::proportional(theme::TEXT_LABEL),
             pal.weak,
         );
         return;
@@ -1251,7 +1238,7 @@ fn preview_well(ui: &mut Ui, settings: &Settings, extensions: &[Extension], pal:
         sample,
         Align2::CENTER_CENTER,
         "示例选区",
-        FontId::proportional(10.5),
+        FontId::proportional(theme::TEXT_CAPTION),
         pal.weak,
     );
     bar::paint_preview_interactive(
@@ -1318,10 +1305,10 @@ fn software(
                 login::status()
             }
         });
-        ui.columns(2, |cols| {
+        {
             let mut auto = !preview && settings.auto_update;
-            if toggle_inline(
-                &mut cols[0],
+            if toggle(
+                ui,
                 "自动检查更新",
                 if preview {
                     "预览版不检查更新"
@@ -1335,6 +1322,7 @@ fn software(
                 settings.auto_update = auto;
                 changed = true;
             }
+            rule(ui, pal);
             let mut login_on = !matches!(status, LoginStatus::Disabled);
             let login_desc = if preview {
                 "预览版不修改登录项"
@@ -1343,14 +1331,7 @@ fn software(
             } else {
                 "使用系统原生登录项启动"
             };
-            if toggle_inline(
-                &mut cols[1],
-                "登录时启动",
-                login_desc,
-                &mut login_on,
-                !preview,
-                pal,
-            ) {
+            if toggle(ui, "登录时启动", login_desc, &mut login_on, !preview, pal) {
                 match login::set_enabled(login_on) {
                     Ok(next_status) => {
                         prefs.login_status = Some(next_status);
@@ -1359,7 +1340,7 @@ fn software(
                     Err(error) => prefs.login_note = Some(error),
                 }
             }
-        });
+        }
         if status == LoginStatus::RequiresApproval {
             ui.horizontal(|ui| {
                 minor(ui, "需要在系统登录项设置中确认允许 PopBar", pal);
@@ -1404,15 +1385,12 @@ fn software(
                 ui,
                 120.0,
                 |ui| {
-                    minor(
-                        ui,
-                        if restored {
-                            "已恢复默认设置"
-                        } else {
-                            "重置 PopBar 偏好，不移除扩展"
-                        },
-                        pal,
-                    );
+                    let text = if restored {
+                        "已恢复默认设置"
+                    } else {
+                        "重置 PopBar 偏好，不移除扩展"
+                    };
+                    ui.horizontal(|ui| minor(ui, text, pal));
                 },
                 |ui| {
                     if widgets::button(ui, "恢复默认设置", false, pal).clicked() {
@@ -1443,6 +1421,42 @@ mod tests {
 
     // Check laid-out glyphs, not just the string: a truncated egui galley
     // retains its original text even after it replaces glyphs with an ellipsis.
+    #[test]
+    fn trigger_page_keeps_words_apart_when_zoomed_in() {
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        // The page is 280 pt wide at 150% zoom in the smallest window.
+        for width in [280.0, 360.0, 440.0, 520.0] {
+            let mut settings = Settings::fresh();
+            let mut output = Default::default();
+            for _ in 0..2 {
+                output = ctx.run_ui(Default::default(), |ui| {
+                    let pal = theme::main_palette(ui.ctx());
+                    ui.set_max_width(width);
+                    trigger(ui, &mut settings, false, true, &pal);
+                });
+                output.textures_delta.clear();
+            }
+            let texts: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((
+                        t.galley.text().to_owned(),
+                        t.galley.rect.translate(t.pos.to_vec2()).shrink(0.5),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            assert!(texts.iter().any(|t| t.0 == "DuckDuckGo"));
+            for (i, a) in texts.iter().enumerate() {
+                for b in &texts[i + 1..] {
+                    assert!(!a.1.intersects(b.1), "{width}: {a:?} over {b:?}");
+                }
+            }
+        }
+    }
+
     fn text_rects(output: &egui::FullOutput, name: &str) -> Vec<Rect> {
         output
             .shapes
@@ -1653,14 +1667,21 @@ mod tests {
                 (changed, output)
             };
             let (_, output) = draw(&mut settings, vec![]);
-            let up = text_rects(&output, "↑");
-            let down = text_rects(&output, "↓");
-            assert_eq!((up.len(), down.len()), (1, 1));
+            // The header is painted first, so its arrows are the first two 14 pt marks.
+            let mut arrows: Vec<_> = output
+                .shapes
+                .iter()
+                .map(|shape| shape.shape.visual_bounding_rect())
+                .filter(|r| (r.width() - 14.0).abs() < 0.1 && (r.height() - 14.0).abs() < 0.1)
+                .collect();
+            arrows.truncate(2);
+            arrows.sort_by(|a, b| a.left().total_cmp(&b.left()));
+            assert_eq!(arrows.len(), 2);
             assert!(
                 text_rects(&output, "上移").is_empty() && text_rects(&output, "下移").is_empty(),
                 "the reorder controls are icon-only; the words live in their accessible names"
             );
-            let (up, down) = (up[0].center(), down[0].center());
+            let (up, down) = (arrows[0].center(), arrows[1].center());
             assert!(up.x < down.x && (up.y - down.y).abs() < 1.0);
             let mut last_bottom = up.y;
             for id in ActionId::ALL {

@@ -612,7 +612,7 @@ static PBPopupView *PBMakeBar(PBPopupPanel *panel, NSSize size, const PBStyle *s
     }
 
     CALayer *specular = [CALayer layer];
-    specular.backgroundColor = [NSColor colorWithWhite:1.0 alpha:(style->material_mode == 1 ? 0.14 : 0.42)].CGColor;
+    specular.backgroundColor = [NSColor colorWithWhite:1.0 alpha:(style->material_mode == 1 ? 0.22 : 0.42)].CGColor;
     specular.zPosition = 1;
     [bar.layer addSublayer:specular];
     bar.specularLayer = specular;

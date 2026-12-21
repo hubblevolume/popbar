@@ -729,8 +729,8 @@ pub fn selection_rects(
                 Pos2::new(x0, y0),
                 Pos2::new(x1.max(x0 + 1.0), y1),
             ));
-        } else if start <= row_start && end > row_end && placed.ends_with_newline {
-            // Selection covers the line break itself.
+        } else if start <= row_end && end > row_end && placed.ends_with_newline {
+            // Only the line break of this row is selected.
             let x = galley_pos.x + placed.pos.x + placed.row.size.x;
             let y0 = galley_pos.y + placed.pos.y;
             let y1 = y0 + placed.row.size.y;
@@ -747,6 +747,26 @@ pub fn selection_rects(
 #[cfg(test)]
 mod tests {
     use super::{HotkeyPreset, SearchEngine, Settings};
+
+    #[test]
+    fn every_selected_range_is_visible_even_a_lone_line_break() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |_| {})
+            .textures_delta
+            .clear();
+        let galley = ctx.fonts_mut(|f| {
+            let font = egui::FontId::proportional(20.0);
+            f.layout_no_wrap("ab\n\ncd".into(), font, egui::Color32::WHITE)
+        });
+        for start in 0..6 {
+            for end in start + 1..=6 {
+                let rects = super::selection_rects(&galley, egui::Pos2::ZERO, start, end);
+                assert!(!rects.is_empty(), "{start}..{end}");
+                assert!(rects.iter().all(|r| r.is_positive()), "{start}..{end}");
+            }
+        }
+        assert!(super::selection_rects(&galley, egui::Pos2::ZERO, 2, 2).is_empty());
+    }
 
     #[test]
     fn older_settings_keep_copy_mode_without_opting_in_to_accessibility() {

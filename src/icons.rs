@@ -18,6 +18,8 @@ pub enum Glyph {
     Restore,
     Settings,
     Back,
+    Up,
+    Down,
 }
 
 impl From<ActionId> for Glyph {
@@ -61,6 +63,8 @@ impl Glyph {
             Self::Restore => c"arrow.counterclockwise",
             Self::Settings => c"gearshape",
             Self::Back => c"chevron.left",
+            Self::Up => c"chevron.up",
+            Self::Down => c"chevron.down",
         }
     }
 }
@@ -112,6 +116,25 @@ fn paint_texture(painter: &Painter, texture: &egui::TextureHandle, rect: Rect, c
         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
         color,
     );
+}
+
+/// The same mark turned about its centre, for the restore button's spin.
+pub fn paint_turned_glyph(
+    painter: &Painter,
+    rect: Rect,
+    glyph: Glyph,
+    radians: f32,
+    color: Color32,
+) {
+    let ctx = painter.ctx();
+    let (rect, pixels) = pixel_aligned_square(rect, ctx.pixels_per_point());
+    if let Some(texture) = glyph_texture(ctx, glyph, rect.width(), pixels) {
+        let mut mesh = egui::Mesh::with_texture(texture.id());
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        mesh.add_rect_with_uv(rect, uv, color);
+        mesh.rotate(egui::emath::Rot2::from_angle(radians), rect.center());
+        painter.add(mesh);
+    }
 }
 
 /// Where a glyph resting in `rest` is painted while it travels through `now`. Resting
@@ -186,23 +209,12 @@ pub fn paint_glyph(painter: &Painter, rect: Rect, glyph: Glyph, color: Color32) 
             seg((0.5, 0.14), (0.5, 0.86));
             seg((0.14, 0.5), (0.86, 0.5));
         }
-        Glyph::Restore => {
-            let arc = (0..=20)
-                .map(|i| {
-                    let a = -2.45 + std::f32::consts::TAU * 0.77 * i as f32 / 20.0;
-                    let (sin, cos) = a.sin_cos();
-                    p(0.5 + 0.31 * cos, 0.5 + 0.31 * sin)
-                })
-                .collect();
-            painter.add(egui::Shape::line(arc, stroke));
-            seg((0.25, 0.19), (0.25, 0.36));
-            seg((0.25, 0.36), (0.42, 0.36));
-        }
-        // The nine built-in actions have already received their outline masks.
+        // Everything else has artwork of its own.
         _ => {}
     }
 }
 
+/// The marks the native bar may ask for by symbol name.
 const ACTION_GLYPHS: [Glyph; 9] = [
     Glyph::Search,
     Glyph::Link,
@@ -215,149 +227,163 @@ const ACTION_GLYPHS: [Glyph; 9] = [
     Glyph::Spelling,
 ];
 
+/// One stroke of the shared round pen, in a 24-unit frame.
 #[derive(Clone, Copy)]
 enum Ink {
-    Line(&'static [Point]),
+    /// An open path with every inner corner rounded to this radius.
+    Path(&'static [Point], f32),
+    /// The same, closed.
+    Loop(&'static [Point], f32),
     Ring(Point, f32),
+    /// Centre, radius, middle angle and half the sweep, in radians (y points down).
+    Arc(Point, f32, f32, f32),
 }
 
 impl Glyph {
+    /// Every mark is drawn with the same pen inside the same 3.5–20.5 live area, so
+    /// commands and window controls carry equal weight. Corners are true arcs.
     fn artwork(self) -> Option<&'static [Ink]> {
-        use Ink::{Line, Ring};
+        use Ink::{Arc, Loop, Path, Ring};
         Some(match self {
-            Self::Search => &[Ring((10.2, 10.2), 5.9), Line(&[(14.5, 14.5), (19.6, 19.6)])],
+            Self::Search => &[
+                Ring((10.5, 10.5), 6.6),
+                Path(&[(15.4, 15.4), (20.2, 20.2)], 0.0),
+            ],
             Self::Link => &[
-                Line(&[
-                    (10.2, 8.2),
-                    (12.5, 5.9),
-                    (14.4, 4.9),
-                    (16.5, 4.9),
-                    (18.1, 5.9),
-                    (19.1, 7.5),
-                    (19.1, 9.6),
-                    (18.1, 11.5),
-                    (15.8, 13.8),
-                ]),
-                Line(&[
-                    (8.2, 10.2),
-                    (5.9, 12.5),
-                    (4.9, 14.4),
-                    (4.9, 16.5),
-                    (5.9, 18.1),
-                    (7.5, 19.1),
-                    (9.6, 19.1),
-                    (11.5, 18.1),
-                    (13.8, 15.8),
-                ]),
-                Line(&[(9.7, 14.3), (14.3, 9.7)]),
+                Path(
+                    &[(11.15, 8.04), (16.1, 3.09), (20.91, 7.9), (15.96, 12.85)],
+                    3.35,
+                ),
+                Path(
+                    &[(12.85, 15.96), (7.9, 20.91), (3.09, 16.1), (8.04, 11.15)],
+                    3.35,
+                ),
+                Path(&[(9.6, 14.4), (14.4, 9.6)], 0.0),
             ],
             Self::Scissors => &[
-                Ring((6.4, 17.7), 2.7),
-                Ring((17.6, 17.7), 2.7),
-                Line(&[(8.4, 15.9), (19.8, 4.5)]),
-                Line(&[(15.6, 15.9), (4.2, 4.5)]),
+                Ring((6.4, 17.5), 2.8),
+                Ring((17.6, 17.5), 2.8),
+                Path(&[(8.2, 15.35), (18.7, 3.9)], 0.0),
+                Path(&[(15.8, 15.35), (5.3, 3.9)], 0.0),
             ],
             Self::Copy => &[
-                // Stop the rear sheet where it passes behind the front sheet.
-                Line(&[
-                    (8.5, 6.5),
-                    (8.5, 4.8),
-                    (9.5, 3.8),
-                    (18.3, 3.8),
-                    (19.3, 4.8),
-                    (19.3, 15.5),
-                    (18.3, 16.5),
-                    (16.0, 16.5),
-                ]),
-                Line(&[
-                    (5.7, 7.6),
-                    (14.7, 7.6),
-                    (15.7, 8.6),
-                    (15.7, 19.2),
-                    (14.7, 20.2),
-                    (5.7, 20.2),
-                    (4.7, 19.2),
-                    (4.7, 8.6),
-                    (5.7, 7.6),
-                ]),
+                // The rear sheet stops short of the front one instead of touching it.
+                Path(
+                    &[
+                        (8.5, 5.6),
+                        (8.5, 3.7),
+                        (19.9, 3.7),
+                        (19.9, 16.0),
+                        (18.0, 16.0),
+                    ],
+                    2.6,
+                ),
+                Loop(&[(4.1, 8.1), (15.3, 8.1), (15.3, 20.3), (4.1, 20.3)], 2.6),
             ],
             Self::Paste => &[
                 // A single clipboard with an unmistakable top clip, not a second sheet.
-                Line(&[
-                    (8.3, 6.3),
-                    (6.2, 6.3),
-                    (5.1, 7.4),
-                    (5.1, 19.2),
-                    (6.2, 20.3),
-                    (17.8, 20.3),
-                    (18.9, 19.2),
-                    (18.9, 7.4),
-                    (17.8, 6.3),
-                    (15.7, 6.3),
-                ]),
-                Line(&[
-                    (8.3, 7.2),
-                    (8.3, 5.0),
-                    (9.4, 3.9),
-                    (14.6, 3.9),
-                    (15.7, 5.0),
-                    (15.7, 7.2),
-                    (8.3, 7.2),
-                ]),
-                Line(&[(8.8, 12.0), (15.2, 12.0)]),
-                Line(&[(8.8, 15.8), (13.2, 15.8)]),
+                Path(
+                    &[
+                        (8.4, 5.5),
+                        (4.9, 5.5),
+                        (4.9, 20.4),
+                        (19.1, 20.4),
+                        (19.1, 5.5),
+                        (15.6, 5.5),
+                    ],
+                    2.6,
+                ),
+                Loop(&[(8.4, 3.5), (15.6, 3.5), (15.6, 7.5), (8.4, 7.5)], 1.5),
+                Path(&[(8.7, 12.2), (15.3, 12.2)], 0.0),
+                Path(&[(8.7, 16.0), (12.9, 16.0)], 0.0),
             ],
-            Self::Folder => &[Line(&[
-                (4.5, 5.2),
-                (9.5, 5.2),
-                (11.8, 7.6),
-                (19.4, 7.6),
-                (20.7, 8.9),
-                (20.7, 17.5),
-                (19.5, 18.7),
-                (4.5, 18.7),
-                (3.3, 17.5),
-                (3.3, 6.4),
-                (4.5, 5.2),
-            ])],
-            Self::Book => &[Line(&[
-                (12.0, 6.4),
-                (9.0, 5.0),
-                (5.0, 5.0),
-                (3.5, 5.6),
-                (3.5, 17.6),
-                (5.2, 17.1),
-                (9.0, 17.1),
-                (12.0, 18.7),
-                (15.0, 17.1),
-                (18.8, 17.1),
-                (20.5, 17.6),
-                (20.5, 5.6),
-                (19.0, 5.0),
-                (15.0, 5.0),
-                (12.0, 6.4),
-                (12.0, 18.7),
-            ])],
+            Self::Folder => &[Loop(
+                &[
+                    (3.8, 5.2),
+                    (9.4, 5.2),
+                    (11.8, 7.7),
+                    (20.2, 7.7),
+                    (20.2, 18.7),
+                    (3.8, 18.7),
+                ],
+                2.2,
+            )],
+            Self::Book => &[
+                Path(
+                    &[
+                        (12.0, 19.0),
+                        (9.4, 17.3),
+                        (3.8, 17.3),
+                        (3.8, 5.0),
+                        (9.4, 5.0),
+                        (12.0, 6.7),
+                        (14.6, 5.0),
+                        (20.2, 5.0),
+                        (20.2, 17.3),
+                        (14.6, 17.3),
+                        (12.0, 19.0),
+                    ],
+                    1.6,
+                ),
+                Path(&[(12.0, 6.9), (12.0, 19.0)], 0.0),
+            ],
             Self::Mail => &[
-                Line(&[
-                    (5.0, 5.8),
-                    (19.0, 5.8),
-                    (20.5, 7.3),
-                    (20.5, 16.7),
-                    (19.0, 18.2),
-                    (5.0, 18.2),
-                    (3.5, 16.7),
-                    (3.5, 7.3),
-                    (5.0, 5.8),
-                ]),
-                Line(&[(4.0, 7.0), (12.0, 12.8), (20.0, 7.0)]),
+                Loop(&[(3.8, 5.6), (20.2, 5.6), (20.2, 18.4), (3.8, 18.4)], 2.6),
+                Path(&[(4.7, 7.7), (12.0, 13.2), (19.3, 7.7)], 1.6),
             ],
             Self::Spelling => &[
-                Line(&[(4.0, 15.6), (8.6, 4.7), (13.3, 15.6)]),
-                Line(&[(5.6, 12.0), (11.4, 12.0)]),
-                Line(&[(12.7, 17.4), (15.3, 20.0), (20.5, 14.1)]),
+                Path(&[(3.8, 15.4), (8.2, 4.5), (12.6, 15.4)], 0.7),
+                Path(&[(5.4, 11.7), (11.0, 11.7)], 0.0),
+                Path(&[(13.9, 17.5), (16.3, 19.9), (20.6, 14.3)], 0.5),
             ],
-            _ => return None,
+            Self::Restore => &[
+                Arc((12.3, 12.5), 7.5, -0.137, 2.5),
+                Path(&[(5.1, 4.6), (5.1, 9.1), (9.6, 9.1)], 0.5),
+            ],
+            Self::Settings => &[
+                Ring((12.0, 12.0), 2.9),
+                Loop(
+                    &[
+                        (9.76, 5.47),
+                        (10.19, 3.08),
+                        (13.81, 3.08),
+                        (14.24, 5.47),
+                        (15.03, 5.8),
+                        (17.03, 4.42),
+                        (19.58, 6.97),
+                        (18.2, 8.97),
+                        (18.53, 9.76),
+                        (20.92, 10.19),
+                        (20.92, 13.81),
+                        (18.53, 14.24),
+                        (18.2, 15.03),
+                        (19.58, 17.03),
+                        (17.03, 19.58),
+                        (15.03, 18.2),
+                        (14.24, 18.53),
+                        (13.81, 20.92),
+                        (10.19, 20.92),
+                        (9.76, 18.53),
+                        (8.97, 18.2),
+                        (6.97, 19.58),
+                        (4.42, 17.03),
+                        (5.8, 15.03),
+                        (5.47, 14.24),
+                        (3.08, 13.81),
+                        (3.08, 10.19),
+                        (5.47, 9.76),
+                        (5.8, 8.97),
+                        (4.42, 6.97),
+                        (6.97, 4.42),
+                        (8.97, 5.8),
+                    ],
+                    1.3,
+                ),
+            ],
+            Self::Back => &[Path(&[(14.8, 5.2), (8.0, 12.0), (14.8, 18.8)], 0.8)],
+            Self::Up => &[Path(&[(5.6, 15.2), (12.0, 8.8), (18.4, 15.2)], 0.8)],
+            Self::Down => &[Path(&[(5.6, 8.8), (12.0, 15.2), (18.4, 8.8)], 0.8)],
+            Self::Puzzle | Self::Translate => return None,
         })
     }
 }
@@ -367,10 +393,23 @@ fn stroke_distance(paths: &[Ink], point: Point) -> f32 {
     let mut distance_sq = f32::INFINITY;
     for path in paths {
         match path {
-            Ink::Line(vertices) => {
-                for pair in vertices.windows(2) {
-                    distance_sq = distance_sq.min(segment_distance_sq(point, pair[0], pair[1]));
-                }
+            Ink::Path(points, radius) => {
+                distance_sq = distance_sq.min(path_distance_sq(point, points, *radius, false));
+            }
+            Ink::Loop(points, radius) => {
+                distance_sq = distance_sq.min(path_distance_sq(point, points, *radius, true));
+            }
+            Ink::Arc((x, y), radius, middle, half) => {
+                let (dx, dy) = (point.0 - x, point.1 - y);
+                let (sin, cos) = middle.sin_cos();
+                // Fold the arc onto its middle: only one end can then be the nearest.
+                let (along, across) = (dx * cos + dy * sin, (dy * cos - dx * sin).abs());
+                distance_sq = distance_sq.min(if across.atan2(along) <= *half {
+                    (dx.hypot(dy) - radius).powi(2)
+                } else {
+                    let (sin, cos) = half.sin_cos();
+                    (along - radius * cos).powi(2) + (across - radius * sin).powi(2)
+                });
             }
             Ink::Ring((x, y), radius) => {
                 let distance = (point.0 - x).hypot(point.1 - y) - radius;
@@ -381,15 +420,77 @@ fn stroke_distance(paths: &[Ink], point: Point) -> f32 {
     distance_sq.sqrt()
 }
 
+/// Squared distance to a polyline whose corners are replaced by tangent arcs.
+fn path_distance_sq(point: Point, points: &[Point], radius: f32, closed: bool) -> f32 {
+    let n = points.len();
+    let edges = if closed { n } else { n - 1 };
+    let sub = |a: Point, b: Point| (a.0 - b.0, a.1 - b.1);
+    let along = |a: Point, d: Point, t: f32| (a.0 + d.0 * t, a.1 + d.1 * t);
+    let mut nearest = f32::INFINITY;
+    // Each corner trims the two edges that meet in it; the arc fills the gap.
+    let corner = |i: usize| -> Option<(Point, Point, Point, f32, f32)> {
+        if radius <= 0.0 || !closed && (i == 0 || i == n - 1) {
+            return None;
+        }
+        let at = points[i];
+        let (before, after) = (
+            sub(points[(i + n - 1) % n], at),
+            sub(points[(i + 1) % n], at),
+        );
+        let (l0, l1) = (before.0.hypot(before.1), after.0.hypot(after.1));
+        let (u, v) = ((before.0 / l0, before.1 / l0), (after.0 / l1, after.1 / l1));
+        let cos = u.0 * v.0 + u.1 * v.1;
+        let (half_sin, half_cos) = (((1.0 - cos) / 2.0).sqrt(), ((1.0 + cos) / 2.0).sqrt());
+        if half_cos < 0.01 {
+            return None; // Straight through: nothing to round.
+        }
+        // An edge shared by two corners gives each of them half; an open end gives all.
+        let share = |len: f32, end: bool| if end { len } else { len / 2.0 };
+        let room = share(l0, !closed && i == 1).min(share(l1, !closed && i + 2 == n));
+        let trim = (radius * half_cos / half_sin).min(room);
+        let radius = trim * half_sin / half_cos;
+        let middle = (u.0 + v.0, u.1 + v.1);
+        let length = middle.0.hypot(middle.1);
+        let center = along(
+            at,
+            (middle.0 / length, middle.1 / length),
+            radius / half_sin,
+        );
+        Some((
+            along(at, u, trim),
+            along(at, v, trim),
+            center,
+            radius,
+            half_sin,
+        ))
+    };
+    for i in 0..edges {
+        let next = (i + 1) % n;
+        let from = corner(i).map_or(points[i], |c| c.1);
+        let to = corner(next).map_or(points[next], |c| c.0);
+        nearest = nearest.min(segment_distance_sq(point, from, to));
+    }
+    for (i, &at) in points.iter().enumerate() {
+        if let Some((_, _, center, radius, cos)) = corner(i) {
+            let (d, axis) = (sub(point, center), sub(at, center));
+            let (reach, length) = (d.0.hypot(d.1), axis.0.hypot(axis.1));
+            if d.0 * axis.0 + d.1 * axis.1 >= reach * length * cos {
+                nearest = nearest.min((reach - radius).powi(2));
+            }
+        }
+    }
+    nearest
+}
+
 fn raster_action(paths: &[Ink], rgba: &mut [u8], side: usize) {
-    // All nine are built in the same 24-unit frame with one 1.7-unit rounded pen.
+    // One 1.75-unit round pen: close to the stem of the medium-weight label beside it.
     let step = 24.0 / side as f32;
     for (i, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let point = (
             ((i % side) as f32 + 0.5) * step,
             ((i / side) as f32 + 0.5) * step,
         );
-        let alpha = (0.5 + (0.85 - stroke_distance(paths, point)) / step).clamp(0.0, 1.0);
+        let alpha = (0.5 + (0.875 - stroke_distance(paths, point)) / step).clamp(0.0, 1.0);
         pixel.copy_from_slice(&[255, 255, 255, (255.0 * alpha).round() as u8]);
     }
 }
@@ -422,31 +523,6 @@ pub unsafe extern "C" fn pb_action_glyph_rgba(
     let buffer = unsafe { std::slice::from_raw_parts_mut(rgba, pixels * pixels * 4) };
     raster_action(paths, buffer, pixels);
     1
-}
-
-/// Paint the same mark used in Finder and the Dock, directly at the title bar's
-/// backing size so its bar and text line are not resampled.
-pub fn paint_app_mark(painter: &Painter, rect: Rect) {
-    let ctx = painter.ctx();
-    let (rect, side) = pixel_aligned_square(rect, ctx.pixels_per_point());
-    let id = egui::Id::unique(("popbar-app-mark-texture", side));
-    let cached = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id));
-    let texture = cached.unwrap_or_else(|| {
-        let pixels = app_icon_rgba(side);
-        let texture = ctx.load_texture(
-            "PopBar app icon",
-            egui::ColorImage::from_rgba_unmultiplied([side, side], &pixels),
-            egui::TextureOptions::LINEAR,
-        );
-        ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
-        texture
-    });
-    painter.image(
-        texture.id(),
-        rect,
-        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-        Color32::WHITE,
-    );
 }
 
 /// Rasterize the app icon: an action bar floating over text with its caret.
@@ -580,6 +656,9 @@ fn icon_sample(x: f32, y: f32, cell: f32, art: &IconArt) -> [u8; 4] {
         let slots = std::iter::once(&art.lit).chain(art.others);
         for (slot, glyph) in slots.zip([Glyph::Search, Glyph::Copy, Glyph::Link]) {
             let (dx, dy) = (x - slot.0 .0, y - slot.0 .1);
+            if dx.abs().max(dy.abs()) > 0.1 {
+                continue;
+            }
             let distance = if cell < 1.0 / 90.0 {
                 const SIDE: f32 = 0.150;
                 let frame = (dx / SIDE * 24.0 + 12.0, dy / SIDE * 24.0 + 12.0);
@@ -655,6 +734,56 @@ mod tests {
                 assert!((physical - physical.round()).abs() < 0.001);
             }
             assert!((aligned.center() - slot.center()).length() <= 1.0 / ppp);
+        }
+    }
+
+    #[test]
+    fn rounded_paths_run_on_their_arc_and_every_mark_stays_in_the_live_area() {
+        use super::{path_distance_sq, raster_action};
+        // A right angle at the origin, rounded to 4: the arc's middle is on the path and
+        // the sharp corner is not.
+        let elbow = [(0.0, 10.0), (0.0, 0.0), (10.0, 0.0)];
+        let on = 4.0 - 4.0 / 2.0_f32.sqrt();
+        assert!(path_distance_sq((on, on), &elbow, 4.0, false) < 1e-4);
+        assert!(path_distance_sq((0.0, 0.0), &elbow, 4.0, false) > 2.0);
+        assert!(path_distance_sq((0.0, 0.0), &elbow, 0.0, false) < 1e-6);
+        assert!(path_distance_sq((0.0, 7.0), &elbow, 4.0, false) < 1e-6);
+        for glyph in [
+            Glyph::Search,
+            Glyph::Link,
+            Glyph::Scissors,
+            Glyph::Copy,
+            Glyph::Paste,
+            Glyph::Folder,
+            Glyph::Book,
+            Glyph::Mail,
+            Glyph::Spelling,
+            Glyph::Restore,
+            Glyph::Settings,
+            Glyph::Back,
+            Glyph::Up,
+            Glyph::Down,
+        ] {
+            const SIDE: usize = 96;
+            let mut mask = vec![0; SIDE * SIDE * 4];
+            raster_action(glyph.artwork().unwrap(), &mut mask, SIDE);
+            let (mut min, mut max) = ([f32::MAX; 2], [0.0_f32; 2]);
+            for (i, pixel) in mask.as_chunks::<4>().0.iter().enumerate() {
+                if pixel[3] > 127 {
+                    for (axis, at) in [i % SIDE, i / SIDE].into_iter().enumerate() {
+                        min[axis] = min[axis].min(at as f32 / 4.0);
+                        max[axis] = max[axis].max((at + 1) as f32 / 4.0);
+                    }
+                }
+            }
+            for axis in 0..2 {
+                assert!(
+                    min[axis] >= 2.0 && max[axis] <= 22.0,
+                    "{glyph:?} {min:?} {max:?}"
+                );
+                let middle = (min[axis] + max[axis]) / 2.0;
+                assert!((middle - 12.0).abs() <= 0.8, "{glyph:?} sits at {middle}");
+            }
         }
     }
 

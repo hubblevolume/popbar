@@ -1,4 +1,8 @@
-use egui::{Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Theme};
+use egui::epaint::{Mesh, PathShape, PathStroke};
+use egui::{
+    vec2, Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, Shape,
+    Theme, Vec2,
+};
 
 /// Colours for the app chrome, following the macOS light/dark appearance.
 /// One neutral ramp per appearance, one accent, one hairline weight: every
@@ -25,6 +29,16 @@ pub struct Palette {
     pub glass_card: Color32,
     pub glass_group: Color32,
     pub glass_stroke: Color32,
+    /// The one raised surface: the capsule behind whatever is selected.
+    pub raised: Color32,
+    pub switch_off: Color32,
+    pub warn: Color32,
+    /// Fills behind white text: a passing notice, and one that reports a failure.
+    pub notice: Color32,
+    pub danger: Color32,
+    /// Light caught by the upper edge of a pane, and the shade it casts below.
+    pub highlight: Color32,
+    pub shadow: Color32,
 }
 
 fn glass_flag() -> egui::Id {
@@ -36,12 +50,19 @@ pub fn set_glass(ctx: &Context, on: bool) {
     ctx.data_mut(|d| d.insert_temp(glass_flag(), on));
 }
 
-/// Type scale in points. The window is 520 pt wide, so five steps are enough;
-/// captions never drop below 11 pt and the specimen never exceeds the title.
+/// Type scale in points: four clearly different steps and nothing in between.
 pub const TEXT_CAPTION: f32 = 11.0;
 pub const TEXT_LABEL: f32 = 13.0;
-pub const TEXT_TITLE: f32 = 15.5;
-pub const TEXT_HERO: f32 = 19.5;
+pub const TEXT_TITLE: f32 = 16.0;
+pub const TEXT_HERO: f32 = 22.0;
+
+/// The accent on dark ground, whatever the appearance.
+pub const MINT: Color32 = Color32::from_rgb(111, 224, 175);
+
+/// Corner radii: a pane, a control on it, and the capsule inside a control.
+pub const RADIUS_CARD: u8 = 12;
+pub const RADIUS_CONTROL: u8 = 8;
+pub const RADIUS_INNER: u8 = 6;
 
 pub fn palette(ctx: &Context) -> Palette {
     let dark = matches!(ctx.theme(), Theme::Dark);
@@ -75,7 +96,14 @@ pub fn palette(ctx: &Context) -> Palette {
                 Color32::from_rgb(34, 37, 42)
             },
             glass_group: fade(text, 0.05),
-            glass_stroke: Color32::from_white_alpha(26),
+            glass_stroke: Color32::from_white_alpha(20),
+            raised: Color32::from_rgb(78, 84, 94),
+            switch_off: Color32::from_rgb(66, 71, 80),
+            warn: Color32::from_rgb(240, 178, 74),
+            notice: Color32::from_rgb(58, 63, 72),
+            danger: Color32::from_rgb(122, 48, 51),
+            highlight: Color32::from_white_alpha(58),
+            shadow: Color32::from_black_alpha(66),
         }
     } else {
         let window_bg = Color32::from_rgb(244, 245, 247);
@@ -107,8 +135,99 @@ pub fn palette(ctx: &Context) -> Palette {
             },
             glass_group: fade(text, 0.04),
             glass_stroke: Color32::from_black_alpha(20),
+            raised: Color32::WHITE,
+            switch_off: Color32::from_rgb(206, 211, 218),
+            warn: Color32::from_rgb(196, 122, 16),
+            notice: Color32::from_rgb(36, 40, 46),
+            danger: Color32::from_rgb(156, 48, 52),
+            highlight: Color32::from_black_alpha(12),
+            shadow: Color32::from_black_alpha(20),
         }
     }
+}
+
+/// Points along a rounded rectangle, grown outwards by `grow`. Every ring of the same
+/// rectangle has the same number of points, so two rings can be joined into a band.
+fn rounded_ring(rect: Rect, radius: f32, grow: f32) -> Vec<Pos2> {
+    const STEPS: usize = 8;
+    let radius = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
+    let core = rect.shrink(radius);
+    let corners = [
+        core.right_bottom(),
+        core.left_bottom(),
+        core.left_top(),
+        core.right_top(),
+    ];
+    let mut points = Vec::with_capacity(corners.len() * (STEPS + 1));
+    for (quarter, corner) in corners.into_iter().enumerate() {
+        for step in 0..=STEPS {
+            let turn = quarter as f32 + step as f32 / STEPS as f32;
+            let angle = turn * std::f32::consts::FRAC_PI_2;
+            points.push(corner + Vec2::angled(angle) * (radius + grow));
+        }
+    }
+    points
+}
+
+/// The shade a pane casts, painted only outside its outline: the pane is translucent, so
+/// anything under it would show through as a dirty tint.
+fn cast_shadow(rect: Rect, radius: f32, reach: f32, color: Color32) -> Mesh {
+    const BANDS: u32 = 5;
+    let mut mesh = Mesh::default();
+    let count = rounded_ring(rect, radius, 0.0).len() as u32;
+    for band in 0..=BANDS {
+        let t = band as f32 / BANDS as f32;
+        let ink = fade(color, (1.0 - t) * (1.0 - t));
+        // It falls downwards: the outer bands slide below the pane.
+        for point in rounded_ring(rect, radius, reach * t) {
+            mesh.colored_vertex(point + vec2(0.0, reach * 0.3 * t), ink);
+        }
+        if band > 0 {
+            let (inner, outer) = ((band - 1) * count, band * count);
+            for i in 0..count {
+                let next = (i + 1) % count;
+                mesh.add_triangle(inner + i, outer + i, inner + next);
+                mesh.add_triangle(outer + i, outer + next, inner + next);
+            }
+        }
+    }
+    mesh
+}
+
+/// A pane of glass: shade below, body, a faint fall of light, and a rim that is brightest
+/// along the top. Cards, command keys and selection capsules are all this one shape;
+/// `depth` is how far its shade reaches.
+pub fn surface(rect: Rect, radius: u8, fill: Color32, depth: f32, pal: &Palette) -> Shape {
+    let corner = f32::from(radius);
+    let mut sheen = Mesh::default();
+    let glow = Color32::from_white_alpha(if pal.dark { 9 } else { 0 });
+    // Colour is linear in y, so a plain fan interpolates it exactly.
+    let ring = rounded_ring(rect, corner, -0.4);
+    for point in &ring {
+        let down = ((point.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        sheen.colored_vertex(*point, fade(glow, 1.0 - down));
+    }
+    for i in 1..ring.len() as u32 - 1 {
+        sheen.add_triangle(0, i, i + 1);
+    }
+    let (top, rest) = (pal.highlight, pal.glass_stroke);
+    let rim = PathStroke::new_uv(0.75, move |bounds, at| {
+        // The bright edge fades out within the first corner's height.
+        mix(top, rest, (at.y - bounds.top()) / 14.0)
+    })
+    .inside();
+    Shape::Vec(vec![
+        cast_shadow(rect, corner, depth, pal.shadow).into(),
+        Shape::rect_filled(rect, radius, fill),
+        sheen.into(),
+        PathShape {
+            points: rounded_ring(rect, corner, 0.0),
+            closed: true,
+            fill: Color32::TRANSPARENT,
+            stroke: rim,
+        }
+        .into(),
+    ])
 }
 
 /// The preferences window and the demo share the app palette. Kept as a
@@ -134,10 +253,9 @@ pub fn caption_font(size: f32) -> FontId {
     label_font(size)
 }
 
-/// PingFang SC is the macOS Chinese system face, and it also carries Latin and
-/// digits. Using it first means a line like "允许 PopBar" is shaped entirely by
-/// one face, so the two scripts share one baseline instead of being centred
-/// against different faces (Avenir for Latin, Hiragino for Chinese).
+/// PingFang SC is the macOS Chinese system face. Latin and digits come from SF Pro, as in
+/// every native window and in the floating bar; see [`baseline_shift`] for how the two
+/// are kept on one line.
 fn pingfang_path() -> Option<std::path::PathBuf> {
     for candidate in [
         "/System/Library/Fonts/PingFang.ttc",
@@ -213,6 +331,45 @@ fn add_collection(fonts: &mut FontDefinitions, path: &std::path::Path, names: &[
     }
 }
 
+/// Where a face puts its baseline below the middle of a row, in ems. The text engine
+/// centres each face's own box in the row instead of aligning baselines.
+fn baseline_below_middle(bytes: &[u8], index: u32) -> Option<f32> {
+    let face = ttf_parser::Face::parse(bytes, index).ok()?;
+    let (up, down) = (f32::from(face.ascender()), f32::from(face.descender()));
+    let height = up - down + f32::from(face.line_gap());
+    Some((up - height / 2.0) / f32::from(face.units_per_em()))
+}
+
+/// SF Pro is one variable file: take the three weights the interface uses from it, at the
+/// optical size for text, and lift it onto PingFang's baseline.
+fn add_latin(fonts: &mut FontDefinitions) {
+    let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") else {
+        return;
+    };
+    let chinese = fonts
+        .font_data
+        .get("pf-regular")
+        .and_then(|data| baseline_below_middle((*data.font).as_ref(), data.index));
+    let shift = match (chinese, baseline_below_middle(&bytes, 0)) {
+        (Some(chinese), Some(latin)) => chinese - latin,
+        _ => 0.0,
+    };
+    let blob = FontData::from_owned(bytes);
+    for (key, weight) in [
+        ("sf-regular", 400.0),
+        ("sf-medium", 510.0),
+        ("sf-semibold", 590.0),
+    ] {
+        let mut data = FontData::from_blob(blob.font.clone(), 0);
+        data.tweak.y_offset_factor = shift;
+        data.tweak.coords =
+            egui::epaint::text::VariationCoords::new([(b"wght", weight), (b"opsz", 17.0)]);
+        fonts
+            .font_data
+            .insert(key.into(), std::sync::Arc::new(data));
+    }
+}
+
 fn system_fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     if let Some(path) = pingfang_path() {
@@ -234,15 +391,12 @@ fn system_fonts() -> FontDefinitions {
             ("gb-bold", "HiraginoSansGB-W6"),
         ],
     );
-    for (key, path) in [
-        ("sf-pro", "/System/Library/Fonts/SFNS.ttf"),
-        ("arial-unicode", "/Library/Fonts/Arial Unicode.ttf"),
-    ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert(key.into(), std::sync::Arc::new(FontData::from_owned(bytes)));
-        }
+    add_latin(&mut fonts);
+    if let Ok(bytes) = std::fs::read("/Library/Fonts/Arial Unicode.ttf") {
+        fonts.font_data.insert(
+            "arial-unicode".into(),
+            std::sync::Arc::new(FontData::from_owned(bytes)),
+        );
     }
     let fallback = fonts.families[&FontFamily::Proportional].clone();
     let stack = |first: &[&str]| -> Vec<String> {
@@ -253,26 +407,26 @@ fn system_fonts() -> FontDefinitions {
             .chain(fallback.iter().cloned())
             .collect()
     };
-    let body = stack(&["pf-regular", "gb-regular", "sf-pro", "arial-unicode"]);
+    let body = stack(&["sf-regular", "pf-regular", "gb-regular", "arial-unicode"]);
     // Prefer the same family's regular over switching to a different family
     // just for medium. Headings can fall back to a genuine Hiragino W6.
     let label = stack(&[
+        "sf-medium",
         "pf-medium",
         "pf-regular",
         "gb-regular",
-        "sf-pro",
         "arial-unicode",
     ]);
     let heading = stack(&[
+        "sf-semibold",
         "pf-semibold",
         "pf-medium",
         "pf-regular",
         "gb-bold",
         "gb-regular",
-        "sf-pro",
         "arial-unicode",
     ]);
-    let keycaps = stack(&["sf-pro", "pf-regular", "gb-regular", "arial-unicode"]);
+    let keycaps = stack(&["sf-regular", "pf-regular", "gb-regular", "arial-unicode"]);
     fonts.families.insert(FontFamily::Proportional, body);
     for (name, family) in [(LABEL, label), (MAIN_EMPHASIS, heading), (KEYCAP, keycaps)] {
         fonts.families.insert(FontFamily::Name(name.into()), family);
@@ -297,7 +451,8 @@ pub fn install_fonts(ctx: &Context) {
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color32::from_rgba_unmultiplied(
+    // Channels are stored premultiplied, and blending them that way is the correct blend.
+    Color32::from_rgba_premultiplied(
         l(a.r(), b.r()),
         l(a.g(), b.g()),
         l(a.b(), b.b()),
@@ -306,8 +461,7 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 pub fn fade(c: Color32, alpha: f32) -> Color32 {
-    let a = (c.a() as f32 * alpha).clamp(0.0, 255.0) as u8;
-    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+    c.gamma_multiply(alpha.clamp(0.0, 1.0))
 }
 
 #[cfg(test)]
@@ -334,9 +488,15 @@ mod tests {
                 pal.group_bg,
                 pal.field_bg,
                 pal.control_bg,
+                pal.raised,
             ] {
                 assert_eq!(surface.a(), 255, "no blur means no transparency");
-                for ink in [pal.text, pal.weak] {
+                let quiet = if surface == pal.raised {
+                    pal.text
+                } else {
+                    pal.weak
+                };
+                for ink in [pal.text, quiet] {
                     let ratio = contrast(ink, surface);
                     assert!(ratio >= 4.5, "{theme:?}: {ink:?} on {surface:?} = {ratio}");
                 }
@@ -346,6 +506,60 @@ mod tests {
         set_glass(&ctx, true);
         let pal = palette(&ctx);
         assert!(pal.glass_window.a() < 255 && pal.glass_card.a() < 255);
+    }
+
+    #[test]
+    fn latin_and_chinese_share_one_baseline_in_every_text_size() {
+        let fonts = system_fonts();
+        if !(fonts.font_data.contains_key("sf-medium") && fonts.font_data.contains_key("pf-medium"))
+        {
+            return; // Not a stock macOS: nothing to align.
+        }
+        let ctx = Context::default();
+        ctx.set_fonts(fonts.clone());
+        // Rows snap to whole pixels; a dense screen leaves only the real difference.
+        ctx.set_pixels_per_point(8.0);
+        for _ in 0..2 {
+            ctx.run_ui(Default::default(), |_| {})
+                .textures_delta
+                .clear();
+        }
+        for size in [TEXT_CAPTION, TEXT_LABEL, TEXT_TITLE, TEXT_HERO] {
+            for font in [
+                FontId::proportional(size),
+                label_font(size),
+                main_emphasis_font(size),
+            ] {
+                let key = &fonts.families[&font.family][0];
+                assert!(key.starts_with("sf-"), "{key} leads {font:?}");
+                let lift = fonts.font_data[key].tweak.y_offset_factor * size;
+                let galley =
+                    ctx.fonts_mut(|f| f.layout_no_wrap("App 中".into(), font, Color32::WHITE));
+                let glyphs = &galley.rows[0].glyphs;
+                let (latin, chinese) = (glyphs[0].pos.y + lift, glyphs[4].pos.y);
+                assert!((latin - chinese).abs() <= 0.2, "{size}: {latin} {chinese}");
+            }
+        }
+    }
+
+    #[test]
+    fn translucent_colours_keep_their_tone_when_faded_or_mixed() {
+        let glass = Color32::from_white_alpha(60);
+        assert_eq!(fade(glass, 1.0), glass);
+        assert_eq!(mix(glass, glass, 0.5), glass);
+        assert_eq!(fade(Color32::WHITE, 0.0), Color32::TRANSPARENT);
+    }
+
+    #[test]
+    fn a_pane_shades_only_its_surroundings_and_keeps_its_own_tone() {
+        let rect = Rect::from_min_size(Pos2::new(40.0, 40.0), vec2(200.0, 80.0));
+        let mesh = cast_shadow(rect, 12.0, 14.0, Color32::BLACK);
+        assert!(mesh.is_valid());
+        for triangle in mesh.indices.chunks(3) {
+            let at = |i: usize| mesh.vertices[triangle[i] as usize].pos.to_vec2();
+            let middle = ((at(0) + at(1) + at(2)) / 3.0).to_pos2();
+            assert!(!rect.shrink(4.0).contains(middle), "{middle:?} is inside");
+        }
     }
 
     #[test]

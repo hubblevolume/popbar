@@ -96,7 +96,7 @@ pub(super) fn drag_frame(
     // Floating Konva-style dragged chip with dual soft shadow and glyph preview.
     let galley = ink.layout_no_wrap(
         id.title().to_owned(),
-        crate::theme::label_font(12.0),
+        crate::theme::label_font(crate::theme::TEXT_LABEL),
         pal.on_accent,
     );
     let size = galley.size() + vec2(34.0, 8.0);
@@ -112,14 +112,14 @@ pub(super) fn drag_frame(
         for (spread, alpha) in [(3.0, 0.14), (1.0, 0.24)] {
             ink.rect_filled(
                 tag.translate(vec2(0.0, 2.0)).expand(spread),
-                CornerRadius::same((7.0 + spread) as u8),
+                CornerRadius::same((8.0 + spread) as u8),
                 Color32::from_black_alpha((255.0 * alpha) as u8),
             );
         }
-        ink.rect_filled(tag, CornerRadius::same(7), pal.accent);
+        ink.rect_filled(tag, CornerRadius::same(8), pal.accent);
         ink.rect_stroke(
             tag,
-            CornerRadius::same(7),
+            CornerRadius::same(8),
             Stroke::new(0.6, Color32::from_white_alpha(64)),
             StrokeKind::Inside,
         );

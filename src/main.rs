@@ -108,7 +108,7 @@ fn main() -> eframe::Result<()> {
         login::migrate_legacy_agent();
     }
     // The title bar is part of the content view, so its strip is added to each height.
-    let normal_size = [560.0, 432.0 + app::TITLE_BAR];
+    let normal_size = app::DEFAULT_SIZE;
     let min_size = [480.0, 310.0 + app::TITLE_BAR];
     let viewport = egui::ViewportBuilder::default()
         .with_title(APP_TITLE)

@@ -9,6 +9,7 @@ use crate::model::{self, ActionId, ActionKey, HotkeyPreset, Settings};
 use crate::prefs::{self, Prefs, Section};
 use crate::selectionwatch::{self, Change as SelectionChange, EditAction, Source};
 use crate::theme::{self, fade, Palette};
+use crate::widgets;
 use crate::word;
 use eframe::egui::{
     self, Align, Align2, Color32, Context, CornerRadius, FontId, Id, Key, Layout, Margin,
@@ -21,6 +22,8 @@ use std::time::{Duration, Instant};
 
 /// Height of the transparent title bar strip above the content.
 pub const TITLE_BAR: f32 = 28.0;
+/// The window as first opened: every settings page but the picker fits without scrolling.
+pub const DEFAULT_SIZE: [f32; 2] = [560.0, 404.0 + TITLE_BAR];
 
 type ActionStatus = Arc<Mutex<Option<(String, bool)>>>;
 
@@ -57,7 +60,6 @@ struct Selection {
     start: usize,
     end: usize,
     text: String,
-    rects: Vec<Rect>,
 }
 
 struct Toast {
@@ -755,7 +757,7 @@ impl PopBarApp {
                 ..=edge("lens-nav-trailing", slots[current].right()),
             body(rect).y_range(),
         );
-        nav.painter().rect_filled(capsule, 8, pal.accent_soft);
+        widgets::capsule(nav.painter(), capsule, theme::RADIUS_CONTROL, pal);
         for (index, ((tab, label), &slot)) in tabs.iter().zip(&slots).enumerate() {
             let selected = index == current;
             let resp = nav.interact(slot, nav.scope_id().with(("tab", index)), Sense::click());
@@ -794,7 +796,7 @@ impl PopBarApp {
                 Align2::CENTER_CENTER,
                 label,
                 font.clone(),
-                theme::mix(pal.weak, pal.accent, covered.min(1.0)),
+                theme::mix(pal.weak, pal.text, covered.min(1.0)),
             );
             if resp.clicked() {
                 self.go(Page::Settings(*tab));
@@ -817,31 +819,29 @@ impl PopBarApp {
         if header.settings {
             self.go(Page::Settings(self.last_section));
         }
-        ui.add_space(4.0);
-        // Home never scrolls: the text area takes most of what the window has to spare
-        // and the command rows open up a little.
+        // Home never scrolls: the command keys grow to a comfortable height first, then
+        // the text area takes what the window still has to spare.
         const GAP: f32 = 12.0;
-        const PAD: f32 = 10.0;
+        ui.add_space(GAP);
         let suggestions = if self.spelling.is_some() { 32.0 } else { 0.0 };
         let spare = (bottom
             - ui.cursor().top()
             - lens::CARD_HEIGHT
             - GAP
             - bar::DEMO_TRACK_HEIGHT
-            - 2.0 * PAD
             - suggestions)
             .max(0.0);
-        let relaxed = (spare * 0.3).min(30.0);
+        let relaxed = (spare * 0.5).min(bar::DEMO_TRACK_GROWTH);
         let field = ui
             .allocate_space(egui::vec2(
                 ui.available_width(),
-                lens::CARD_HEIGHT + (spare - relaxed).min(110.0),
+                lens::CARD_HEIGHT + (spare - relaxed).min(140.0),
             ))
             .1;
         lens::card(ui.painter(), field, pal);
         // The editor owns its true character geometry; neither pointer nor caret follows a visual transform.
         let edit_box = Rect::from_min_max(
-            field.min + egui::vec2(14.0, 10.0),
+            field.min + egui::vec2(14.0, 8.0),
             field.right_bottom() - egui::vec2(14.0, 34.0),
         );
         let mut editor = ui.new_child(UiBuilder::new().max_rect(edit_box));
@@ -895,7 +895,7 @@ impl PopBarApp {
             .add(
                 egui::Label::new(
                     RichText::new(&caption)
-                        .size(11.5)
+                        .size(theme::TEXT_CAPTION)
                         .color(fade(pal.weak, shown)),
                 )
                 .truncate(),
@@ -910,18 +910,22 @@ impl PopBarApp {
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "激活命令"));
             ui.painter().rect_filled(
                 chip,
-                6,
+                theme::RADIUS_CONTROL,
                 fade(pal.text, if r.hovered() { 0.14 } else { 0.08 }),
             );
             if r.has_focus() {
-                ui.painter()
-                    .rect_stroke(chip, 6, Stroke::new(1.5, pal.accent), StrokeKind::Inside);
+                ui.painter().rect_stroke(
+                    chip,
+                    theme::RADIUS_CONTROL,
+                    Stroke::new(1.5, pal.accent),
+                    StrokeKind::Inside,
+                );
             }
             ui.painter().text(
                 chip.center(),
                 Align2::CENTER_CENTER,
                 "激活命令",
-                theme::label_font(12.0),
+                theme::label_font(theme::TEXT_LABEL),
                 pal.text,
             );
             if r.hovered() {
@@ -937,21 +941,24 @@ impl PopBarApp {
         let commands = ui
             .allocate_space(egui::vec2(
                 ui.available_width(),
-                bar::DEMO_TRACK_HEIGHT + relaxed + 2.0 * PAD,
+                bar::DEMO_TRACK_HEIGHT + relaxed,
             ))
             .1;
-        lens::card(ui.painter(), commands, pal);
-        let lane = commands.shrink2(egui::vec2(6.0, PAD));
-        self.draw_demo_bar(ui, lane, dragging, pal);
+        self.draw_demo_bar(ui, commands, dragging, pal);
         if let Some(spelling) = &self.spelling {
             let start = spelling.selection.start;
             let end = spelling.selection.end;
+            ui.spacing_mut().interact_size.y = 24.0;
             let clicked = ui
                 .horizontal_wrapped(|ui| {
-                    ui.label("拼写建议");
+                    ui.label(
+                        RichText::new("拼写建议")
+                            .size(theme::TEXT_CAPTION)
+                            .color(pal.weak),
+                    );
                     let mut picked = None;
                     for guess in &spelling.guesses {
-                        if ui.button(&guess.word).clicked() {
+                        if widgets::button(ui, &guess.word, false, pal).clicked() {
                             picked = Some(guess.replacement.clone());
                         }
                     }
@@ -972,12 +979,16 @@ impl PopBarApp {
             .animated(false)
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .auto_shrink([false, false])
+            // The card is shorter than the default minimum in the smallest window.
+            .min_scrolled_height(0.0)
             .max_height(height);
         if std::mem::take(&mut self.demo_scroll_reset) {
             doc_scroll = doc_scroll.vertical_scroll_offset(0.0);
         }
+        // The highlight goes underneath the text once this frame's selection is known.
+        let highlight = ui.painter().add(egui::Shape::Noop);
         let scroll = doc_scroll.show(ui, |ui| {
-            ui.visuals_mut().selection.bg_fill = lens::selection(pal, true);
+            ui.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;
             ui.visuals_mut().selection.stroke.color = pal.text;
             ui.visuals_mut().text_cursor.stroke.color = pal.accent;
             egui::TextEdit::multiline(&mut self.document)
@@ -990,7 +1001,8 @@ impl PopBarApp {
                 .margin(Margin::ZERO)
                 .desired_width(ui.available_width())
                 .min_size(Vec2::new(0.0, height))
-                .align(Align2::LEFT_TOP)
+                // A line or two rests in the middle; longer text fills from the top.
+                .align(Align2::LEFT_CENTER)
                 .show(ui)
         });
         let output = scroll.inner;
@@ -1006,7 +1018,10 @@ impl PopBarApp {
         } else if self.pending_caret.is_some() {
             None
         } else if focused {
-            output.cursor_range.map(|range| {
+            // The editor stores a drag after it reports `cursor_range`; read what it stored,
+            // or the highlight trails the pointer by a frame.
+            let stored = output.state.cursor.range(&output.galley);
+            stored.or(output.cursor_range).map(|range| {
                 let sorted = range.as_sorted_char_range();
                 (sorted.start.0, sorted.end.0)
             })
@@ -1025,13 +1040,7 @@ impl PopBarApp {
             if text.trim().is_empty() {
                 return None;
             }
-            let rects = model::selection_rects(&output.galley, output.galley_pos, start, end);
-            Some(Selection {
-                start,
-                end,
-                text,
-                rects,
-            })
+            Some(Selection { start, end, text })
         });
         if !same_selection(self.selection.as_ref(), new_selection.as_ref()) {
             self.dismissed = false;
@@ -1044,14 +1053,15 @@ impl PopBarApp {
         if output.response.changed() {
             self.demo_feedback = None;
         }
-        // After Tab or a click, repaint only the still-visible selection.
-        if let Some(selection) = &new_selection {
-            if !focused {
-                let painter = ui.painter().with_clip_rect(clip);
-                for rect in &selection.rects {
-                    painter.rect_filled(*rect, 0, lens::selection(pal, false));
-                }
-            }
+        if let Some((start, end)) = range.filter(|(start, end)| start < end) {
+            let ink = lens::selection(pal, focused);
+            let shapes = model::selection_rects(&output.galley, output.galley_pos, start, end)
+                .into_iter()
+                .map(|rect| egui::Shape::rect_filled(rect.shrink2(Vec2::new(0.0, 1.0)), 4, ink))
+                .collect();
+            ui.painter()
+                .with_clip_rect(clip)
+                .set(highlight, egui::Shape::Vec(shapes));
         }
         self.selection = new_selection;
         output.response.is_pointer_button_down_on()
@@ -1485,7 +1495,7 @@ impl PopBarApp {
         let cfg = model::PopupConfig::update(self.settings.popup_size);
         let mut colors = bar::colors(&self.settings, matches!(ctx.theme(), egui::Theme::Dark));
         if !ok {
-            colors.fill = Color32::from_rgb(133, 44, 49);
+            colors.fill = theme::palette(ctx).danger;
             colors.fg = Color32::WHITE;
             colors.material_mode = 2;
         }
@@ -1675,28 +1685,17 @@ impl PopBarApp {
             return;
         }
 
-        let font = FontId::proportional(12.0);
+        let font = FontId::proportional(theme::TEXT_LABEL);
         let galley =
             ctx.fonts_mut(|f| f.layout_no_wrap(toast.text.clone(), font.clone(), Color32::WHITE));
         let size = Vec2::new(galley.size().x + 42.0, 30.0);
         let screen = ctx.viewport_rect();
         let y_shift = if reduce { 0.0 } else { (1.0 - enter) * 8.0 };
         let center = Pos2::new(screen.center().x, screen.bottom() - 62.0 + y_shift);
-        let fill = if toast.ok {
-            if pal.dark {
-                Color32::from_rgb(58, 63, 72)
-            } else {
-                Color32::from_rgb(36, 40, 46)
-            }
-        } else if pal.dark {
-            Color32::from_rgb(98, 44, 46)
+        let (fill, dot) = if toast.ok {
+            (pal.notice, theme::MINT)
         } else {
-            Color32::from_rgb(156, 48, 52)
-        };
-        let dot = if toast.ok {
-            Color32::from_rgb(111, 224, 175)
-        } else {
-            Color32::from_rgb(255, 165, 160)
+            (pal.danger, Color32::WHITE)
         };
         egui::Area::new(Id::unique("popbar-toast"))
             .order(egui::Order::Tooltip)
@@ -2001,6 +2000,8 @@ impl eframe::App for PopBarApp {
                     .auto_shrink([false, false])
                     .show(&mut home, |ui| {
                         ui.set_width(ui.available_width());
+                        // The last row's shade falls into the page margin.
+                        ui.set_clip_rect(ui.clip_rect().expand(8.0));
                         self.draw_document(ui, &pal, page.height());
                     });
                 prefs::InlineResponse::default()
@@ -2554,9 +2555,31 @@ mod tests {
         };
         paint(&mut app, vec![]);
         let home = paint(&mut app, vec![]);
-        for name in ["划词试验台", "搜索", "拼写", "电子邮件"] {
-            assert!(find(&home, name).unwrap().1, "{name} is cut off at home");
-        }
+        let whole = |texts: &[(String, Rect, bool)], names: &[&str]| {
+            for name in names {
+                assert!(find(texts, name).unwrap().1, "{name} is cut off");
+            }
+        };
+        let commands = ActionId::ALL.map(ActionId::title);
+        whole(&home, &["划词试验台"]);
+        whole(&home, &commands);
+        // Spelling suggestions take their own row and still leave all nine in view.
+        app.spelling = Some(super::DemoSpelling {
+            selection: super::Selection {
+                start: 0,
+                end: 2,
+                text: "周末".into(),
+            },
+            guesses: vec![super::mac::Guess {
+                word: "建议".into(),
+                replacement: "建议".into(),
+            }],
+        });
+        paint(&mut app, vec![]);
+        let home = paint(&mut app, vec![]);
+        whole(&home, &["建议"]);
+        whole(&home, &commands);
+        app.spelling = None;
         assert!(find(&home, "触发与权限").is_none(), "home has no settings");
 
         paint(&mut app, click(icon("设置")));
@@ -2580,6 +2603,21 @@ mod tests {
         paint(&mut app, click(icon("返回首页")));
         assert_eq!(app.page, Page::Home);
         assert!(find(&paint(&mut app, vec![]), "划词试验台").is_some());
+
+        // At the size it first opens in, the long pages need no scrolling, and every
+        // title starts on the same line as its caption.
+        window.set(Rect::from_min_size(Pos2::ZERO, super::DEFAULT_SIZE.into()));
+        app.go(Page::Settings(Section::Actions));
+        paint(&mut app, vec![]);
+        whole(&paint(&mut app, vec![]), &commands);
+        app.go(Page::Settings(Section::Trigger));
+        paint(&mut app, vec![]);
+        let page = paint(&mut app, vec![]);
+        whole(&page, &["辅助功能权限", "默认搜索引擎", "DuckDuckGo"]);
+        let left = |name| find(&page, name).unwrap().0.left();
+        for name in ["跨 App 选中即弹出", "无需辅助功能权限", "默认搜索引擎"] {
+            assert!((left(name) - left("辅助功能权限")).abs() < 0.6, "{name}");
+        }
 
         // At 150% zoom the strip is 320 pt wide; the back arrow must still be its own target.
         window.set(Rect::from_min_size(Pos2::ZERO, vec2(320.0, 226.0)));
