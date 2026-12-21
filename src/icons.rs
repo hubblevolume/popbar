@@ -16,6 +16,8 @@ pub enum Glyph {
     Mail,
     Spelling,
     Restore,
+    Settings,
+    Back,
 }
 
 impl From<ActionId> for Glyph {
@@ -57,6 +59,8 @@ impl Glyph {
             Self::Mail => c"envelope",
             Self::Spelling => c"textformat.abc",
             Self::Restore => c"arrow.counterclockwise",
+            Self::Settings => c"gearshape",
+            Self::Back => c"chevron.left",
         }
     }
 }
@@ -70,20 +74,18 @@ fn pixel_aligned_square(rect: Rect, ppp: f32) -> (Rect, usize) {
     (aligned, side_px.min(128.0) as usize)
 }
 
-/// Paint the shared hand-drawn action glyphs at backing resolution, retaining
-/// AppKit system symbols for other controls and extension fallbacks.
-pub fn paint_glyph(painter: &Painter, rect: Rect, glyph: Glyph, color: Color32) {
-    if rect.width().min(rect.height()) <= 0.0 {
-        return;
-    }
-    let ctx = painter.ctx();
-    let (r, pixels) = pixel_aligned_square(rect, ctx.pixels_per_point());
-    let s = r.width();
-    // Quarter-point buckets bound cache growth as zoom or hover scale changes.
-    let points = (s * 4.0).round().max(1.0) as u16;
+/// Rasterize once per on-screen size and keep the texture.
+fn glyph_texture(
+    ctx: &egui::Context,
+    glyph: Glyph,
+    side: f32,
+    pixels: usize,
+) -> Option<egui::TextureHandle> {
+    // Quarter-point buckets bound cache growth as zoom changes.
+    let points = (side * 4.0).round().max(1.0) as u16;
     let id = egui::Id::unique(("popbar-system-glyph", glyph, pixels, points));
     let cached = ctx.data(|data| data.get_temp::<Option<egui::TextureHandle>>(id));
-    let texture = cached.unwrap_or_else(|| {
+    cached.unwrap_or_else(|| {
         let pixels_rgba = if let Some(paths) = glyph.artwork() {
             let mut rgba = vec![0; pixels * pixels * 4];
             raster_action(paths, &mut rgba, pixels);
@@ -100,14 +102,57 @@ pub fn paint_glyph(painter: &Painter, rect: Rect, glyph: Glyph, color: Color32) 
         });
         ctx.data_mut(|data| data.insert_temp(id, result.clone()));
         result
-    });
-    if let Some(texture) = texture {
-        painter.image(
-            texture.id(),
-            r,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            color,
-        );
+    })
+}
+
+fn paint_texture(painter: &Painter, texture: &egui::TextureHandle, rect: Rect, color: Color32) {
+    painter.image(
+        texture.id(),
+        rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        color,
+    );
+}
+
+/// Where a glyph resting in `rest` is painted while it travels through `now`. Resting
+/// glyphs sit on whole pixels; snapping every frame of a two-point move would turn it
+/// into three visible jumps, so motion is applied on top of the snapped rest position.
+fn moving_rect(rest: Rect, now: Rect, ppp: f32) -> Rect {
+    let (aligned, _) = pixel_aligned_square(rest, ppp);
+    let scale = now.width() / rest.width().max(f32::EPSILON);
+    Rect::from_center_size(
+        aligned.center() + (now.center() - rest.center()),
+        aligned.size() * scale,
+    )
+}
+
+/// Like [`paint_glyph`], for a glyph that may be mid-animation away from `rest`.
+pub fn paint_moving_glyph(painter: &Painter, rest: Rect, now: Rect, glyph: Glyph, color: Color32) {
+    if now == rest || rest.width().min(rest.height()) <= 0.0 {
+        paint_glyph(painter, now, glyph, color);
+        return;
+    }
+    let ctx = painter.ctx();
+    let ppp = ctx.pixels_per_point();
+    let (aligned, pixels) = pixel_aligned_square(rest, ppp);
+    if let Some(texture) = glyph_texture(ctx, glyph, aligned.width(), pixels) {
+        paint_texture(painter, &texture, moving_rect(rest, now, ppp), color);
+    } else {
+        paint_glyph(painter, now, glyph, color);
+    }
+}
+
+/// Paint the shared hand-drawn action glyphs at backing resolution, retaining
+/// AppKit system symbols for other controls and extension fallbacks.
+pub fn paint_glyph(painter: &Painter, rect: Rect, glyph: Glyph, color: Color32) {
+    if rect.width().min(rect.height()) <= 0.0 {
+        return;
+    }
+    let ctx = painter.ctx();
+    let (r, pixels) = pixel_aligned_square(rect, ctx.pixels_per_point());
+    let s = r.width();
+    if let Some(texture) = glyph_texture(ctx, glyph, s, pixels) {
+        paint_texture(painter, &texture, r, color);
         return;
     }
     // Original line art is a fallback if AppKit cannot rasterize a symbol.
@@ -317,6 +362,25 @@ impl Glyph {
     }
 }
 
+/// Distance from a point in the 24-unit artwork frame to the nearest pen stroke.
+fn stroke_distance(paths: &[Ink], point: Point) -> f32 {
+    let mut distance_sq = f32::INFINITY;
+    for path in paths {
+        match path {
+            Ink::Line(vertices) => {
+                for pair in vertices.windows(2) {
+                    distance_sq = distance_sq.min(segment_distance_sq(point, pair[0], pair[1]));
+                }
+            }
+            Ink::Ring((x, y), radius) => {
+                let distance = (point.0 - x).hypot(point.1 - y) - radius;
+                distance_sq = distance_sq.min(distance * distance);
+            }
+        }
+    }
+    distance_sq.sqrt()
+}
+
 fn raster_action(paths: &[Ink], rgba: &mut [u8], side: usize) {
     // All nine are built in the same 24-unit frame with one 1.7-unit rounded pen.
     let step = 24.0 / side as f32;
@@ -325,21 +389,7 @@ fn raster_action(paths: &[Ink], rgba: &mut [u8], side: usize) {
             ((i % side) as f32 + 0.5) * step,
             ((i / side) as f32 + 0.5) * step,
         );
-        let mut distance_sq = f32::INFINITY;
-        for path in paths {
-            match path {
-                Ink::Line(vertices) => {
-                    for pair in vertices.windows(2) {
-                        distance_sq = distance_sq.min(segment_distance_sq(point, pair[0], pair[1]));
-                    }
-                }
-                Ink::Ring((x, y), radius) => {
-                    let distance = (point.0 - x).hypot(point.1 - y) - radius;
-                    distance_sq = distance_sq.min(distance * distance);
-                }
-            }
-        }
-        let alpha = (0.5 + (0.85 - distance_sq.sqrt()) / step).clamp(0.0, 1.0);
+        let alpha = (0.5 + (0.85 - stroke_distance(paths, point)) / step).clamp(0.0, 1.0);
         pixel.copy_from_slice(&[255, 255, 255, (255.0 * alpha).round() as u8]);
     }
 }
@@ -374,8 +424,8 @@ pub unsafe extern "C" fn pb_action_glyph_rgba(
     1
 }
 
-/// Paint the same original mark used in Finder and the Dock, directly at the
-/// title bar's backing size so the fold and notch are not resampled.
+/// Paint the same mark used in Finder and the Dock, directly at the title bar's
+/// backing size so its bar and text line are not resampled.
 pub fn paint_app_mark(painter: &Painter, rect: Rect) {
     let ctx = painter.ctx();
     let (rect, side) = pixel_aligned_square(rect, ctx.pixels_per_point());
@@ -399,24 +449,24 @@ pub fn paint_app_mark(painter: &Painter, rect: Rect) {
     );
 }
 
-/// Rasterize the folded bookmark used by the app, Finder and the Dock.
-/// The tiny canvases use dedicated, grid-tuned geometry instead of downsampling
-/// the layered artwork. Only the two defining details (notch and fold) survive.
+/// Rasterize the app icon: an action bar floating over text with its caret.
+/// The tiny canvases use dedicated, grid-tuned geometry instead of downsampling the
+/// layered artwork. What must survive is the lit first action, its neighbours, the
+/// text and the caret.
 pub fn app_icon_rgba(size: usize) -> Vec<u8> {
     let mut rgba = vec![0; size * size * 4];
     let step = 1.0 / size as f32;
-    let mark = match size {
-        0..=16 => MARK_16,
-        17..=32 => MARK_32,
-        _ => MARK_LARGE,
+    let art = match size {
+        0..=16 => ART_16,
+        17..=48 => ART_32,
+        _ => ART_LARGE,
     };
     for y in 0..size {
         for x in 0..size {
             let u = (x as f32 + 0.5) * step;
             let v = (y as f32 + 0.5) * step;
-            let sample = icon_sample(u, v, step, mark, size > 32);
             let i = (y * size + x) * 4;
-            rgba[i..i + 4].copy_from_slice(&sample);
+            rgba[i..i + 4].copy_from_slice(&icon_sample(u, v, step, &art));
         }
     }
     rgba
@@ -425,113 +475,128 @@ pub fn app_icon_rgba(size: usize) -> Vec<u8> {
 type Point = (f32, f32);
 type Rgb = [f32; 3];
 
+/// A rounded box: centre, half size, corner radius.
 #[derive(Clone, Copy)]
-struct Foldmark {
-    body: &'static [Point],
-    fold: &'static [Point],
+struct Pill(Point, Point, f32);
+
+impl Pill {
+    fn distance(self, (x, y): Point) -> f32 {
+        let Pill((cx, cy), (w, h), r) = self;
+        let (qx, qy) = ((x - cx).abs() - w + r, (y - cy).abs() - h + r);
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+    }
 }
 
-const MARK_16: Foldmark = Foldmark {
-    // 16 px anchors: left 4.5, right 11.5, top 3, bottom 12.5;
-    // the three-pixel fold stays readable without a highlight seam.
-    body: &[
-        (0.28125, 0.1875),
-        (0.53125, 0.1875),
-        (0.71875, 0.375),
-        (0.71875, 0.78125),
-        (0.5, 0.625),
-        (0.28125, 0.78125),
-    ],
-    fold: &[(0.53125, 0.1875), (0.71875, 0.375), (0.53125, 0.375)],
+struct IconArt {
+    /// The glass tray behind the actions, where there is room for one.
+    tray: Option<Pill>,
+    /// The highlighted first action.
+    lit: Pill,
+    others: &'static [Pill],
+    frost: f32,
+    text: Pill,
+    caret: Pill,
+}
+
+// 16 px anchors: lit 3-7, neighbour 8-13, rows 4-8; text 3-9 x 11-12, caret 10-11 x 10-13.
+const ART_16: IconArt = IconArt {
+    tray: None,
+    lit: Pill((0.3125, 0.375), (0.125, 0.125), 0.06),
+    others: &[Pill((0.65625, 0.375), (0.15625, 0.125), 0.06)],
+    frost: 0.56,
+    text: Pill((0.375, 0.71875), (0.1875, 0.03125), 0.0),
+    caret: Pill((0.65625, 0.71875), (0.03125, 0.09375), 0.0),
 };
-const MARK_32: Foldmark = Foldmark {
-    // 32 px anchors and a slightly broader jade face than the display mark.
-    body: &[
-        (0.28125, 0.1875),
-        (0.5625, 0.1875),
-        (0.71875, 0.34375),
-        (0.71875, 0.78125),
-        (0.5, 0.65625),
-        (0.28125, 0.78125),
+// 32 px anchors: cells 6-12, 13-19, 20-26, rows 8-15; text 6-18 x 21-23, caret 20-22 x 19-25.
+const ART_32: IconArt = IconArt {
+    tray: None,
+    lit: Pill((0.28125, 0.359375), (0.09375, 0.109375), 0.05),
+    others: &[
+        Pill((0.5, 0.359375), (0.09375, 0.109375), 0.05),
+        Pill((0.71875, 0.359375), (0.09375, 0.109375), 0.05),
     ],
-    fold: &[(0.5625, 0.1875), (0.71875, 0.34375), (0.5625, 0.34375)],
+    frost: 0.50,
+    text: Pill((0.375, 0.6875), (0.1875, 0.03125), 0.02),
+    caret: Pill((0.65625, 0.6875), (0.03125, 0.09375), 0.02),
 };
-const MARK_LARGE: Foldmark = Foldmark {
-    body: &[
-        (0.293, 0.221),
-        (0.308, 0.203),
-        (0.558, 0.203),
-        (0.707, 0.352),
-        (0.707, 0.756),
-        (0.694, 0.773),
-        (0.5, 0.654),
-        (0.306, 0.773),
-        (0.293, 0.756),
+const ART_LARGE: IconArt = IconArt {
+    tray: Some(Pill((0.5, 0.385), (0.325, 0.125), 0.066)),
+    lit: Pill((0.292, 0.385), (0.097, 0.097), 0.044),
+    others: &[
+        Pill((0.5, 0.385), (0.097, 0.097), 0.044),
+        Pill((0.708, 0.385), (0.097, 0.097), 0.044),
     ],
-    fold: &[(0.558, 0.203), (0.707, 0.352), (0.57, 0.352), (0.558, 0.34)],
+    frost: 0.0,
+    text: Pill((0.368, 0.672), (0.173, 0.024), 0.024),
+    caret: Pill((0.612, 0.672), (0.017, 0.082), 0.017),
 };
 
-fn icon_sample(x: f32, y: f32, cell: f32, mark: Foldmark, detailed: bool) -> [u8; 4] {
+fn icon_sample(x: f32, y: f32, cell: f32, art: &IconArt) -> [u8; 4] {
+    const MINT: Rgb = [111.0, 224.0, 175.0];
+    const WHITE: Rgb = [255.0; 3];
     let cover = |d: f32| (0.5 - d / cell).clamp(0.0, 1.0);
-    let tile = |offset: f32| {
-        let qx = (x - 0.5).abs() - 0.225;
-        let qy = (y - 0.483 - offset).abs() - 0.225;
-        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - 0.199
-    };
-    let pixel = (x, y);
+    let tile = |offset: f32| Pill((0.5, 0.483 + offset), (0.424, 0.424), 0.199).distance((x, y));
+    let point = (x, y);
     let face = tile(0.0);
     let a = cover(face);
     let drop = 0.25 * shadow(tile(0.022), 0.049) * (1.0 - a);
     if a + drop < 0.5 / 255.0 {
         return [0; 4];
     }
-    let light = (1.05 - 0.85 * y - 0.24 * x).clamp(0.0, 1.0);
-    let mut rgb = mix_rgb([14.0, 25.0, 29.0], [36.0, 56.0, 56.0], light);
-    if detailed {
-        let inside = cover(face + 0.003);
-        let rim = mix_rgb([30.0, 48.0, 48.0], [80.0, 109.0, 99.0], light);
-        if a > 0.0 {
-            rgb = mix_rgb(rim, rgb, inside / a);
-        }
-        let depth = polygon_distance((x, y - 0.017), mark.body);
-        rgb = mix_rgb(rgb, [5.0, 21.0, 20.0], 0.64 * shadow(depth, 0.022));
-    }
 
-    let body = polygon_distance(pixel, mark.body);
-    let jade = if detailed {
-        let light = (1.05 - 0.84 * y - 0.23 * x).clamp(0.0, 1.0);
-        mix_rgb([28.0, 127.0, 104.0], [131.0, 236.0, 175.0], light)
-    } else {
-        [82.0, 198.0, 150.0]
-    };
-    let inner = polygon_distance(pixel, mark.fold);
-    let amber = if detailed {
-        mix_rgb(
-            [218.0, 140.0, 60.0],
-            [255.0, 211.0, 131.0],
-            (1.0 - (y - 0.203) * 5.4).clamp(0.0, 1.0),
-        )
-    } else {
-        [243.0, 180.0, 91.0]
-    };
-    // Layer an inset under the fold, but interpolate through its shared
-    // diagonal so the silhouette has just one antialiased outer edge.
-    let seam = if detailed && y < 0.372 {
-        mix_rgb(jade, [22.0, 101.0, 83.0], 0.56 * cover(inner - 0.009))
-    } else {
-        jade
-    };
-    let body_alpha = cover(body);
-    if body_alpha > 0.0 {
+    // Graphite glass, lit from above.
+    let fall = ((y - 0.06) / 0.85).clamp(0.0, 1.0);
+    let mut rgb = mix_rgb([66.0, 73.0, 86.0], [21.0, 23.0, 28.0], fall);
+    let mut mint = MINT;
+    if let Some(tray) = art.tray {
+        let rim = (1.0 + face / 0.007).clamp(0.0, 1.0) * (0.36 - 0.26 * fall);
+        rgb = mix_rgb(rgb, WHITE, rim);
+        // The lit action warms the glass around it.
+        let glow = 1.0 - ((x - art.lit.0 .0).hypot(y - art.lit.0 .1) / 0.42).clamp(0.0, 1.0);
+        rgb = mix_rgb(rgb, MINT, 0.18 * glow * glow);
         rgb = mix_rgb(
             rgb,
-            mix_rgb(seam, amber, cover(inner).min(body_alpha) / body_alpha),
-            body_alpha,
+            [8.0, 9.0, 12.0],
+            0.44 * shadow(tray.distance((x, y - 0.024)), 0.08),
+        );
+        let bar = tray.distance(point);
+        let across = ((y - tray.0 .1) / tray.1 .1).clamp(-1.0, 1.0);
+        let edge = (1.0 + bar / 0.006).clamp(0.0, 1.0) * (0.17 - 0.11 * across);
+        rgb = mix_rgb(rgb, WHITE, (0.19 - 0.05 * across + edge) * cover(bar));
+        mint = mix_rgb(
+            [150.0, 242.0, 201.0],
+            [82.0, 202.0, 150.0],
+            (across + 1.0) / 2.0,
         );
     }
 
+    let lit = cover(art.lit.distance(point));
+    rgb = mix_rgb(rgb, mint, lit);
+    for other in art.others {
+        rgb = mix_rgb(rgb, WHITE, art.frost * cover(other.distance(point)));
+    }
+    if art.tray.is_some() {
+        // Real command glyphs once a stroke covers a pixel, plain marks below that.
+        let slots = std::iter::once(&art.lit).chain(art.others);
+        for (slot, glyph) in slots.zip([Glyph::Search, Glyph::Copy, Glyph::Link]) {
+            let (dx, dy) = (x - slot.0 .0, y - slot.0 .1);
+            let distance = if cell < 1.0 / 90.0 {
+                const SIDE: f32 = 0.150;
+                let frame = (dx / SIDE * 24.0 + 12.0, dy / SIDE * 24.0 + 12.0);
+                let paths = glyph.artwork().unwrap_or_default();
+                (stroke_distance(paths, frame) - 1.15) * SIDE / 24.0
+            } else {
+                dx.hypot(dy) - 0.034
+            };
+            let ink = if lit > 0.5 { [12.0, 46.0, 33.0] } else { WHITE };
+            rgb = mix_rgb(rgb, ink, 0.95 * cover(distance));
+        }
+    }
+    rgb = mix_rgb(rgb, WHITE, 0.94 * cover(art.text.distance(point)));
+    rgb = mix_rgb(rgb, MINT, cover(art.caret.distance(point)));
+
     let alpha = a + drop;
-    let rgb = mix_rgb([7.0, 16.0, 21.0], rgb, a / alpha);
+    let rgb = mix_rgb([7.0, 9.0, 12.0], rgb, a / alpha);
     [
         rgb[0].round() as u8,
         rgb[1].round() as u8,
@@ -552,22 +617,6 @@ fn segment_distance_sq((x, y): Point, (ax, ay): Point, (bx, by): Point) -> f32 {
     (px - t * dx).powi(2) + (py - t * dy).powi(2)
 }
 
-fn polygon_distance((x, y): Point, vertices: &[Point]) -> f32 {
-    let mut nearest = f32::INFINITY;
-    let mut inside = false;
-    let mut previous = vertices[vertices.len() - 1];
-    for &point in vertices {
-        nearest = nearest.min(segment_distance_sq((x, y), previous, point));
-        if (point.1 > y) != (previous.1 > y)
-            && x < (previous.0 - point.0) * (y - point.1) / (previous.1 - point.1) + point.0
-        {
-            inside = !inside;
-        }
-        previous = point;
-    }
-    nearest.sqrt() * if inside { -1.0 } else { 1.0 }
-}
-
 fn shadow(distance: f32, spread: f32) -> f32 {
     let t = (0.5 - distance / spread).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -579,7 +628,21 @@ fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
 
 #[cfg(test)]
 mod tests {
-    use super::{app_icon_rgba, pixel_aligned_square, Glyph, Pos2, Rect};
+    use super::{app_icon_rgba, moving_rect, pixel_aligned_square, Glyph, Pos2, Rect};
+
+    #[test]
+    fn moving_glyphs_glide_between_pixels_and_land_on_the_rest_position() {
+        let rest = Rect::from_min_size(Pos2::new(20.3, 11.7), egui::Vec2::splat(16.0));
+        let (aligned, _) = pixel_aligned_square(rest, 2.0);
+        assert!((moving_rect(rest, rest, 2.0).min - aligned.min).length() < 0.001);
+        let mut last = aligned.center().y;
+        for step in 1..=20 {
+            let now = rest.translate(egui::vec2(0.0, -0.1 * step as f32));
+            let y = moving_rect(rest, now, 2.0).center().y;
+            assert!((last - y - 0.1).abs() < 0.001, "uneven step {step}");
+            last = y;
+        }
+    }
 
     #[test]
     fn preview_glyphs_align_to_backing_pixels() {
@@ -618,30 +681,36 @@ mod tests {
     }
 
     #[test]
-    fn app_icon_retains_ink_jade_amber_and_open_notch_at_native_sizes() {
+    fn app_icon_keeps_lit_action_text_and_caret_at_native_sizes() {
         for size in [16, 32, 64, 128, 256, 512, 1024] {
             let rgba = app_icon_rgba(size);
             assert_eq!(rgba.len(), size * size * 4);
             let at = |x: f32, y: f32| {
                 let offset = (((y * size as f32) as usize) * size + (x * size as f32) as usize) * 4;
-                &rgba[offset..offset + 4]
+                <[u8; 4]>::try_from(&rgba[offset..offset + 4]).unwrap()
             };
+            let sum = |p: [u8; 4]| p[..3].iter().map(|&c| i32::from(c)).sum::<i32>();
 
             assert_eq!(at(0.0, 0.0), [0; 4]);
-            let ink = at(0.18, 0.46);
-            let jade = at(0.38, 0.48);
-            let amber = at(0.60, 0.31);
-            let notch = at(0.50, 0.75);
-            assert!(ink[3] == 255 && ink[1] < 80, "{size}px dark ink: {ink:?}");
+            let glass = at(0.5, 0.58);
+            // Beside the magnifier, not on it: that ink is dark by design.
+            let lit = at(0.22, 0.44);
+            let neighbour = at(0.65, 0.40);
+            let text = at(0.42, if size > 32 { 0.672 } else { 0.69 });
+            let caret = at(if size > 32 { 0.612 } else { 0.65 }, 0.69);
+            assert_eq!(glass[3], 255);
+            assert!(sum(glass) < 210, "{size}px graphite: {glass:?}");
+            for mint in [lit, caret] {
+                assert!(
+                    mint[1] > 180 && mint[1] > mint[0] + 45,
+                    "{size}px mint: {mint:?}"
+                );
+            }
             assert!(
-                jade[1] > ink[1] + 88 && jade[1] > jade[0] + 65,
-                "{size}px jade: {jade:?}"
+                sum(neighbour) > sum(glass) + 60,
+                "{size}px bar: {neighbour:?}"
             );
-            assert!(
-                amber[0] > amber[2] + 80 && amber[0] > amber[1] + 33,
-                "{size}px amber: {amber:?}"
-            );
-            assert!(notch[1] < 65, "{size}px open V: {notch:?}");
+            assert!(sum(text) > 600, "{size}px text: {text:?}");
         }
     }
 

@@ -153,13 +153,6 @@ uint32_t pb_symbol_rgba(const char *symbol, uint8_t *rgba, size_t pixels) {
 - (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
 @end
 
-// Decorative layers never intercept pointer hit-testing.
-@interface PBSelectionStroke : CALayer
-@end
-@implementation PBSelectionStroke
-- (CALayer *)hitTest:(CGPoint)point { (void)point; return nil; }
-@end
-
 @class PBPopupButton;
 
 @interface PBPopupView : NSView
@@ -169,17 +162,13 @@ uint32_t pb_symbol_rgba(const char *symbol, uint8_t *rgba, size_t pixels) {
 @property(nonatomic, strong) CALayer *hoverPillLayer;
 @property(nonatomic, strong) NSColor *fillColor;
 @property(nonatomic, strong) CAShapeLayer *rimLayer;
-@property(nonatomic, weak) CALayer *selectionStroke;
 @property(nonatomic, strong) NSMutableArray<PBPopupButton *> *actionButtons;
 @property(nonatomic, weak) PBPopupButton *hoveredButton;
 @property(nonatomic) BOOL pillVisible;
 @property(nonatomic) CGFloat radius;
 @property(nonatomic) uint32_t materialMode;
-@property(nonatomic) uint32_t popupUnder;
 - (BOOL)containsPoint:(NSPoint)point;
 - (void)updateRim;
-- (void)showSelectionStrokeWithColor:(NSColor *)color;
-- (void)cancelSelectionStroke;
 - (void)updateHoverForButton:(PBPopupButton *)button hovered:(BOOL)hovered pressed:(BOOL)pressed animated:(BOOL)animated;
 @end
 
@@ -201,18 +190,70 @@ static NSValue *PBGlyphPose(CALayer *glyph, CGFloat lift, CGFloat scale) {
     return [NSValue valueWithCATransform3D:PBCenteredScaleTransform(glyph, lift, scale)];
 }
 
+static const CGFloat PBSpringStiffness = 520.0, PBSpringDamping = 34.0;
+
+// Components a moving value travels through; transforms are small enough to skip.
+static BOOL PBVector(id value, CGFloat out[2]) {
+    if (![value isKindOfClass:NSValue.class]) return NO;
+    const char *type = [value objCType];
+    if (strcmp(type, @encode(CGPoint)) == 0) {
+        NSPoint p = [value pointValue];
+        out[0] = p.x; out[1] = p.y;
+        return YES;
+    }
+    if (strcmp(type, @encode(CGRect)) == 0) {
+        NSSize size = [value rectValue].size;
+        out[0] = size.width; out[1] = size.height;
+        return YES;
+    }
+    return NO;
+}
+
+// Speed of a running spring, re-expressed for a new journey (from -> to) in Core
+// Animation's unit: fractions of the remaining distance per second. Without it every
+// retarget would stop the pill dead before it sets off again.
+static CGFloat PBCarriedVelocity(CALayer *layer, CAAnimation *running, id from, id to) {
+    if (![running isKindOfClass:CASpringAnimation.class]) return 0;
+    CASpringAnimation *spring = (CASpringAnimation *)running;
+    CGFloat a[2], b[2], c[2], d[2];
+    if (!PBVector(spring.fromValue, a) || !PBVector(spring.toValue, b) ||
+        !PBVector(from, c) || !PBVector(to, d)) return 0;
+    CGFloat dx = d[0] - c[0], dy = d[1] - c[1], length = dx * dx + dy * dy;
+    if (length < 0.25) return 0;
+    CFTimeInterval t = spring.beginTime > 0
+        ? MAX(0, [layer convertTime:CACurrentMediaTime() fromLayer:nil] - spring.beginTime) : 0;
+    CGFloat decay = spring.damping / (2 * spring.mass);
+    CGFloat ringing = spring.stiffness / spring.mass - decay * decay;
+    if (ringing <= 0) return 0;
+    CGFloat w = sqrt(ringing), v0 = spring.initialVelocity;
+    CGFloat rate = exp(-decay * t) *
+        (v0 * cos(w * t) + (decay * (decay - v0) / w + w) * sin(w * t));
+    CGFloat along = rate * ((b[0] - a[0]) * dx + (b[1] - a[1]) * dy) / length;
+    return isfinite(along) ? MAX(-40, MIN(40, along)) : 0;
+}
+
 // Called with implicit actions disabled. One animation owns each property;
 // always install its final model value so detaching a bar needs no cleanup.
+// A spring runs until it has settled: `duration` only times the eased fades.
 static void PBTransition(CALayer *layer, NSString *property, NSString *key,
                          id from, id to, CFTimeInterval duration, BOOL springy) {
     if (!layer) return;
+    CAAnimation *active = [layer animationForKey:key];
+    BOOL retarget = active != nil && !from;
     if (duration > 0 && !from) {
-        CAAnimation *active = [layer animationForKey:key];
         id fallback = [active isKindOfClass:CABasicAnimation.class]
             ? ((CABasicAnimation *)active).fromValue : nil;
         from = active ? ([layer.presentationLayer valueForKey:property] ?: fallback)
                       : [layer valueForKey:property];
     }
+    // Same destination: let the running spring finish instead of restarting it.
+    if (duration > 0 && springy && retarget &&
+        [active isKindOfClass:CASpringAnimation.class] &&
+        [((CASpringAnimation *)active).toValue isEqual:to]) {
+        [layer setValue:to forKey:property];
+        return;
+    }
+    CGFloat velocity = springy && retarget ? PBCarriedVelocity(layer, active, from, to) : 0;
     [layer removeAnimationForKey:key];
     [layer setValue:to forKey:property];
     if (duration <= 0 || [from isEqual:to]) return;
@@ -221,9 +262,10 @@ static void PBTransition(CALayer *layer, NSString *property, NSString *key,
         spring.fromValue = from;
         spring.toValue = to;
         spring.mass = 1.0;
-        spring.stiffness = 520.0;
-        spring.damping = 34.0;
-        spring.duration = duration;
+        spring.stiffness = PBSpringStiffness;
+        spring.damping = PBSpringDamping;
+        spring.initialVelocity = velocity;
+        spring.duration = spring.settlingDuration;
         [layer addAnimation:spring forKey:key];
     } else {
         CABasicAnimation *animation = [CABasicAnimation animationWithKeyPath:property];
@@ -240,10 +282,8 @@ static void PBTransition(CALayer *layer, NSString *property, NSString *key,
 @property(nonatomic, strong) NSTextField *labelView;
 @property(nonatomic, strong) NSColor *foreground;
 @property(nonatomic, strong) NSColor *hoverText;
-@property(nonatomic) NSUInteger buttonIndex;
-- (BOOL)prepareAtWindowPoint:(NSPoint)point entering:(BOOL)entering popupUnder:(BOOL)popupUnder;
-- (void)applyVisualHovered:(BOOL)hovered pressed:(BOOL)pressed neighborOffset:(NSInteger)neighborOffset
-                  duration:(CFTimeInterval)duration entering:(BOOL)entering popupUnder:(BOOL)popupUnder;
+- (void)prepareAtWindowPoint:(NSPoint)point;
+- (void)applyVisualHovered:(BOOL)hovered pressed:(BOOL)pressed duration:(CFTimeInterval)duration;
 - (void)setInkPressed:(BOOL)pressed;
 @end
 
@@ -278,14 +318,11 @@ static void PBTransition(CALayer *layer, NSString *property, NSString *key,
     [self addTrackingArea:_tracking];
 }
 
-- (void)applyVisualHovered:(BOOL)hovered pressed:(BOOL)pressed neighborOffset:(NSInteger)neighborOffset
-                  duration:(CFTimeInterval)duration entering:(BOOL)entering popupUnder:(BOOL)popupUnder {
+- (void)applyVisualHovered:(BOOL)hovered pressed:(BOOL)pressed duration:(CFTimeInterval)duration {
     BOOL isPressed = pressed && self.enabled;
     BOOL isSelected = self.enabled && (hovered || isPressed);
     BOOL motion = self.enabled && !PBReduceMotion();
     BOOL lifted = motion && hovered && !isPressed;
-    BOOL neighborLift = motion && !hovered && !isPressed && neighborOffset != 0;
-    BOOL appear = motion && entering && !isSelected;
     if (!motion || isPressed) duration = 0;
 
     NSColor *ink = isSelected ? _hoverText : _foreground;
@@ -295,46 +332,9 @@ static void PBTransition(CALayer *layer, NSString *property, NSString *key,
 
     CALayer *glyph = _glyphView.layer;
     if (!glyph) return;
-    CGFloat targetLift = lifted ? 1.5 : (neighborLift ? 0.45 : 0.0);
-    CGFloat targetScale = lifted ? 1.09 : (neighborLift ? 1.025 : 1.0);
-    CGFloat enterShift = popupUnder ? -1.5 : 1.5;
-    if (appear) {
-        CFTimeInterval delay = MIN(self.buttonIndex * 0.012, 0.072);
-        CFTimeInterval localDuration = 0.145;
-        NSValue *fromPose = PBGlyphPose(glyph, enterShift, 0.90);
-        NSValue *toPose = PBGlyphPose(glyph, targetLift, targetScale);
-        [glyph removeAnimationForKey:@"popbar.glyphPose"];
-        [glyph removeAnimationForKey:@"popbar.glyphOpacity"];
-        [glyph setValue:toPose forKey:@"transform"];
-        [glyph setValue:@1.f forKey:@"opacity"];
-
-        CABasicAnimation *poseAnim = [CABasicAnimation animationWithKeyPath:@"transform"];
-        poseAnim.fromValue = fromPose;
-        poseAnim.toValue = toPose;
-        poseAnim.duration = localDuration;
-        poseAnim.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-        if (delay > 0) {
-            poseAnim.beginTime = [glyph convertTime:CACurrentMediaTime() fromLayer:nil] + delay;
-            poseAnim.fillMode = kCAFillModeBackwards;
-        }
-        [glyph addAnimation:poseAnim forKey:@"popbar.glyphPose"];
-
-        CABasicAnimation *opAnim = [CABasicAnimation animationWithKeyPath:@"opacity"];
-        opAnim.fromValue = @0.72f;
-        opAnim.toValue = @1.f;
-        opAnim.duration = localDuration;
-        opAnim.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-        if (delay > 0) {
-            opAnim.beginTime = [glyph convertTime:CACurrentMediaTime() fromLayer:nil] + delay;
-            opAnim.fillMode = kCAFillModeBackwards;
-        }
-        [glyph addAnimation:opAnim forKey:@"popbar.glyphOpacity"];
-    } else {
-        PBTransition(glyph, @"transform", @"popbar.glyphPose", nil,
-                     PBGlyphPose(glyph, targetLift, targetScale),
-                     duration, duration > 0);
-        PBTransition(glyph, @"opacity", @"popbar.glyphOpacity", nil, @1.f, duration, NO);
-    }
+    PBTransition(glyph, @"transform", @"popbar.glyphPose", nil,
+                 PBGlyphPose(glyph, lifted ? 1.0 : 0.0, lifted ? 1.05 : 1.0),
+                 duration, YES);
 }
 
 - (void)setInkPressed:(BOOL)pressed {
@@ -349,7 +349,6 @@ static void PBTransition(CALayer *layer, NSString *property, NSString *key,
     if (pressed == _inkPressed) return;
     _inkPressed = pressed;
     PBPopupView *bar = (PBPopupView *)self.superview;
-    if (pressed) [bar cancelSelectionStroke];
     [bar updateHoverForButton:(_hovered || pressed) ? self : nil
                        hovered:_hovered
                        pressed:pressed
@@ -377,22 +376,19 @@ static void PBTransition(CALayer *layer, NSString *property, NSString *key,
            [bar containsPoint:[bar convertPoint:point fromView:nil]];
 }
 
-- (BOOL)prepareAtWindowPoint:(NSPoint)point entering:(BOOL)entering popupUnder:(BOOL)popupUnder {
+- (void)prepareAtWindowPoint:(NSPoint)point {
     _hovered = [self containsWindowPoint:point];
     if (_hovered) {
         PBPopupView *bar = (PBPopupView *)self.superview;
         [bar updateHoverForButton:self hovered:YES pressed:NO animated:NO];
     }
-    [self applyVisualHovered:_hovered pressed:NO neighborOffset:0
-                    duration:0 entering:entering popupUnder:popupUnder];
-    return _hovered;
+    [self applyVisualHovered:_hovered pressed:NO duration:0];
 }
 
 - (void)setPointerHovered:(BOOL)hovered {
     if (_hovered == hovered) return;
     _hovered = hovered;
     PBPopupView *bar = (PBPopupView *)self.superview;
-    if (hovered) [bar cancelSelectionStroke];
     if (hovered) {
         [bar updateHoverForButton:self hovered:YES pressed:_inkPressed animated:YES];
     } else if (bar.hoveredButton == self) {
@@ -451,61 +447,6 @@ static void PBTransition(CALayer *layer, NSString *property, NSString *key,
     if (path) CGPathRelease(path);
 }
 
-- (void)cancelSelectionStroke {
-    CALayer *stroke = _selectionStroke;
-    if (!stroke) return;
-    _selectionStroke = nil;
-    [stroke removeFromSuperlayer];
-    [stroke removeAllAnimations];
-}
-
-- (void)showSelectionStrokeWithColor:(NSColor *)color {
-    CALayer *host = self.layer;
-    CGRect b = host.bounds;
-    CGFloat h = 1.5, inset = 1.5;
-    CGFloat w = MIN(68, 0.40 * CGRectGetWidth(b));
-    if (w <= 0 || CGRectGetHeight(b) < 2 * inset + h) return;
-    CGFloat r = MIN(_radius, MIN(CGRectGetWidth(b), CGRectGetHeight(b)) / 2);
-    if (r > inset) w = MIN(w, CGRectGetWidth(b) - 2 * (r - sqrt(inset * (2 * r - inset))));
-
-    CALayer *stroke = [PBSelectionStroke layer];
-    stroke.name = @"popbar.selectionStroke";
-    stroke.bounds = CGRectMake(0, 0, w, h);
-    BOOL placeAtBottom = !_popupUnder;
-    CGFloat yPos = (host.contentsAreFlipped == placeAtBottom)
-        ? CGRectGetMaxY(b) - inset - h / 2
-        : CGRectGetMinY(b) + inset + h / 2;
-    stroke.position = CGPointMake(CGRectGetMidX(b), yPos);
-    stroke.backgroundColor = [color colorWithAlphaComponent:1].CGColor;
-    stroke.cornerRadius = h / 2;
-    stroke.zPosition = 2;
-    stroke.opacity = 0;
-    CABasicAnimation *grow = [CABasicAnimation animationWithKeyPath:@"bounds.size.width"];
-    grow.fromValue = @(MIN(w, 8));
-    grow.toValue = @(w);
-    grow.duration = 0.125;
-    grow.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-    CAKeyframeAnimation *fade = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
-    fade.values = @[@0.55, @0.55, @0];
-    fade.keyTimes = @[@0, @0.5, @1];
-    fade.duration = 0.175;
-
-    __weak PBPopupView *owner = self;
-    __weak CALayer *original = stroke;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    [CATransaction setCompletionBlock:^{
-        PBPopupView *bar = owner;
-        CALayer *finished = original;
-        if (finished && bar.selectionStroke == finished) [bar cancelSelectionStroke];
-    }];
-    [host addSublayer:stroke];
-    _selectionStroke = stroke;
-    [stroke addAnimation:grow forKey:@"popbar.signatureExpand"];
-    [stroke addAnimation:fade forKey:@"popbar.signatureFade"];
-    [CATransaction commit];
-}
-
 - (void)updateHoverForButton:(PBPopupButton *)button hovered:(BOOL)hovered pressed:(BOOL)pressed animated:(BOOL)animated {
     BOOL active = button != nil && button.enabled && (hovered || pressed);
     BOOL motion = animated && !PBReduceMotion();
@@ -534,6 +475,10 @@ static void PBTransition(CALayer *layer, NSString *property, NSString *key,
                 [_hoverPillLayer setValue:targetTransform forKey:@"transform"];
                 _hoverPillLayer.opacity = targetOpacity;
             } else if (!wasVisible) {
+                // It reappears in place: a glide left over from before it faded must not
+                // carry it on towards the old button.
+                [_hoverPillLayer removeAnimationForKey:@"popbar.pillPos"];
+                [_hoverPillLayer removeAnimationForKey:@"popbar.pillBounds"];
                 _hoverPillLayer.position = targetPos;
                 _hoverPillLayer.bounds = targetBounds;
                 PBTransition(_hoverPillLayer, @"transform", @"popbar.pillTransform",
@@ -562,19 +507,9 @@ static void PBTransition(CALayer *layer, NSString *property, NSString *key,
         }
     }
 
-    NSUInteger hoveredIdx = active ? [_actionButtons indexOfObjectIdenticalTo:button] : NSNotFound;
-    for (NSUInteger i = 0; i < _actionButtons.count; ++i) {
-        PBPopupButton *btn = _actionButtons[i];
+    for (PBPopupButton *btn in _actionButtons) {
         BOOL isThis = (btn == button) && active;
-        NSInteger neighbor = 0;
-        if (active && hoveredIdx != NSNotFound && !pressed && !isThis && btn.enabled) {
-            if (i + 1 == hoveredIdx || hoveredIdx + 1 == i) {
-                neighbor = (i < hoveredIdx) ? -1 : 1;
-            }
-        }
-        CFTimeInterval dur = motion ? (isThis ? 0.14 : 0.10) : 0.0;
-        [btn applyVisualHovered:isThis pressed:(isThis && pressed) neighborOffset:neighbor
-                       duration:dur entering:NO popupUnder:_popupUnder];
+        [btn applyVisualHovered:isThis pressed:(isThis && pressed) duration:motion ? 0.14 : 0.0];
     }
     [CATransaction commit];
 }
@@ -648,7 +583,6 @@ static PBPopupView *PBMakeBar(PBPopupPanel *panel, NSSize size, const PBStyle *s
     bar.wantsLayer = YES;
     bar.radius = isfinite(style->radius) ? MAX(0, style->radius) : 0;
     bar.materialMode = style->material_mode;
-    bar.popupUnder = style->popup_under;
     bar.actionButtons = [NSMutableArray arrayWithCapacity:count];
     bar.layer.cornerRadius = bar.radius;
     bar.layer.cornerCurve = kCACornerCurveContinuous;
@@ -735,7 +669,6 @@ static PBPopupView *PBMakeBar(PBPopupPanel *panel, NSSize size, const PBStyle *s
         button.title = @"";
         button.foreground = foreground;
         button.hoverText = hoverText;
-        button.buttonIndex = bar.actionButtons.count;
         button.toolTip = items[i].enabled ? title : [title stringByAppendingString:@" · 暂不可用"];
         [button setAccessibilityLabel:title];
         button.enabled = items[i].enabled != 0;
@@ -870,7 +803,9 @@ void pb_panel_show(void *handle, double x, double y, const PBStyle *style,
             PBHideNow(panel);
             return;
         }
-        BOOL entering = !panel.visible || panel.alphaValue < 0.99;
+        // A visible bar that is only refreshed stays put; one summoned somewhere else enters.
+        BOOL moved = hypot(NSMidX(frame) - NSMidX(panel.frame), NSMinY(frame) - NSMinY(panel.frame)) > 24;
+        BOOL entering = !panel.visible || panel.alphaValue < 0.99 || moved;
         BOOL passive = style->passive != 0;
         NSUInteger generation = ++panel.generation;
         PBResetPanelAlpha(panel);
@@ -884,20 +819,11 @@ void pb_panel_show(void *handle, double x, double y, const PBStyle *style,
         if (panel.generation != generation) return;
         [bar updateRim];
         if (!passive) {
-            BOOL hasEnabled = NO, initiallyHovered = NO;
             [CATransaction begin];
             [panel displayIfNeeded];
             if (panel.generation != generation) { [CATransaction commit]; return; }
             NSPoint pointer = panel.mouseLocationOutsideOfEventStream;
-            for (PBPopupButton *button in bar.actionButtons) {
-                if (button.enabled) hasEnabled = YES;
-                if ([button prepareAtWindowPoint:pointer entering:entering popupUnder:(style->popup_under != 0)]) {
-                    initiallyHovered = YES;
-                }
-            }
-            if (entering && hasEnabled && !initiallyHovered && !PBReduceMotion()) {
-                [bar showSelectionStrokeWithColor:PBColor(style->foreground)];
-            }
+            for (PBPopupButton *button in bar.actionButtons) [button prepareAtWindowPoint:pointer];
             [CATransaction commit];
         }
         if (panel.generation != generation) return;
@@ -914,7 +840,7 @@ void pb_panel_show(void *handle, double x, double y, const PBStyle *style,
             [layer setValue:rest forKey:@"transform"];
             layer.opacity = 1.0;
             CASpringAnimation *scale = [CASpringAnimation animationWithKeyPath:@"transform"];
-            scale.fromValue = [NSValue valueWithCATransform3D:PBCenteredScaleTransform(layer, 0, 0.93)];
+            scale.fromValue = [NSValue valueWithCATransform3D:PBCenteredScaleTransform(layer, 0, 0.95)];
             scale.toValue = rest;
             scale.mass = 1.0;
             scale.stiffness = 460.0;

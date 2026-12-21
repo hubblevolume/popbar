@@ -151,16 +151,9 @@ static void AssertMotion(void *panel, NSPanel *w, double x, double y, PBStyle st
 
     if (reduced) {
         assert(bar.layer.animationKeys.count == 0 && CATransform3DIsIdentity(bar.layer.transform));
-        assert(![bar valueForKey:@"selectionStroke"]);
     } else {
         AnimOfKind(bar.layer, @"popbar.panelEnterScale", @"transform", CASpringAnimation.class);
         Anim(bar.layer, @"popbar.panelEnterOpacity", @"opacity", 0.095);
-        CALayer *stroke = [bar valueForKey:@"selectionStroke"];
-        assert(stroke.superlayer == bar.layer && stroke.opacity == 0);
-        CABasicAnimation *grow = Anim(stroke, @"popbar.signatureExpand", @"bounds.size.width", .125);
-        assert([grow.fromValue doubleValue] == 8 && [grow.toValue doubleValue] == 68);
-        CAKeyframeAnimation *fade = (id)[stroke animationForKey:@"popbar.signatureFade"];
-        assert([fade.keyPath isEqualToString:@"opacity"] && fabs(fade.duration - .175) < .0001);
     }
 
     NSPoint p = NSMakePoint(NSMidX(a.frame), NSMidY(a.frame));
@@ -170,10 +163,9 @@ static void AssertMotion(void *panel, NSPanel *w, double x, double y, PBStyle st
     NSRect hit = a.frame, panelFrame = w.frame;
 
     assert(!NSApp.active);
-    Drain(0.65);
+    Drain(0.90);
     assert(!NSApp.active);
     AssertIdleLayers(bar);
-    assert(![bar valueForKey:@"selectionStroke"]);
 
     Move(a, p);
     assert(!NSApp.active);
@@ -185,10 +177,9 @@ static void AssertMotion(void *panel, NSPanel *w, double x, double y, PBStyle st
         assert(CATransform3DIsIdentity(g.transform) && pill.animationKeys.count == 0 && g.animationKeys.count == 0);
     } else {
         AnimOfKind(g, @"popbar.glyphPose", @"transform", CASpringAnimation.class);
-        assert(fabs(g.transform.m11 - 1.09) < .001 && fabs(g.transform.m22 - 1.09) < .001);
-        assert(fabs((hover.y - rest.y) - (g.superlayer.contentsAreFlipped ? -1.5 : 1.5)) < .001);
-        // Immediate enabled neighbor responds gently without changing hit rects.
-        assert(fabs(Glyph(b).transform.m11 - 1.025) < .001);
+        assert(fabs(g.transform.m11 - 1.05) < .001 && fabs(g.transform.m22 - 1.05) < .001);
+        assert(fabs((hover.y - rest.y) - (g.superlayer.contentsAreFlipped ? -1.0 : 1.0)) < .001);
+        assert(CATransform3DIsIdentity(Glyph(b).transform)); // only the hovered icon moves
     }
     assert(NSEqualRects(a.frame, hit) && NSEqualRects(w.frame, panelFrame) && [bar hitTest:p] == a);
     AssertFixedInk(a);
@@ -198,14 +189,46 @@ static void AssertMotion(void *panel, NSPanel *w, double x, double y, PBStyle st
     Move(a, q);
     assert(pill.opacity == 1.0 && pill.position.x > firstPillX + 10.0);
     if (!reduced) {
-        AnimOfKind(pill, @"popbar.pillPos", @"position", CASpringAnimation.class);
+        // The spring runs until it settles; a shorter duration would end in a visible snap.
+        CASpringAnimation *glide = (id)AnimOfKind(pill, @"popbar.pillPos", @"position", CASpringAnimation.class);
+        assert(glide.initialVelocity == 0 && fabs(glide.duration - glide.settlingDuration) < .001);
+        // Turning back mid-glide keeps the momentum instead of stopping dead.
+        Drain(0.05);
+        Move(a, p);
+        Move(b, p);
+        CASpringAnimation *back = (id)AnimOfKind(pill, @"popbar.pillPos", @"position", CASpringAnimation.class);
+        assert(back != glide && back.initialVelocity < 0);
+        assert(fabs(back.duration - back.settlingDuration) < .001);
+        Move(b, q);
+        Move(a, q);
     }
     Move(off, q);
     Move(a, p);
     Move(b, p);
     assert(pill.opacity == 1.0);
     assert(Glyph(off).animationKeys.count == 0 && CATransform3DIsIdentity(Glyph(off).transform));
-    Drain(0.45);
+    Drain(1.00);
+    AssertIdleLayers(bar);
+
+    // Leave mid-glide, let the pill fade, come back on the first button: it reappears
+    // there, with nothing left of the old journey, and can still travel on.
+    CGFloat homeX = pill.position.x;
+    Move(b, q);
+    Move(a, q);
+    CGFloat awayX = pill.position.x;
+    NSPoint gone = NSMakePoint(-25, -25);
+    Move(a, gone);
+    Move(b, gone);
+    Drain(0.13);
+    Move(a, p);
+    assert([pill animationForKey:@"popbar.pillPos"] == nil);
+    assert(fabs(pill.position.x - homeX) < .001);
+    Move(b, q);
+    Move(a, q);
+    assert(fabs(pill.position.x - awayX) < .001);
+    Move(a, p);
+    Move(b, p);
+    Drain(1.00);
     AssertIdleLayers(bar);
     AssertPressAndRelease(a, reduced);
 
@@ -221,15 +244,14 @@ static void AssertMotion(void *panel, NSPanel *w, double x, double y, PBStyle st
     assert(!NSApp.active);
     assert(pb_panel_take_click(panel) == -1);
 
-    // Opening directly under pointer shows pill immediately without entrance stroke.
+    // Opening directly under pointer shows pill immediately.
     initialPointer = p;
     pb_panel_hide(panel);
     pb_panel_show(panel, x, y, &style, items, 3);
     bar = w.contentView;
-    assert(![bar valueForKey:@"selectionStroke"]);
     assert(HoverPill(bar).opacity == 1.0);
     NSButton *underPointer = ActionButtons(bar)[0];
-    assert(fabs(Glyph(underPointer).transform.m11 - (reduced ? 1.0 : 1.09)) < .001);
+    assert(fabs(Glyph(underPointer).transform.m11 - (reduced ? 1.0 : 1.05)) < .001);
 
     // Custom material mode skips NSVisualEffectView backdrop.
     PBStyle custom = style;

@@ -132,6 +132,46 @@ uint32_t pb_visible_frame(double x, double y, double *frame) {
     }
 }
 
+uint32_t pb_reduce_transparency(void) {
+    @autoreleasepool { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency; }
+}
+
+@interface PBWindowGlass : NSVisualEffectView
+@end
+@implementation PBWindowGlass
+- (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+@end
+
+// mode: 0 = none, 1 = light, 2 = dark. The blur is a sibling *below* the content
+// view: as a child it would sit above the Metal layer egui draws into.
+uint32_t pb_window_set_glass(void *handle, uint32_t mode) {
+    if (!handle) return 0;
+    @autoreleasepool {
+        NSView *content = (__bridge NSView *)handle;
+        NSView *frame = content.superview;
+        if (!content.window || !frame) return 0;
+        PBWindowGlass *glass = nil;
+        for (NSView *view in frame.subviews) {
+            if ([view isKindOfClass:PBWindowGlass.class]) glass = (PBWindowGlass *)view;
+        }
+        if (mode == 0) {
+            [glass removeFromSuperview];
+            return 1;
+        }
+        if (!glass) {
+            glass = [[PBWindowGlass alloc] initWithFrame:content.frame];
+            glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            glass.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+            glass.state = NSVisualEffectStateActive;
+            [frame addSubview:glass positioned:NSWindowBelow relativeTo:content];
+        }
+        glass.material = mode == 2 ? NSVisualEffectMaterialHUDWindow : NSVisualEffectMaterialPopover;
+        glass.appearance = [NSAppearance appearanceNamed:
+            mode == 2 ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+        return 1;
+    }
+}
+
 uint32_t pb_reduce_motion(void) {
     @autoreleasepool { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
 }

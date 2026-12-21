@@ -1,6 +1,8 @@
 use egui::Pos2;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // Actions
@@ -295,9 +297,10 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        let Some(path) = settings_path() else {
-            return Self::fresh();
-        };
+        settings_path().map_or_else(Self::fresh, |path| Self::load_from(&path))
+    }
+
+    fn load_from(path: &Path) -> Self {
         let Ok(text) = std::fs::read_to_string(path) else {
             return Self::fresh();
         };
@@ -306,26 +309,20 @@ impl Settings {
         settings
     }
 
+    /// Queue the current settings for the background writer. The interface thread only
+    /// serializes: `sync_all` waits for the disk and would stall the animation that the
+    /// very same click just started. Call [`flush_settings`] before the process exits.
     pub fn save(&self) {
-        use std::io::Write as _;
-
-        let Some(path) = settings_path() else { return };
-        let Some(dir) = path.parent() else { return };
-        if std::fs::create_dir_all(dir).is_err() {
-            return;
+        if let Some(path) = settings_path() {
+            self.save_to(path);
         }
+    }
+
+    fn save_to(&self, path: PathBuf) {
         let Ok(text) = serde_json::to_string_pretty(self) else {
             return;
         };
-        let tmp = dir.join(format!("settings.json.tmp.{}", std::process::id()));
-        let write_ok = std::fs::File::create(&tmp).and_then(|mut file| {
-            file.write_all(text.as_bytes())?;
-            let _ = file.sync_all();
-            Ok(())
-        });
-        if write_ok.is_err() || std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        WRITER.submit(path, text);
     }
 
     fn sanitize(&mut self) {
@@ -439,7 +436,126 @@ pub fn support_dir() -> Option<PathBuf> {
 }
 
 fn settings_path() -> Option<PathBuf> {
+    // Tests run in parallel inside the developer's own account, and swapping HOME is
+    // process-wide. They get no default path at all, so none can reach real settings.
+    if cfg!(test) {
+        return None;
+    }
     Some(support_dir()?.join("settings.json"))
+}
+
+/// Replace the settings file atomically, so a crash leaves the old or the new one.
+fn write_settings(path: &Path, text: &str) -> bool {
+    use std::io::Write as _;
+
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let tmp = dir.join(format!("settings.json.tmp.{}", std::process::id()));
+    let write_ok = std::fs::File::create(&tmp).and_then(|mut file| {
+        file.write_all(text.as_bytes())?;
+        let _ = file.sync_all();
+        Ok(())
+    });
+    let saved = write_ok.is_ok() && std::fs::rename(&tmp, path).is_ok();
+    if !saved {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    saved
+}
+
+/// One background thread owns the settings file. Only the newest snapshot is kept, so a
+/// burst of changes costs one write and an older one can never land last.
+struct Writer {
+    state: Mutex<WriterState>,
+    changed: Condvar,
+}
+
+struct WriterState {
+    pending: Option<(PathBuf, String)>,
+    /// The newest snapshot, if writing it failed; the next flush tries it again.
+    unsaved: Option<(PathBuf, String)>,
+    writing: bool,
+    running: bool,
+}
+
+static WRITER: Writer = Writer {
+    state: Mutex::new(WriterState {
+        pending: None,
+        unsaved: None,
+        writing: false,
+        running: false,
+    }),
+    changed: Condvar::new(),
+};
+
+impl Writer {
+    fn lock(&self) -> MutexGuard<'_, WriterState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn submit(&'static self, path: PathBuf, text: String) {
+        let mut state = self.lock();
+        if !state.running {
+            state.running = std::thread::Builder::new()
+                .name("popbar-settings".into())
+                .spawn(move || self.run())
+                .is_ok();
+        }
+        if state.running {
+            state.pending = Some((path, text));
+            state.unsaved = None;
+            self.changed.notify_all();
+        } else {
+            // No thread available: slow, but never lost.
+            state.unsaved = (!write_settings(&path, &text)).then_some((path, text));
+        }
+    }
+
+    fn run(&self) {
+        let mut state = self.lock();
+        loop {
+            if let Some((path, text)) = state.pending.take() {
+                state.writing = true;
+                drop(state);
+                let saved = write_settings(&path, &text);
+                state = self.lock();
+                state.writing = false;
+                // A newer snapshot is already waiting: that one is what must be saved.
+                if !saved && state.pending.is_none() {
+                    state.unsaved = Some((path, text));
+                }
+                self.changed.notify_all();
+            } else {
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+
+    fn flush(&self, limit: Duration) -> bool {
+        let mut state = self.lock();
+        if state.running && state.pending.is_none() {
+            state.pending = state.unsaved.take();
+            self.changed.notify_all();
+        }
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, limit, |s| s.pending.is_some() || s.writing)
+            .unwrap_or_else(PoisonError::into_inner);
+        state.pending.is_none() && !state.writing && state.unsaved.is_none()
+    }
+}
+
+/// Wait until every queued change is on disk, retrying one that failed. Returns whether
+/// the newest settings really were written.
+pub fn flush_settings() -> bool {
+    WRITER.flush(Duration::from_secs(5))
 }
 
 // ---------------------------------------------------------------------------
@@ -667,7 +783,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_save_atomically_and_reload_under_temporary_home() {
+    fn settings_save_atomically_and_reload_from_an_explicit_path() {
         let dir = std::env::temp_dir().join(format!(
             "popbar-settings-test-{}-{}",
             std::process::id(),
@@ -676,29 +792,41 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let prev = std::env::var_os("HOME");
-        std::env::set_var("HOME", &dir);
+        let path = dir.join("settings.json");
+        assert!(super::settings_path().is_none(), "tests have no real path");
 
         let mut settings = Settings::fresh();
         settings.search_engine = SearchEngine::DuckDuckGo;
         settings.global_hotkey_enabled = true;
         settings.global_hotkey_preset = HotkeyPreset::OptionSpace;
-        settings.save();
+        settings.save_to(path.clone());
+        assert!(super::flush_settings());
 
-        let reloaded = Settings::load();
+        // A burst must end with the newest snapshot, whatever the writer coalesced.
+        for step in 0..=40 {
+            settings.popup_size = step as f32 / 40.0;
+            settings.save_to(path.clone());
+        }
+        assert!(super::flush_settings());
+
+        let reloaded = Settings::load_from(&path);
+        assert_eq!(reloaded.popup_size, 1.0);
         assert_eq!(reloaded.search_engine, SearchEngine::DuckDuckGo);
         assert!(reloaded.global_hotkey_enabled);
         assert_eq!(reloaded.global_hotkey_preset, HotkeyPreset::OptionSpace);
-        let support = super::support_dir().unwrap();
-        assert!(!support
+        assert!(!dir
             .join(format!("settings.json.tmp.{}", std::process::id()))
             .exists());
 
-        match prev {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
+        // A write that cannot succeed is reported, then retried once the way is clear.
+        let blocker = dir.join("blocked");
+        std::fs::write(&blocker, "a file where a folder is needed").unwrap();
+        let nested = blocker.join("settings.json");
+        settings.save_to(nested.clone());
+        assert!(!super::flush_settings());
+        std::fs::remove_file(&blocker).unwrap();
+        assert!(super::flush_settings());
+        assert!(nested.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

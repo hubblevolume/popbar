@@ -1,8 +1,8 @@
 use crate::anim::{self, SpringConfig};
 use crate::theme::{mix, Palette};
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Response, Sense, Stroke,
-    StrokeKind, Ui, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui,
+    Vec2,
 };
 
 pub fn switch(ui: &mut Ui, on: &mut bool, name: &str, pal: &Palette) -> Response {
@@ -21,8 +21,10 @@ pub fn switch(ui: &mut Ui, on: &mut bool, name: &str, pal: &Palette) -> Response
         f32::from(*on),
         SpringConfig::SNAPPY,
         instant,
-    )
-    .clamp(0.0, 1.0);
+    );
+    // The knob may lean half a point past its stop; colour never overshoots.
+    let knob_t = t.clamp(-0.05, 1.05);
+    let t = t.clamp(0.0, 1.0);
 
     // Keep the clickable target 24 pt tall and right-aligned, painting a 32x18 pt macOS pill.
     let track = Rect::from_min_size(
@@ -34,9 +36,9 @@ pub fn switch(ui: &mut Ui, on: &mut bool, name: &str, pal: &Palette) -> Response
     let pressed = resp.is_pointer_button_down_on();
 
     let off_fill = if pal.dark {
-        Color32::from_rgb(56, 66, 61)
+        Color32::from_rgb(66, 71, 80)
     } else {
-        Color32::from_rgb(212, 218, 210)
+        Color32::from_rgb(206, 211, 218)
     };
     let track_fill = mix(off_fill, pal.accent, t);
     let track_fill = if hover {
@@ -68,7 +70,7 @@ pub fn switch(ui: &mut Ui, on: &mut bool, name: &str, pal: &Palette) -> Response
     let knob_h = if pressed { 13.0 } else { 14.0 };
     let knob_w = knob_h + 2.2 * mid_motion;
     let travel = (track.width() - 4.0 - knob_w).max(0.0);
-    let knob_left = track.left() + 2.0 + travel * t;
+    let knob_left = track.left() + 2.0 + travel * knob_t;
     let knob = Rect::from_min_size(
         Pos2::new(knob_left, track.center().y - knob_h * 0.5),
         Vec2::new(knob_w, knob_h),
@@ -203,11 +205,8 @@ pub fn segmented(
             seg.center(),
             Align2::CENTER_CENTER,
             *label,
-            if *selected == index {
-                crate::theme::label_font(12.5)
-            } else {
-                FontId::proportional(12.5)
-            },
+            // One weight for every segment: only the ink changes, so no label jumps.
+            crate::theme::label_font(12.5),
             color,
         );
     }
@@ -247,14 +246,7 @@ pub fn button(ui: &mut Ui, text: &str, primary: bool, pal: &Palette) -> Response
         rect.shrink(0.55 * press)
     };
     let (base, label) = if primary {
-        (
-            pal.accent,
-            if pal.dark {
-                pal.window_bg
-            } else {
-                Color32::WHITE
-            },
-        )
+        (pal.accent, pal.on_accent)
     } else {
         (pal.control_bg, pal.text)
     };

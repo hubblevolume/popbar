@@ -107,18 +107,23 @@ fn main() -> eframe::Result<()> {
         }
         login::migrate_legacy_agent();
     }
-    let normal_size = [520.0, 332.0];
-    let min_size = [480.0, 310.0];
+    // The title bar is part of the content view, so its strip is added to each height.
+    let normal_size = [560.0, 432.0 + app::TITLE_BAR];
+    let min_size = [480.0, 310.0 + app::TITLE_BAR];
     let viewport = egui::ViewportBuilder::default()
         .with_title(APP_TITLE)
         .with_inner_size(if capturing && shot_small {
             min_size
         } else if capturing && shot_tall {
-            [520.0, 900.0]
+            [560.0, 900.0]
         } else {
             normal_size
         })
         .with_min_inner_size(min_size)
+        .with_transparent(true)
+        .with_fullsize_content_view(true)
+        .with_titlebar_shown(false)
+        .with_title_shown(false)
         .with_icon(Arc::new(icon));
 
     let mut options = eframe::NativeOptions {

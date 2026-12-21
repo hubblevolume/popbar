@@ -506,12 +506,13 @@ fn sample(ui: &mut Ui, draft: &Draft, settings: &Settings, pal: &Palette) -> f32
     let cfg = PopupConfig::update(settings.popup_size);
     label(ui, "浮条样张", pal);
     let (rect, _) = ui.allocate_exact_size(
-        vec2(ui.available_width(), cfg.button_height + 8.0),
+        vec2(ui.available_width(), cfg.button_height + 6.0),
         Sense::hover(),
     );
     if ui.is_rect_visible(rect) {
         let p = ui.painter_at(rect);
-        p.rect_filled(rect, 6, pal.group_bg);
+        // Opaque on purpose: the contrast warning is computed against this very tone.
+        p.rect_filled(rect, 7, pal.group_bg);
         let width = (rect.width() - 10.0).clamp(24.0, 230.0);
         let bar = Rect::from_center_size(rect.center(), vec2(width, cfg.button_height));
         p.rect_filled(bar, cfg.corner_radius, colors.fill);
@@ -590,9 +591,9 @@ pub(super) fn show(
     let mut apply = false;
     let mut cancel = false;
     egui::Frame::new()
-        .inner_margin(6.0)
-        .fill(pal.group_bg)
-        .corner_radius(7)
+        .inner_margin(egui::Margin::symmetric(6, 4))
+        .fill(pal.glass_group)
+        .corner_radius(8)
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(

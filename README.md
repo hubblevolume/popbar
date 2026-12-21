@@ -21,9 +21,10 @@ the menu-bar status item, Accessibility and clipboard APIs).
 
 ## Features
 
-- **Try a selection** — the 520 × 332 pt workspace opens with “书店” selected. Switch between editable text, link and email examples; each remembers its draft and selection for the session. A folded-paper mark, semantic badge, and nine fixed commands respond to what you select with spring motion and staggered cues. Hover a disabled command to see what it needs. Reduce Motion keeps the cues without moving the icons.
-- **Customize the cross-app toolbar** — in **操作 → 自定义浮条**, drag a command by its six-dot grip or name. Release at the insertion line to save; press Esc to cancel. Hold near the list edge to scroll, or select a row and use Option–↑/↓ or the arrow buttons. Row checkboxes only control visibility. The new order survives a restart and leaves the practice grid unchanged.
-- **Frosted-glass selection toolbar** — appears next to the cursor with macOS `NSVisualEffectView` vibrancy, a shared spring-sliding highlight pill across buttons, Dock-like subtle neighbor lift, and key-press auto-dismissal.
+- **Try a selection** — the window opens on a practice page with “书店” selected. Switch between editable text, link and email examples; each remembers its draft and selection for the session. A small label names the kind of text, and nine fixed commands light up to match what you select. Hover a disabled command to see what it needs. Reduce Motion keeps the cues without moving the icons.
+- **Settings** — the gear at the top right (or ⌘,) opens five separate pages: actions, extensions, triggers, appearance and software. The back arrow or Esc returns to the practice page.
+- **Customize the cross-app toolbar** — in **设置 → 操作**, drag a command by its six-dot grip or name. Release at the insertion line to save; press Esc to cancel. Hold near the list edge to scroll, or select a row and use Option–↑/↓ or the arrow buttons. Row checkboxes only control visibility. The new order survives a restart and leaves the practice grid unchanged.
+- **Frosted-glass selection toolbar** — appears next to the cursor with macOS `NSVisualEffectView` vibrancy, a shared spring-sliding highlight pill across buttons, and key-press auto-dismissal.
 - **Nine built-in actions** — Search (with selectable Google / Bing / Baidu / DuckDuckGo / custom URL template), Open Link, Cut, Copy, Paste, Reveal in Finder, Dictionary, Email, Spelling.
 - **Three ways to trigger**
   - *Clipboard mode* (default, no permission needed): press ⌘C in any app and the bar appears with the copied text.
@@ -109,8 +110,8 @@ src/
   app.rs             main window, selection handling, action dispatch, hotkey polling
   anim.rs            damped spring physics solver and stagger helpers
   bar.rs             floating bar preview and 3×3 practice grid
-  lens.rs            editable specimen card, foldmark animation, semantic badges
-  prefs.rs           card-grouped single-page settings and live preview
+  lens.rs            practice page header, glass card, selection kinds
+  prefs.rs           the five settings pages and live preview
   prefs/
     reorder.rs       drag-to-reorder geometry, spring insertion line, floating chip
     spectrum.rs      custom color ring, SV square, and color presets
@@ -148,8 +149,9 @@ is a macOS-only project, so the CI runs on macOS.
 
 ### 功能
 
-- **划词试验台**：520 × 332 pt 的主窗口默认选中「书店」。文字、链接和邮箱示例都可以编辑，切换后再回来，草稿和选区仍在。试验台采用渐变卡面与语义微胶囊，右侧折签和九个固定位置的命令会随选区以弹簧动效和错峰微抬响应；悬停在灰色命令上可查看启用条件。「减少动态效果」保留全部提示，图标不再位移。
-- **自定义跨 App 浮条**：在「操作 → 自定义浮条」按住六点抓手或命令名称拖动，弹簧插入线会跟随缝隙，在目标位置松手即保存，重开后顺序仍在。贴近列表边缘可自动滚动，按 Esc 可取消；也能选中一行后用 ⌥↑ / ⌥↓ 或列表上方箭头微调。行尾胶囊开关只管显隐，首页九格不跟着换位。
+- **划词试验台**：主窗口打开就是试验台，默认选中「书店」。文字、链接和邮箱示例都可以编辑，切换后再回来，草稿和选区仍在。试验台是一张玻璃卡片，左下角标出选区类型，九个固定位置的命令会随选区亮起；悬停在灰色命令上可查看启用条件。「减少动态效果」保留全部提示，图标不再位移。
+- **设置**：点首页右上角的齿轮或按 ⌘, 进入，操作、扩展、触发与权限、外观、软件各占一页；左上角箭头或 Esc 返回首页。
+- **自定义跨 App 浮条**：在「设置 → 操作」按住六点抓手或命令名称拖动，弹簧插入线会跟随缝隙，在目标位置松手即保存，重开后顺序仍在。贴近列表边缘可自动滚动，按 Esc 可取消；也能选中一行后用 ⌥↑ / ⌥↓ 或列表上方箭头微调。行尾胶囊开关只管显隐，首页九格不跟着换位。
 - **毛玻璃原生浮条**：浅色/深色模式下启用 macOS `NSVisualEffectView` 毛玻璃材质与共享滑动弹簧高亮胶囊，悬停时图标轻弹微抬，按下键盘即可顺滑收起。
 - **内置 9 个操作**：搜索（支持切换 Google / Bing / 百度 / DuckDuckGo / 自定义 `{q}` URL 模板）、打开链接、剪切、拷贝、粘贴、在访达中显示、词典、电子邮件、拼写。
 - **三种唤起方式**

@@ -19,6 +19,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Height of the transparent title bar strip above the content.
+pub const TITLE_BAR: f32 = 28.0;
+
 type ActionStatus = Arc<Mutex<Option<(String, bool)>>>;
 
 fn doc_id() -> Id {
@@ -74,6 +77,24 @@ enum FloatChoice {
     Suggestion(Guess),
 }
 
+/// The window shows one page at a time: the home specimen, or one settings section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Home,
+    Settings(Section),
+}
+
+/// A short fade for a page that has just replaced another. `None` starts it on the next
+/// frame; it asks for repaints only while it runs.
+fn fade_in(since: &mut Option<f64>, now: f64, instant: bool) -> f32 {
+    const SECONDS: f64 = 0.16;
+    let age = now - *since.get_or_insert(now);
+    if instant || age >= SECONDS {
+        return 1.0;
+    }
+    anim::cubic_out((age / SECONDS) as f32)
+}
+
 /// Keep the exact choices used to draw this panel, not live action indices.
 struct FloatBar {
     text: String,
@@ -98,13 +119,20 @@ pub struct PopBarApp {
     document: String,
     sample: Sample,
     drafts: [Option<PageDraft>; 3],
-    fold: lens::Fold,
+    reveal: lens::Reveal,
     selection: Option<Selection>,
     bar_items: Vec<bar::BarItem>,
     bar_keys: Vec<ActionKey>,
     demo_feedback: Option<(String, bool)>,
     demo_keyboard: bool,
-    current_section: Section,
+    page: Page,
+    /// The settings section to come back to.
+    last_section: Section,
+    page_since: Option<f64>,
+    nav_since: Option<f64>,
+    /// A settings control had the keyboard on the previous frame, so Escape is for it.
+    editing_setting: bool,
+    glass: Option<mac::Glass>,
     styled_dark: bool,
     permission_check: Option<Instant>,
     window_focused: bool,
@@ -136,6 +164,8 @@ pub struct PopBarApp {
     menu_bar_active: bool,
     menu_window_hidden: bool,
     quitting: bool,
+    /// The user was told that the settings could not be saved; quitting again goes ahead.
+    warned_unsaved: bool,
 }
 
 impl PopBarApp {
@@ -190,6 +220,8 @@ impl PopBarApp {
         if screenshot.is_none() {
             prefs.check_on_launch(&cc.egui_ctx, &settings);
         }
+        // Captures can start on a settings page instead of the home page.
+        let section = screenshot.as_ref().and_then(|shot| shot.section);
         let hotkey = screenshot
             .is_none()
             .then(|| GlobalHotkey::new(cc.egui_ctx.clone()));
@@ -199,13 +231,18 @@ impl PopBarApp {
             document: document.to_owned(),
             sample,
             drafts: Default::default(),
-            fold: lens::Fold::default(),
+            reveal: lens::Reveal::default(),
             selection: None,
             bar_items: Vec::new(),
             bar_keys: Vec::new(),
             demo_feedback: None,
             demo_keyboard: false,
-            current_section: Section::Actions,
+            page: section.map_or(Page::Home, Page::Settings),
+            last_section: section.unwrap_or(Section::Actions),
+            page_since: Some(f64::NEG_INFINITY),
+            nav_since: Some(f64::NEG_INFINITY),
+            editing_setting: false,
+            glass: screenshot.is_none().then(|| mac::Glass::new(cc)).flatten(),
             styled_dark: cc.egui_ctx.theme() == egui::Theme::Dark,
             permission_check: None,
             window_focused: false,
@@ -239,6 +276,7 @@ impl PopBarApp {
             menu_bar_active: menu_window_hidden,
             menu_window_hidden,
             quitting: false,
+            warned_unsaved: false,
         };
         app.sync_hotkey(&cc.egui_ctx);
         app
@@ -273,12 +311,23 @@ impl PopBarApp {
         }
     }
 
-    fn open_window(&mut self, ctx: &Context, settings: bool) {
-        self.prefs.pending = Some(if settings {
-            Section::Trigger
-        } else {
-            Section::Actions
-        });
+    fn go(&mut self, page: Page) {
+        if self.page == page {
+            return;
+        }
+        self.prefs.cancel_reorder();
+        if let Page::Settings(section) = page {
+            self.last_section = section;
+            if self.page == Page::Home {
+                self.nav_since = None;
+            }
+        }
+        self.page = page;
+        self.page_since = None;
+        self.editing_setting = false;
+    }
+
+    fn open_window(&mut self, ctx: &Context) {
         self.menu_window_hidden = false;
         // Opening a window must not bring the Dock icon back in menu-bar mode.
         if self.menu_bar_active {
@@ -314,11 +363,10 @@ impl PopBarApp {
         self.settings.menu_bar_only = only;
         self.menu_bar_active = only;
         if only {
-            self.prefs.pending = None;
             self.menu_window_hidden = true;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         } else {
-            self.open_window(ctx, false);
+            self.open_window(ctx);
         }
         true
     }
@@ -624,14 +672,14 @@ impl PopBarApp {
         message
     }
 
-    fn draw_nav(&mut self, ui: &mut Ui, pal: &Palette, rect: Rect) {
+    /// The settings strip: a way back on the left, one tab per page in the middle.
+    fn draw_nav(&mut self, ui: &mut Ui, pal: &Palette, rect: Rect, section: Section) {
         let nav = ui.new_child(
             UiBuilder::new()
-                .id_salt("fold-nav")
+                .id_salt("settings-nav")
                 .max_rect(rect)
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        nav.painter().rect_filled(rect, 0.0, pal.window_bg);
         nav.painter().hline(
             rect.x_range(),
             rect.bottom() - 0.5,
@@ -644,30 +692,72 @@ impl PopBarApp {
             (Section::Appearance, "外观"),
             (Section::Software, "软件"),
         ];
-        // Measure every tab with the selected face so switching sections never
-        // moves the others; only ink weight changes.
-        let selected_font = theme::main_emphasis_font(theme::TEXT_LABEL);
-        let idle_font = FontId::proportional(theme::TEXT_LABEL);
+        // One face for every tab: only the capsule and the ink move.
+        let font = theme::label_font(theme::TEXT_LABEL);
         let widths: Vec<f32> = tabs
             .iter()
             .map(|(_, label)| {
                 nav.painter()
-                    .layout_no_wrap(label.to_string(), selected_font.clone(), pal.text)
+                    .layout_no_wrap(label.to_string(), font.clone(), pal.text)
                     .size()
                     .x
-                    + 24.0
             })
             .collect();
-        let gap = 2.0;
-        let total = widths.iter().sum::<f32>() + gap * (tabs.len() - 1) as f32;
-        let mut left = rect.center().x - total / 2.0;
-        for (index, ((section, label), width)) in tabs.iter().zip(&widths).enumerate() {
-            let slot = Rect::from_min_size(
-                egui::pos2(left, rect.top()),
-                egui::vec2(*width, rect.height()),
-            );
-            left += width + gap;
-            let selected = self.current_section == *section;
+        // Centred, but never over the back arrow: a zoomed-in strip gives up padding first.
+        let gap = 4.0;
+        let first = rect.left() + 16.0 + 30.0 + 4.0;
+        let labels = widths.iter().sum::<f32>() + gap * (tabs.len() - 1) as f32;
+        let padding = ((rect.right() - 8.0 - first - labels) / tabs.len() as f32).clamp(8.0, 24.0);
+        let total = labels + padding * tabs.len() as f32;
+        let mut left = (rect.center().x - total / 2.0).max(first);
+        let slots: Vec<Rect> = widths
+            .iter()
+            .map(|width| {
+                let slot = Rect::from_min_size(
+                    egui::pos2(left, rect.top()),
+                    egui::vec2(*width + padding, rect.height()),
+                );
+                left += width + padding + gap;
+                slot
+            })
+            .collect();
+        let body = |slot: Rect| slot.shrink2(egui::vec2(0.0, 5.0));
+        let instant = mac::reduce_motion() || self.screenshot.is_some();
+        let back = body(Rect::from_min_size(
+            egui::pos2(rect.left() + 16.0, rect.top()),
+            egui::vec2(30.0, rect.height()),
+        ));
+        if lens::icon_button(&nav, back, Glyph::Back, "返回首页", pal, instant)
+            .on_hover_text("返回首页（Esc）")
+            .clicked()
+        {
+            self.go(Page::Home);
+        }
+        let current = tabs
+            .iter()
+            .position(|(tab, _)| *tab == section)
+            .unwrap_or_default();
+        // Animate offsets within the bar, not screen coordinates: scrolling, resizes
+        // and reanchoring never make the capsule trail the window itself.
+        let origin = rect.center().x;
+        let edge = |name: &'static str, x: f32| {
+            origin
+                + anim::spring_value(
+                    nav.ctx(),
+                    Id::unique(name),
+                    x - origin,
+                    SpringConfig::SNAPPY,
+                    instant,
+                )
+        };
+        let capsule = Rect::from_x_y_ranges(
+            edge("lens-nav-leading", slots[current].left())
+                ..=edge("lens-nav-trailing", slots[current].right()),
+            body(rect).y_range(),
+        );
+        nav.painter().rect_filled(capsule, 8, pal.accent_soft);
+        for (index, ((tab, label), &slot)) in tabs.iter().zip(&slots).enumerate() {
+            let selected = index == current;
             let resp = nav.interact(slot, nav.scope_id().with(("tab", index)), Sense::click());
             resp.widget_info(|| {
                 egui::WidgetInfo::selected(egui::Role::Button, nav.is_enabled(), selected, label)
@@ -675,66 +765,45 @@ impl PopBarApp {
             if resp.hovered() {
                 nav.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            let body = slot.shrink2(egui::vec2(0.0, 7.0));
-            if !selected && resp.hovered() {
-                nav.painter().rect_filled(
-                    body,
-                    6.0,
-                    crate::theme::mix(pal.window_bg, pal.text, 0.05),
-                );
-            }
-            if selected {
-                // Animate offsets within the bar, not screen coordinates: scrolling, resizes
-                // and reanchoring never make the underline trail the window itself.
-                let instant = mac::reduce_motion() || self.screenshot.is_some();
-                let center = rect.center().x;
-                let l = anim::spring_value(
-                    nav.ctx(),
-                    Id::unique("lens-nav-leading"),
-                    slot.left() + 8.0 - center,
-                    SpringConfig::SNAPPY,
-                    instant,
-                );
-                let r = anim::spring_value(
-                    nav.ctx(),
-                    Id::unique("lens-nav-trailing"),
-                    slot.right() - 8.0 - center,
-                    SpringConfig::SNAPPY,
-                    instant,
-                );
-                nav.painter().rect_filled(body, 6.0, pal.accent_soft);
-                let y = rect.bottom() - 1.5;
-                nav.painter().line_segment(
-                    [Pos2::new(center + l, y), Pos2::new(center + r, y)],
-                    Stroke::new(2.2, pal.accent),
-                );
+            let hover = anim::spring_value(
+                nav.ctx(),
+                resp.id.with("hover"),
+                f32::from(resp.hovered() && !selected),
+                SpringConfig::SNAPPY,
+                instant,
+            )
+            .clamp(0.0, 1.0);
+            if hover > 0.0 {
+                nav.painter()
+                    .rect_filled(body(slot), 8, fade(pal.text, 0.06 * hover));
             }
             if self.demo_keyboard && resp.has_focus() {
                 nav.painter().rect_stroke(
-                    body,
-                    6.0,
+                    body(slot),
+                    8,
                     Stroke::new(1.5, pal.accent),
                     StrokeKind::Inside,
                 );
             }
+            // Ink follows the capsule, so colour and shape arrive together.
+            let covered = (capsule.right().min(slot.right()) - capsule.left().max(slot.left()))
+                .max(0.0)
+                / slot.width();
             nav.painter().text(
                 slot.center(),
                 Align2::CENTER_CENTER,
                 label,
-                if selected {
-                    selected_font.clone()
-                } else {
-                    idle_font.clone()
-                },
-                if selected { pal.accent } else { pal.text },
+                font.clone(),
+                theme::mix(pal.weak, pal.accent, covered.min(1.0)),
             );
             if resp.clicked() {
-                self.prefs.pending = Some(*section);
+                self.go(Page::Settings(*tab));
             }
         }
     }
 
-    fn draw_document(&mut self, ui: &mut Ui, pal: &Palette) {
+    fn draw_document(&mut self, ui: &mut Ui, pal: &Palette, height: f32) {
+        let bottom = ui.cursor().top() + height;
         let instant = mac::reduce_motion() || self.screenshot.is_some();
         let header = lens::header(ui, pal, self.sample, instant);
         // A real header release is also an outside click for TextEdit. Keep the
@@ -745,29 +814,50 @@ impl PopBarApp {
         } else if header.reset {
             self.restore_demo(ui.ctx());
         }
-        ui.add_space(2.0);
-        let field = ui.allocate_space(egui::vec2(ui.available_width(), 72.0)).1;
-        lens::paper(ui.painter(), field, pal.dark);
+        if header.settings {
+            self.go(Page::Settings(self.last_section));
+        }
+        ui.add_space(4.0);
+        // Home never scrolls: the text area takes most of what the window has to spare
+        // and the command rows open up a little.
+        const GAP: f32 = 12.0;
+        const PAD: f32 = 10.0;
+        let suggestions = if self.spelling.is_some() { 32.0 } else { 0.0 };
+        let spare = (bottom
+            - ui.cursor().top()
+            - lens::CARD_HEIGHT
+            - GAP
+            - bar::DEMO_TRACK_HEIGHT
+            - 2.0 * PAD
+            - suggestions)
+            .max(0.0);
+        let relaxed = (spare * 0.3).min(30.0);
+        let field = ui
+            .allocate_space(egui::vec2(
+                ui.available_width(),
+                lens::CARD_HEIGHT + (spare - relaxed).min(110.0),
+            ))
+            .1;
+        lens::card(ui.painter(), field, pal);
         // The editor owns its true character geometry; neither pointer nor caret follows a visual transform.
         let edit_box = Rect::from_min_max(
-            field.min + egui::vec2(13.0, 6.0),
-            field.right_bottom() - egui::vec2(77.0, 26.0),
+            field.min + egui::vec2(14.0, 10.0),
+            field.right_bottom() - egui::vec2(14.0, 34.0),
         );
         let mut editor = ui.new_child(UiBuilder::new().max_rect(edit_box));
         editor.set_clip_rect(ui.clip_rect().intersect(edit_box));
-        let dragging = self.draw_editor(&mut editor);
+        let dragging = self.draw_editor(&mut editor, pal);
         let selected = self.selection.as_ref().map_or("", |s| s.text.as_str());
         let kind = Kind::of(selected);
         let count = self.selection.as_ref().map_or(0, |s| s.end - s.start);
         let now = ui.input(|i| i.time);
-        let phase = self.fold.phase(kind, now, instant);
-        if phase < 1.0 && ui.is_rect_visible(field) {
+        let shown = self.reveal.alpha(kind, now, instant);
+        if shown < 1.0 && ui.is_rect_visible(field) {
             ui.ctx().request_repaint();
         }
-        lens::print_tab(ui.painter(), field, kind, self.fold.lift(phase));
         let footer = Rect::from_min_max(
-            egui::pos2(edit_box.left(), field.bottom() - 26.0),
-            egui::pos2(edit_box.right(), field.bottom() - 2.0),
+            egui::pos2(edit_box.left(), field.bottom() - 32.0),
+            egui::pos2(edit_box.right(), field.bottom() - 8.0),
         );
         let paused = self.selection.is_some()
             && ((!self.settings.auto_show && !self.manual_commands) || self.dismissed);
@@ -790,26 +880,7 @@ impl PopBarApp {
             egui::pos2(footer.left(), footer.center().y - 9.0),
             Vec2::new(badge_width, 18.0),
         );
-        ui.painter()
-            .rect_filled(badge, CornerRadius::same(9), Color32::from_white_alpha(20));
-        ui.painter().rect_stroke(
-            badge,
-            CornerRadius::same(9),
-            Stroke::new(0.5, Color32::from_white_alpha(28)),
-            StrokeKind::Inside,
-        );
-        ui.painter().circle_filled(
-            egui::pos2(badge.left() + 9.0, badge.center().y),
-            2.8,
-            kind.color(),
-        );
-        ui.painter().text(
-            egui::pos2(badge.left() + 16.0, badge.center().y),
-            Align2::LEFT_CENTER,
-            kind.badge_label(),
-            theme::label_font(10.5),
-            lens::PAPER_INK,
-        );
+        lens::kind_mark(ui.painter(), badge.left_center(), kind, pal, shown);
         let status = Rect::from_min_size(
             egui::pos2(badge.right() + 6.0, footer.top()),
             Vec2::new(available, footer.height()),
@@ -822,8 +893,12 @@ impl PopBarApp {
         status_ui.set_clip_rect(ui.clip_rect().intersect(status));
         status_ui
             .add(
-                egui::Label::new(RichText::new(&caption).size(11.5).color(lens::PAPER_MUTED))
-                    .truncate(),
+                egui::Label::new(
+                    RichText::new(&caption)
+                        .size(11.5)
+                        .color(fade(pal.weak, shown)),
+                )
+                .truncate(),
             )
             .on_hover_text(&caption);
         if paused {
@@ -836,22 +911,18 @@ impl PopBarApp {
             ui.painter().rect_filled(
                 chip,
                 6,
-                Color32::from_white_alpha(if r.hovered() { 42 } else { 22 }),
+                fade(pal.text, if r.hovered() { 0.14 } else { 0.08 }),
             );
             if r.has_focus() {
-                ui.painter().rect_stroke(
-                    chip,
-                    6,
-                    Stroke::new(1.0, lens::PAPER_INK),
-                    StrokeKind::Inside,
-                );
+                ui.painter()
+                    .rect_stroke(chip, 6, Stroke::new(1.5, pal.accent), StrokeKind::Inside);
             }
             ui.painter().text(
                 chip.center(),
                 Align2::CENTER_CENTER,
                 "激活命令",
                 theme::label_font(12.0),
-                lens::PAPER_INK,
+                pal.text,
             );
             if r.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -862,10 +933,15 @@ impl PopBarApp {
                 ui.ctx().request_repaint();
             }
         }
-        ui.add_space(5.0);
-        let lane = ui
-            .allocate_space(egui::vec2(ui.available_width(), bar::DEMO_TRACK_HEIGHT))
+        ui.add_space(GAP);
+        let commands = ui
+            .allocate_space(egui::vec2(
+                ui.available_width(),
+                bar::DEMO_TRACK_HEIGHT + relaxed + 2.0 * PAD,
+            ))
             .1;
+        lens::card(ui.painter(), commands, pal);
+        let lane = commands.shrink2(egui::vec2(6.0, PAD));
         self.draw_demo_bar(ui, lane, dragging, pal);
         if let Some(spelling) = &self.spelling {
             let start = spelling.selection.start;
@@ -889,7 +965,7 @@ impl PopBarApp {
         }
     }
 
-    fn draw_editor(&mut self, ui: &mut Ui) -> bool {
+    fn draw_editor(&mut self, ui: &mut Ui, pal: &Palette) -> bool {
         let height = ui.available_height();
         let mut doc_scroll = egui::ScrollArea::vertical()
             .id_salt("popbar-doc-scroll")
@@ -900,17 +976,16 @@ impl PopBarApp {
         if std::mem::take(&mut self.demo_scroll_reset) {
             doc_scroll = doc_scroll.vertical_scroll_offset(0.0);
         }
-        let selected = lens::SELECTION;
         let scroll = doc_scroll.show(ui, |ui| {
-            ui.visuals_mut().selection.bg_fill = selected;
-            ui.visuals_mut().selection.stroke.color = lens::PAPER_INK;
-            ui.visuals_mut().text_cursor.stroke.color = lens::PAPER_INK;
+            ui.visuals_mut().selection.bg_fill = lens::selection(pal, true);
+            ui.visuals_mut().selection.stroke.color = pal.text;
+            ui.visuals_mut().text_cursor.stroke.color = pal.accent;
             egui::TextEdit::multiline(&mut self.document)
                 .id(doc_id())
                 .desired_rows(2)
                 .font(FontId::proportional(theme::TEXT_HERO))
-                .text_color(lens::PAPER_INK)
-                .hint_text(RichText::new("输入一段文字试试").color(lens::PAPER_MUTED))
+                .text_color(pal.text)
+                .hint_text(RichText::new("输入一段文字试试").color(pal.weak))
                 .frame(egui::Frame::NONE)
                 .margin(Margin::ZERO)
                 .desired_width(ui.available_width())
@@ -974,11 +1049,7 @@ impl PopBarApp {
             if !focused {
                 let painter = ui.painter().with_clip_rect(clip);
                 for rect in &selection.rects {
-                    painter.rect_filled(
-                        *rect,
-                        CornerRadius::same(4),
-                        selected.gamma_multiply(0.34),
-                    );
+                    painter.rect_filled(*rect, 0, lens::selection(pal, false));
                 }
             }
         }
@@ -1396,7 +1467,7 @@ impl PopBarApp {
     fn close_float(&mut self) {
         self.float = None;
         if let Some(panel) = &mut self.panel {
-            panel.hide();
+            panel.dismiss();
         }
     }
 
@@ -1613,9 +1684,9 @@ impl PopBarApp {
         let center = Pos2::new(screen.center().x, screen.bottom() - 62.0 + y_shift);
         let fill = if toast.ok {
             if pal.dark {
-                Color32::from_rgb(50, 56, 53)
+                Color32::from_rgb(58, 63, 72)
             } else {
-                Color32::from_rgb(36, 41, 39)
+                Color32::from_rgb(36, 40, 46)
             }
         } else if pal.dark {
             Color32::from_rgb(98, 44, 46)
@@ -1673,11 +1744,6 @@ impl PopBarApp {
             return;
         };
         ctx.request_repaint(); // Captures intentionally wait for a settled native frame.
-                               // Jump twice: the first pass can measure before the bundled faces and
-                               // the full section heights exist, so re-aim once layout has settled.
-        if self.frames == 60 || self.frames == 120 {
-            self.prefs.pending = self.screenshot.as_ref().and_then(|s| s.section);
-        }
         if !self.screenshot_requested && self.frames >= 260 {
             self.screenshot_requested = true;
             let ctx_after = ctx.clone();
@@ -1708,6 +1774,17 @@ impl PopBarApp {
 }
 
 impl eframe::App for PopBarApp {
+    fn on_exit(&mut self) {
+        if !model::flush_settings() {
+            eprintln!("popbar: the latest settings could not be written");
+        }
+    }
+
+    /// The window surface is painted by `ui`; anything left over is the blur behind it.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
     /// macOS can order the native panel from this main-thread pass even when
     /// eframe is not painting the minimized demo window.
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
@@ -1716,16 +1793,32 @@ impl eframe::App for PopBarApp {
         }
         if let Some(command) = self.status_item.as_ref().and_then(StatusItem::take_command) {
             match command {
-                StatusCommand::Open => self.open_window(ctx, false),
-                StatusCommand::Settings => self.open_window(ctx, true),
+                StatusCommand::Open => {
+                    self.go(Page::Home);
+                    self.open_window(ctx);
+                }
+                StatusCommand::Settings => {
+                    self.go(Page::Settings(self.last_section));
+                    self.open_window(ctx);
+                }
                 StatusCommand::ToggleMode => {
                     if self.apply_display_mode(ctx, !self.settings.menu_bar_only) {
                         self.settings.save();
                     }
                 }
                 StatusCommand::Quit => {
-                    self.quitting = true;
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    if model::flush_settings() || self.warned_unsaved {
+                        self.quitting = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    } else {
+                        self.warned_unsaved = true;
+                        self.open_window(ctx);
+                        self.toast = Some(Toast {
+                            text: "设置没能写入磁盘；再次退出将放弃更改".to_owned(),
+                            at: ctx.input(|i| i.time),
+                            ok: false,
+                        });
+                    }
                 }
             }
         }
@@ -1742,7 +1835,6 @@ impl eframe::App for PopBarApp {
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             if self.menu_bar_active {
-                self.prefs.pending = None;
                 self.menu_window_hidden = true;
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             } else {
@@ -1779,6 +1871,8 @@ impl eframe::App for PopBarApp {
         }
         let ctx = ui.ctx().clone();
         let dark = ctx.theme() == egui::Theme::Dark;
+        let glass = self.glass.as_mut().is_some_and(|g| g.update(dark));
+        theme::set_glass(&ctx, glass);
         if dark != self.styled_dark {
             configure_style(&ctx);
             self.styled_dark = dark;
@@ -1828,7 +1922,10 @@ impl eframe::App for PopBarApp {
         }
 
         self.arm_screenshot_selection(&ctx);
-        self.arm_pending_cursor(&ctx);
+        // The editor only exists on the home page; elsewhere the request has to wait.
+        if self.page == Page::Home {
+            self.arm_pending_cursor(&ctx);
+        }
         if let Some(keyboard) = ctx.input(|i| {
             i.events.iter().rev().find_map(|event| match event {
                 egui::Event::Key { pressed: true, .. } => Some(true),
@@ -1842,15 +1939,25 @@ impl eframe::App for PopBarApp {
         if self.screenshot.is_none()
             && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma))
         {
-            self.prefs.pending = Some(Section::Trigger);
+            self.go(Page::Settings(self.last_section));
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-            && !self.prefs.cancel_reorder()
-            && !self.prefs.cancel_spectrum()
-        {
-            self.spelling = None;
-            self.toast = None;
-            self.dismissed = true;
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            match self.page {
+                Page::Home => {
+                    self.spelling = None;
+                    self.toast = None;
+                    self.dismissed = true;
+                }
+                // Innermost first: a drag, an open colour draft, a focused control, the page.
+                Page::Settings(section) => {
+                    let handled = self.prefs.cancel_reorder()
+                        || section == Section::Appearance && self.prefs.cancel_spectrum()
+                        || self.editing_setting;
+                    if !handled {
+                        self.go(Page::Home);
+                    }
+                }
+            }
         }
         let pal = theme::main_palette(&ctx);
         let focused = ctx.input(|i| i.focused);
@@ -1858,7 +1965,7 @@ impl eframe::App for PopBarApp {
             && self.selection_watch.is_none()
             && (self.permission_check.is_none()
                 || focused && !self.window_focused
-                || self.current_section == Section::Trigger
+                || self.page == Page::Settings(Section::Trigger)
                     && self
                         .permission_check
                         .is_some_and(|t| t.elapsed() > Duration::from_secs(2)))
@@ -1869,85 +1976,74 @@ impl eframe::App for PopBarApp {
         self.window_focused = focused;
         let previous_mode = self.settings.menu_bar_only;
         ui.painter()
-            .rect_filled(ctx.viewport_rect(), 0.0, pal.window_bg);
+            .rect_filled(ctx.viewport_rect(), 0.0, pal.glass_window);
+        ui.add_space(TITLE_BAR);
         ui.spacing_mut().item_spacing.y = 0.0;
-        let mut nav_y = 0.0;
-        let viewport = ui.available_rect_before_wrap();
-        // The screenshot harness needs the destination frame, not an eased pass
-        // through it: animated jumps can be captured mid-flight.
-        let home = self
-            .prefs
-            .page_scroll(ui, !mac::reduce_motion() && self.screenshot.is_none())
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                if self.prefs.pending == Some(Section::Actions) {
-                    ui.scroll_to_rect(
-                        Rect::from_min_size(ui.next_widget_position(), Vec2::ZERO),
-                        Some(Align::Min),
-                    );
-                    self.prefs.pending = None;
-                }
-                let desk = egui::Frame::new()
-                    .fill(pal.card_bg)
-                    .inner_margin(Margin {
-                        left: 20,
-                        right: 20,
-                        top: 10,
-                        bottom: 8,
-                    })
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        self.draw_document(ui, &pal);
-                    });
-                nav_y = desk.response.rect.bottom().max(viewport.top());
-                ui.allocate_space(egui::vec2(ui.available_width(), 36.0));
-                egui::Frame::new()
-                    .inner_margin(Margin::symmetric(20, 6))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 5.0;
-                        // Scrolled-off rows must not accept a drop underneath the sticky tabs.
-                        let visible = Rect::from_min_max(
-                            egui::pos2(viewport.left(), nav_y + 36.0),
-                            viewport.max,
-                        );
-                        ui.set_clip_rect(ui.clip_rect().intersect(visible));
-                        prefs::inline(
-                            ui,
-                            &mut self.prefs,
-                            &mut self.settings,
-                            &self.extensions,
-                            self.selection_authorized,
-                            self.status_item.is_some(),
-                            self.selection.is_some(),
-                            &pal,
-                        )
-                    })
-                    .inner
-            });
-        let nav_rect = Rect::from_min_size(
-            egui::pos2(viewport.left(), nav_y),
-            egui::vec2(viewport.width(), 36.0),
-        );
-        self.draw_nav(ui, &pal, nav_rect);
-        let response = home.inner;
-        let current = if home.state.clamped_offset().y > 0.0
-            && home.state.clamped_offset().y + home.inner_rect.height() >= home.content_size.y - 2.0
-        {
-            Section::Software
-        } else {
-            response
-                .sections
-                .iter()
-                .rev()
-                .find(|(_, y)| *y <= viewport.top() + 51.0)
-                .map_or(Section::Actions, |(s, _)| *s)
-        };
-        if current != self.current_section {
-            self.current_section = current;
+        let content = ui.available_rect_before_wrap();
+        let instant = mac::reduce_motion() || self.screenshot.is_some();
+        let shown = fade_in(&mut self.page_since, now, instant);
+        let nav_shown = fade_in(&mut self.nav_since, now, instant);
+        if shown.min(nav_shown) < 1.0 {
             ctx.request_repaint();
         }
+        let response = match self.page {
+            Page::Home => {
+                let page = Rect::from_min_max(
+                    content.min + egui::vec2(20.0, 4.0),
+                    content.max - egui::vec2(20.0, 16.0),
+                );
+                let mut home = ui.new_child(UiBuilder::new().id_salt("home").max_rect(page));
+                home.spacing_mut().item_spacing.y = 0.0;
+                home.multiply_opacity(shown);
+                // Everything fits at every window size; only a zoomed-in interface scrolls.
+                egui::ScrollArea::vertical()
+                    .id_salt("home-overflow")
+                    .auto_shrink([false, false])
+                    .show(&mut home, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.draw_document(ui, &pal, page.height());
+                    });
+                prefs::InlineResponse::default()
+            }
+            Page::Settings(section) => {
+                let strip = Rect::from_min_size(content.min, egui::vec2(content.width(), 36.0));
+                let mut nav = ui.new_child(UiBuilder::new().id_salt("strip").max_rect(strip));
+                nav.multiply_opacity(nav_shown);
+                self.draw_nav(&mut nav, &pal, strip, section);
+                let below = Rect::from_min_max(strip.left_bottom(), content.max);
+                let mut body = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt(("settings", section as u8))
+                        .max_rect(below),
+                );
+                body.multiply_opacity(shown);
+                let response = self
+                    .prefs
+                    .page_scroll(&body, section)
+                    .show(&mut body, |ui| {
+                        egui::Frame::new()
+                            .inner_margin(Margin::symmetric(20, 10))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                prefs::page(
+                                    ui,
+                                    section,
+                                    &mut self.prefs,
+                                    &mut self.settings,
+                                    &self.extensions,
+                                    self.selection_authorized,
+                                    self.status_item.is_some(),
+                                    self.selection.is_some(),
+                                    &pal,
+                                )
+                            })
+                            .inner
+                    })
+                    .inner;
+                self.editing_setting = ctx.memory(|m| m.focused().is_some());
+                response
+            }
+        };
         if self.screenshot.is_none() {
             if response.changed {
                 let requested = self.settings.menu_bar_only;
@@ -2069,6 +2165,9 @@ fn configure_style(ctx: &Context) {
         // Stock text fields (percent and Hex) sit on the same surface as the
         // bespoke colour roles; egui's near-black default read as a hole.
         style.visuals.extreme_bg_color = pal.field_bg;
+        // Tooltips float above the glass on the solid tone of the same ramp.
+        style.visuals.window_fill = pal.window_bg;
+        style.visuals.window_stroke = Stroke::new(0.75, pal.control_stroke);
         style.visuals.selection.stroke = Stroke::new(1.0, selected_text);
         // One control radius and one neutral ramp for every stock egui
         // control; bespoke widgets paint with the same numbers.
@@ -2222,8 +2321,14 @@ mod tests {
         run(&mut app, Some(Key::Escape), Modifiers::NONE);
         assert!(app.dismissed);
         run(&mut app, Some(Key::Comma), Modifiers::COMMAND);
-        // Shortcut requests an in-page anchor; no modal intercepts Tab/Escape.
-        assert!(app.prefs.pending.is_none());
+        assert_eq!(app.page, super::Page::Settings(super::Section::Actions));
+        run(&mut app, None, Modifiers::NONE);
+        run(&mut app, Some(Key::Escape), Modifiers::NONE);
+        assert_eq!(app.page, super::Page::Home);
+        assert_eq!(
+            app.selection.as_ref().unwrap().text,
+            super::SAMPLE_SELECTION
+        );
         assert_eq!(
             app.build_demo_actions("")
                 .1
@@ -2378,15 +2483,15 @@ mod tests {
     }
 
     #[test]
-    fn compact_home_anchor_tracks_every_section_at_minimum_width() {
-        use super::{PopBarApp, Screenshot, Section, Settings};
+    fn gear_tabs_and_back_show_exactly_one_page_at_the_minimum_size() {
+        use super::{Page, PopBarApp, Screenshot, Section, Settings, TITLE_BAR};
         use eframe::App as _;
-        use egui::{Context, RawInput};
+        use egui::{Context, Event, Modifiers, PointerButton, RawInput, Shape};
         let ctx = Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = PopBarApp::new(
             &cc,
-            Settings::default(),
+            Settings::fresh(),
             Some(Screenshot {
                 path: Default::default(),
                 select_text: false,
@@ -2396,14 +2501,138 @@ mod tests {
             }),
         );
         app.screenshot_requested = true;
+        let window = std::cell::Cell::new(Rect::from_min_size(
+            Pos2::ZERO,
+            vec2(480.0, 310.0 + TITLE_BAR),
+        ));
         let mut frame = eframe::Frame::_new_kittest();
         let mut n = 0;
-        let mut settle = |app: &mut PopBarApp| {
-            for _ in 0..70 {
-                n += 1;
+        // Every text on screen, with whether it is completely visible.
+        let mut paint = |app: &mut PopBarApp, events: Vec<Event>| {
+            n += 1;
+            let mut output = ctx.run_ui(
+                RawInput {
+                    time: Some(f64::from(n) / 60.0),
+                    screen_rect: Some(window.get()),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut frame),
+            );
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => {
+                        let rect = t.galley.rect.translate(t.pos.to_vec2());
+                        let whole =
+                            s.clip_rect.contains_rect(rect) && window.get().contains_rect(rect);
+                        Some((t.galley.text().to_owned(), rect, whole))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let click = |pos| {
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            vec![Event::PointerMoved(pos), button(true), button(false)]
+        };
+        let icon = |name| {
+            ctx.read_response(egui::Id::unique(("lens-icon", name)))
+                .unwrap()
+                .rect
+                .center()
+        };
+        let find = |texts: &[(String, Rect, bool)], name: &str| {
+            texts.iter().find(|t| t.0 == name).map(|t| (t.1, t.2))
+        };
+        paint(&mut app, vec![]);
+        let home = paint(&mut app, vec![]);
+        for name in ["划词试验台", "搜索", "拼写", "电子邮件"] {
+            assert!(find(&home, name).unwrap().1, "{name} is cut off at home");
+        }
+        assert!(find(&home, "触发与权限").is_none(), "home has no settings");
+
+        paint(&mut app, click(icon("设置")));
+        assert_eq!(app.page, Page::Settings(Section::Actions));
+        for (tab, section, content) in [
+            ("扩展", Section::Extensions, "添加扩展…"),
+            ("触发与权限", Section::Trigger, "跨 App 选中即弹出"),
+            ("外观", Section::Appearance, "配色模式"),
+            ("软件", Section::Software, "恢复默认设置"),
+            ("操作", Section::Actions, "搜索"),
+        ] {
+            let texts = paint(&mut app, vec![]);
+            let at = find(&texts, tab).unwrap().0.center();
+            paint(&mut app, click(at));
+            assert_eq!(app.page, Page::Settings(section));
+            paint(&mut app, vec![]);
+            let texts = paint(&mut app, vec![]);
+            assert!(find(&texts, content).unwrap().1, "{tab}: {content}");
+            assert!(find(&texts, "划词试验台").is_none());
+        }
+        paint(&mut app, click(icon("返回首页")));
+        assert_eq!(app.page, Page::Home);
+        assert!(find(&paint(&mut app, vec![]), "划词试验台").is_some());
+
+        // At 150% zoom the strip is 320 pt wide; the back arrow must still be its own target.
+        window.set(Rect::from_min_size(Pos2::ZERO, vec2(320.0, 226.0)));
+        app.go(Page::Settings(Section::Trigger));
+        paint(&mut app, vec![]);
+        let strip = paint(&mut app, vec![]);
+        assert!(find(&strip, "软件").unwrap().1, "the last tab is cut off");
+        paint(&mut app, click(icon("返回首页")));
+        assert_eq!(app.page, Page::Home);
+
+        // Zoomed in, the last row starts below the edge and scrolling reaches it.
+        window.set(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 240.0)));
+        paint(&mut app, vec![]);
+        assert!(find(&paint(&mut app, vec![]), "拼写").is_none_or(|t| !t.1));
+        for _ in 0..30 {
+            let over = Event::PointerMoved(Pos2::new(240.0, 200.0));
+            let wheel = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -40.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Trackpad,
+                modifiers: Modifiers::NONE,
+            };
+            paint(&mut app, vec![over, wheel]);
+        }
+        assert!(find(&paint(&mut app, vec![]), "拼写").unwrap().1);
+    }
+
+    #[test]
+    fn opening_on_settings_first_keeps_the_default_selection_for_home() {
+        use super::{Page, PopBarApp, Screenshot, Section, Settings};
+        use eframe::App as _;
+        use egui::{Context, RawInput};
+        let ctx = Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = PopBarApp::new(
+            &cc,
+            Settings::fresh(),
+            Some(Screenshot {
+                path: Default::default(),
+                select_text: false,
+                sample: super::Sample::Words,
+                spectrum: false,
+                section: Some(Section::Trigger),
+            }),
+        );
+        app.screenshot = None;
+        app.restore_demo(&ctx);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut paint = |app: &mut PopBarApp| {
+            for _ in 0..4 {
                 let input = RawInput {
-                    time: Some(n as f64 / 60.0),
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(560.0, 360.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(560.0, 460.0))),
                     ..Default::default()
                 };
                 ctx.run_ui(input, |ui| app.ui(ui, &mut frame))
@@ -2411,18 +2640,20 @@ mod tests {
                     .clear();
             }
         };
-        settle(&mut app);
-        for section in [
-            Section::Extensions,
-            Section::Trigger,
-            Section::Appearance,
-            Section::Software,
-            Section::Actions,
-        ] {
-            app.prefs.pending = Some(section);
-            settle(&mut app);
-            assert_eq!(app.current_section, section);
-        }
+        paint(&mut app);
+        app.go(Page::Home);
+        paint(&mut app);
+        assert_eq!(app.selection.as_ref().unwrap().text, "书店");
+    }
+
+    #[test]
+    fn a_new_page_fades_in_once_and_never_under_reduced_motion() {
+        let mut since = None;
+        assert_eq!(super::fade_in(&mut since, 5.0, false), 0.0);
+        let mid = super::fade_in(&mut since, 5.05, false);
+        assert!(mid > 0.0 && mid < 1.0);
+        assert_eq!(super::fade_in(&mut since, 5.2, false), 1.0);
+        assert_eq!(super::fade_in(&mut None, 5.0, true), 1.0);
     }
 
     fn screen() -> Rect {

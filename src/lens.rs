@@ -1,13 +1,13 @@
-//! The home specimen: a real editable selection with a small visual index.
-//! Illustration and selection indicator move; controls, text and hit areas stay put.
+//! The home specimen: a real editable selection on a pane of glass.
+//! Only the selection indicator moves; controls, text and hit areas stay put.
 use crate::anim::{self, SpringConfig};
 use crate::icons::{paint_app_mark, paint_glyph, Glyph};
 use crate::theme::{self, Palette};
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, FontId, Id, Mesh, Painter, Pos2, Rect, Sense,
-    Stroke, StrokeKind, Ui, Vec2,
+    pos2, vec2, Align2, Color32, FontId, Id, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
+    Vec2,
 };
-use std::f32::consts::{FRAC_PI_2, TAU};
+use std::f32::consts::TAU;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Sample {
@@ -81,16 +81,7 @@ impl Kind {
             Self::File => "可在访达中定位该路径".into(),
         }
     }
-    pub fn color(self) -> Color32 {
-        match self {
-            Self::Empty => Color32::from_rgb(180, 199, 186),
-            Self::Words => Color32::from_rgb(173, 236, 186),
-            Self::Link => Color32::from_rgb(157, 219, 243),
-            Self::Email => Color32::from_rgb(255, 203, 151),
-            Self::File => Color32::from_rgb(232, 214, 156),
-        }
-    }
-    fn glyph(self) -> Option<Glyph> {
+    pub fn glyph(self) -> Option<Glyph> {
         match self {
             Self::Empty => None,
             Self::Words => Some(Glyph::Book),
@@ -104,6 +95,50 @@ impl Kind {
 pub struct HeaderAction {
     pub sample: Option<Sample>,
     pub reset: bool,
+    pub settings: bool,
+}
+
+/// A quiet icon: only its wash and ink answer the pointer.
+pub fn icon_button(
+    ui: &Ui,
+    rect: Rect,
+    glyph: Glyph,
+    name: &str,
+    pal: &Palette,
+    instant: bool,
+) -> egui::Response {
+    let response = ui.interact(rect, Id::unique(("lens-icon", name)), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    let hover = anim::spring_value(
+        ui.ctx(),
+        response.id.with("hover"),
+        f32::from(response.hovered()),
+        SpringConfig::SNAPPY,
+        instant,
+    )
+    .clamp(0.0, 1.0);
+    let p = ui.painter();
+    if hover > 0.0 {
+        p.rect_filled(rect, 7, theme::fade(pal.text, 0.08 * hover));
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.has_focus() {
+        p.rect_stroke(
+            rect.shrink(0.5),
+            7,
+            Stroke::new(1.5, pal.accent),
+            StrokeKind::Inside,
+        );
+    }
+    paint_glyph(
+        p,
+        Rect::from_center_size(rect.center(), Vec2::splat(15.0)),
+        glyph,
+        theme::mix(pal.weak, pal.text, hover),
+    );
+    response
 }
 
 /// Tab-sized hit boxes don't travel with the thumb. Reset is deliberately separate.
@@ -119,13 +154,14 @@ pub fn header(ui: &mut Ui, pal: &Palette, current: Sample, instant: bool) -> Hea
         pos2(rect.left() + 26.0, cy),
         Align2::LEFT_CENTER,
         "划词试验台",
-        theme::main_emphasis_font(15.5),
+        theme::main_emphasis_font(theme::TEXT_TITLE),
         pal.text,
     );
-    let reset = Rect::from_min_size(
+    let gear = Rect::from_min_size(
         pos2(rect.right() - 26.0, rect.top()),
         vec2(26.0, rect.height()),
     );
+    let reset = gear.translate(vec2(-28.0, 0.0));
     let control = Rect::from_min_size(
         pos2(reset.left() - 6.0 - 132.0, cy - 13.0),
         vec2(132.0, 26.0),
@@ -189,7 +225,7 @@ pub fn header(ui: &mut Ui, pal: &Palette, current: Sample, instant: bool) -> Hea
         Color32::from_black_alpha(if pal.dark { 56 } else { 18 }),
     );
     let thumb = if pal.dark {
-        Color32::from_rgb(70, 86, 76)
+        Color32::from_rgb(86, 92, 102)
     } else {
         Color32::WHITE
     };
@@ -206,12 +242,12 @@ pub fn header(ui: &mut Ui, pal: &Palette, current: Sample, instant: bool) -> Hea
             seg.center(),
             Align2::CENTER_CENTER,
             s.label(),
-            if s == selected {
-                theme::label_font(12.0)
-            } else {
-                FontId::proportional(12.0)
-            },
-            if s == selected { pal.text } else { pal.weak },
+            theme::label_font(12.0),
+            theme::mix(
+                pal.weak,
+                pal.text,
+                1.0 - (value - s.index() as f32).abs().min(1.0),
+            ),
         );
         if ui.memory(|m| m.has_focus(Id::unique(("lens-sample", s.index())))) {
             p.rect_stroke(
@@ -274,9 +310,13 @@ pub fn header(ui: &mut Ui, pal: &Palette, current: Sample, instant: bool) -> Hea
             if hovered { pal.text } else { pal.weak },
         );
     }
+    let settings = icon_button(ui, gear, Glyph::Settings, "设置", pal, instant)
+        .on_hover_text("设置（⌘,）")
+        .clicked();
     HeaderAction {
         sample: chosen,
         reset: clicked,
+        settings,
     }
 }
 
@@ -300,124 +340,57 @@ fn paint_rotated_restore(p: &Painter, center: Pos2, radius: f32, angle: f32, col
     p.line_segment([tip, tip + dir * 2.8 + inward * 0.8], stroke);
 }
 
-pub const PAPER_INK: Color32 = Color32::from_rgb(243, 250, 238);
-pub const PAPER_MUTED: Color32 = Color32::from_rgb(190, 212, 199);
-pub const SELECTION: Color32 = Color32::from_rgb(60, 111, 82);
+/// Least height of the specimen card; it takes the room the window has to spare.
+pub const CARD_HEIGHT: f32 = 84.0;
 
-fn rounded_gradient_mesh(
-    field: Rect,
-    radius: f32,
-    top_left: Color32,
-    bottom_right: Color32,
-) -> Mesh {
-    let r = radius.min(field.width() * 0.5).min(field.height() * 0.5);
-    let mut ring = Vec::with_capacity(28);
-    let corners = [
-        (
-            pos2(field.left() + r, field.top() + r),
-            TAU * 0.50,
-            TAU * 0.75,
-        ),
-        (pos2(field.right() - r, field.top() + r), TAU * 0.75, TAU),
-        (pos2(field.right() - r, field.bottom() - r), 0.0, FRAC_PI_2),
-        (
-            pos2(field.left() + r, field.bottom() - r),
-            FRAC_PI_2,
-            TAU * 0.50,
-        ),
-    ];
-    for (center, start, end) in corners {
-        for step in 0..=5 {
-            let a = start + (end - start) * (step as f32 / 5.0);
-            let (s, c) = a.sin_cos();
-            ring.push(center + vec2(c * r, s * r));
-        }
-    }
-    let mut mesh = Mesh::default();
-    let sample = |pt: Pos2| {
-        let u = ((pt.x - field.left()) / field.width().max(1.0)).clamp(0.0, 1.0);
-        let v = ((pt.y - field.top()) / field.height().max(1.0)).clamp(0.0, 1.0);
-        theme::mix(
-            top_left,
-            bottom_right,
-            (0.35 * u + 0.65 * v).clamp(0.0, 1.0),
-        )
-    };
-    let mid = field.center();
-    mesh.colored_vertex(mid, sample(mid));
-    for &pt in &ring {
-        mesh.colored_vertex(pt, sample(pt));
-    }
-    let n = ring.len() as u32;
-    for i in 1..=n {
-        let next = if i == n { 1 } else { i + 1 };
-        mesh.add_triangle(0, i, next);
-    }
-    mesh
+/// The highlight behind selected text; quieter once the editor has lost focus.
+pub fn selection(pal: &Palette, focused: bool) -> Color32 {
+    let strength = if pal.dark { 0.32 } else { 0.22 };
+    theme::fade(pal.accent, strength * if focused { 1.0 } else { 0.7 })
 }
 
-pub fn paper(p: &Painter, field: Rect, dark: bool) {
-    // Subtle ground elevation beneath the studio card.
-    p.rect_filled(
-        field.translate(vec2(0.0, 2.0)).expand(1.5),
-        CornerRadius::same(12),
-        Color32::from_black_alpha(if dark { 54 } else { 22 }),
-    );
-    let (top_left, bottom_right) = if dark {
-        (Color32::from_rgb(44, 78, 63), Color32::from_rgb(29, 53, 43))
-    } else {
-        (Color32::from_rgb(35, 76, 61), Color32::from_rgb(21, 50, 40))
-    };
-    p.add(rounded_gradient_mesh(field, 11.0, top_left, bottom_right));
+pub fn card(p: &Painter, rect: Rect, pal: &Palette) {
+    p.rect_filled(rect, 12, pal.glass_card);
     p.rect_stroke(
-        field,
-        11,
-        Stroke::new(0.8, Color32::from_rgb(68, 102, 85)),
+        rect,
+        12,
+        Stroke::new(0.75, pal.glass_stroke),
         StrokeKind::Inside,
     );
-    p.hline(
-        (field.left() + 12.0)..=(field.right() - 12.0),
-        field.top() + 0.9,
-        Stroke::new(0.75, Color32::from_white_alpha(if dark { 28 } else { 36 })),
-    );
-    // A tiny printed registration grid with radial falloff around the specimen mark.
-    let c = field.right_center() - vec2(41.0, 0.0);
-    for row in -3..=3i32 {
-        for col in -4..=4i32 {
-            let offset = vec2(col as f32 * 6.4, row as f32 * 7.1);
-            let dist = (offset.length() / 36.0).clamp(0.0, 1.0);
-            let alpha = ((1.0 - dist * dist) * 62.0).round().max(10.0) as u8;
-            p.circle_filled(c + offset, 0.65, Color32::from_white_alpha(alpha));
-        }
-    }
 }
 
-/// An index tab opens when the semantic *kind* changes, not on every selected character.
-/// A transition only requests frames for its 220ms lifetime. Never translates the editor.
-#[derive(Default)]
-pub struct Fold {
-    kind: Kind,
-    start: Option<f64>,
-    from: f32,
-}
-impl Fold {
-    pub fn lift(&self, phase: f32) -> f32 {
-        // Spring-like pulse: lifts briskly, then settles smoothly with subtle bounce to 0.
-        let ease = |x: f32| x * x * (3.0 - 2.0 * x);
-        let p = phase.clamp(0.0, 1.0);
-        if p < 0.30 {
-            self.from + (1.0 - self.from) * ease(p / 0.30)
-        } else {
-            let u = (p - 0.30) / 0.70;
-            let decay = 1.0 - ease(u);
-            let settle = (u * std::f32::consts::PI * 1.4).sin() * 0.08 * (1.0 - u);
-            (decay - settle).clamp(0.0, 1.0)
+/// What the selection is: a small mark and one word, both in the accent.
+pub fn kind_mark(p: &Painter, left: Pos2, kind: Kind, pal: &Palette, alpha: f32) {
+    let ink = theme::fade(pal.accent, alpha);
+    let slot = Rect::from_center_size(left + vec2(7.0, 0.0), Vec2::splat(14.0));
+    match kind.glyph() {
+        Some(glyph) => paint_glyph(p, slot, glyph, ink),
+        None => {
+            p.circle_stroke(slot.center(), 4.0, Stroke::new(1.3, ink));
         }
     }
-    pub fn phase(&mut self, kind: Kind, now: f64, instant: bool) -> f32 {
+    p.text(
+        left + vec2(20.0, 0.0),
+        Align2::LEFT_CENTER,
+        kind.badge_label(),
+        theme::label_font(11.5),
+        ink,
+    );
+}
+
+/// Fades the caption in when the semantic *kind* changes, not on every selected
+/// character. Requests frames only for its short lifetime.
+#[derive(Default)]
+pub struct Reveal {
+    kind: Kind,
+    start: Option<f64>,
+}
+impl Reveal {
+    const SECONDS: f64 = 0.18;
+
+    /// Opacity of the new caption. It starts part-way in, so the line never blinks out.
+    pub fn alpha(&mut self, kind: Kind, now: f64, instant: bool) -> f32 {
         if self.kind != kind {
-            let prev = self.start.map_or(1.0, |s| ((now - s) / 0.22) as f32);
-            self.from = self.lift(prev);
             self.kind = kind;
             self.start = Some(now);
         }
@@ -425,7 +398,9 @@ impl Fold {
             self.start = None;
         }
         match self.start {
-            Some(start) if now - start < 0.22 => ((now - start) / 0.22).clamp(0.0, 1.0) as f32,
+            Some(start) if now - start < Self::SECONDS => {
+                0.25 + 0.75 * anim::cubic_out(((now - start) / Self::SECONDS) as f32)
+            }
             _ => {
                 self.start = None;
                 1.0
@@ -433,100 +408,20 @@ impl Fold {
         }
     }
 }
-fn poly(p: &Painter, points: Vec<Pos2>, color: Color32) {
-    p.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
-}
-pub fn print_tab(p: &Painter, field: Rect, kind: Kind, flick: f32) {
-    let center = field.right_center() - vec2(42.0, 0.0);
-    // Two offset sheets and a notched, dog-eared ribbon. Only the illustration pivots.
-    let sheet = |cx: f32, cy: f32, angle: f32, w: f32, h: f32| {
-        let x = vec2(angle.cos(), angle.sin());
-        let y = vec2(-angle.sin(), angle.cos());
-        let mid = center + vec2(cx, cy);
-        move |u: f32, v: f32| mid + x * u * w + y * v * h
-    };
-    let a = sheet(-7.0 - 3.5 * flick, 1.0, -0.31 - 0.18 * flick, 22.0, 31.0);
-    poly(
-        p,
-        vec![a(-0.5, -0.5), a(0.5, -0.5), a(0.5, 0.5), a(-0.5, 0.5)],
-        Color32::from_rgb(79, 120, 99),
-    );
-    let b = sheet(-3.0 - 1.2 * flick, 0.0, -0.10 - 0.13 * flick, 23.0, 34.0);
-    poly(
-        p,
-        vec![b(-0.5, -0.5), b(0.5, -0.5), b(0.5, 0.5), b(-0.5, 0.5)],
-        Color32::from_rgb(121, 164, 137),
-    );
-    // Soft shadow beneath the lifted front ribbon.
-    let shadow_sheet = sheet(3.0, 1.4 - 2.0 * flick, 0.12 + 0.24 * flick, 25.5, 37.5);
-    poly(
-        p,
-        vec![
-            shadow_sheet(-0.5, -0.5),
-            shadow_sheet(0.5, -0.5),
-            shadow_sheet(0.5, 0.5),
-            shadow_sheet(-0.5, 0.5),
-        ],
-        Color32::from_black_alpha(48),
-    );
-    let v = sheet(3.0, -1.0 - 5.5 * flick, 0.12 + 0.26 * flick, 25.0, 37.0);
-    let ink = kind.color();
-    let dark = Color32::from_rgb(31, 65, 49);
-    // Concave notch split into two convex paths to keep the fold crisp at 1×.
-    poly(
-        p,
-        vec![
-            v(-0.5, -0.5),
-            v(0.17, -0.5),
-            v(0.5, -0.26),
-            v(0.5, 0.31),
-            v(-0.5, 0.31),
-        ],
-        ink,
-    );
-    poly(p, vec![v(-0.5, 0.28), v(0.04, 0.28), v(-0.5, 0.53)], ink);
-    poly(p, vec![v(-0.04, 0.28), v(0.5, 0.28), v(0.5, 0.53)], ink);
-    poly(
-        p,
-        vec![v(0.17, -0.5), v(0.5, -0.26), v(0.17, -0.26)],
-        theme::mix(ink, dark, 0.38),
-    );
-    if let Some(glyph) = kind.glyph() {
-        paint_glyph(
-            p,
-            Rect::from_center_size(v(0.0, -0.05), Vec2::splat(14.0)),
-            glyph,
-            dark,
-        );
-    } else {
-        p.line_segment([v(-0.22, -0.05), v(0.22, -0.05)], Stroke::new(1.4, dark));
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn fold_has_no_idle_loop_and_reduced_motion_finishes_immediately() {
-        let mut fold = Fold::default();
-        assert_eq!(fold.phase(Kind::Words, 1.0, false), 0.0);
-        assert!(fold.phase(Kind::Words, 1.1, false) > 0.4);
-        assert_eq!(fold.phase(Kind::Words, 1.23, false), 1.0);
-        assert_eq!(fold.phase(Kind::Words, 100.0, false), 1.0);
-        assert_eq!(fold.phase(Kind::Link, 101.0, true), 1.0);
-        assert_eq!(fold.phase(Kind::Link, 101.01, false), 1.0);
-    }
-    #[test]
-    fn rapid_kind_change_continues_from_the_visible_pose() {
-        let mut fold = Fold::default();
-        fold.phase(Kind::Words, 1.0, false);
-        let mid = fold.phase(Kind::Words, 1.043, false);
-        let before = fold.lift(mid);
-        let swapped = fold.phase(Kind::Link, 1.043, false);
-        assert!((0.0..1.0).contains(&before) && before > 0.0);
-        assert!((fold.lift(swapped) - before).abs() < 0.0001);
-        let snap = fold.phase(Kind::Email, 1.051, true);
-        assert_eq!(fold.lift(snap), 0.0);
+    fn reveal_has_no_idle_loop_and_reduced_motion_finishes_immediately() {
+        let mut reveal = Reveal::default();
+        assert_eq!(reveal.alpha(Kind::Words, 1.0, false), 0.25);
+        let mid = reveal.alpha(Kind::Words, 1.05, false);
+        assert!(mid > 0.25 && mid < 1.0);
+        assert_eq!(reveal.alpha(Kind::Words, 1.2, false), 1.0);
+        assert_eq!(reveal.alpha(Kind::Words, 100.0, false), 1.0);
+        assert_eq!(reveal.alpha(Kind::Link, 101.0, true), 1.0);
+        assert_eq!(reveal.alpha(Kind::Link, 101.01, false), 1.0);
     }
     #[test]
     fn classify_real_selections_not_the_sample_button() {

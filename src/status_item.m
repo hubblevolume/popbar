@@ -64,34 +64,20 @@ static void PBInstallReopenHandler(PBStatusController *controller) {
 }
 
 static NSImage *PBStatusImage(void) {
-    // Independent one-color template: clipped upper corner, inset fold and
-    // open V at the bottom. AppKit supplies the light/dark menu-bar tint.
+    // The app icon in one ink: three actions with the first one lit, over text and its
+    // caret. Every edge sits on a whole point, so it is crisp at 1x too; AppKit
+    // supplies the light/dark menu-bar tint.
     NSImage *image = [NSImage imageWithSize:NSMakeSize(18, 16) flipped:YES
         drawingHandler:^BOOL(NSRect bounds) {
-            CGFloat sx = NSWidth(bounds) / 18.0;
-            CGFloat sy = NSHeight(bounds) / 16.0;
-            NSPoint (^point)(CGFloat, CGFloat) = ^NSPoint(CGFloat x, CGFloat y) {
-                return NSMakePoint(NSMinX(bounds) + x * sx, NSMinY(bounds) + y * sy);
-            };
+            (void)bounds;
+            for (int i = 0; i < 3; ++i) {
+                [[NSColor.blackColor colorWithAlphaComponent:i == 0 ? 1.0 : 0.5] setFill];
+                [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(2 + 5 * i, 2, 4, 6)
+                                                 xRadius:1.25 yRadius:1.25] fill];
+            }
             [NSColor.blackColor setFill];
-            NSBezierPath *mark = [NSBezierPath bezierPath];
-            [mark moveToPoint:point(4, 1)];
-            [mark lineToPoint:point(10, 1)];
-            [mark lineToPoint:point(14, 5)];
-            [mark lineToPoint:point(14, 15)];
-            [mark lineToPoint:point(9, 11.5)];
-            [mark lineToPoint:point(4, 15)];
-            [mark closePath];
-            // Cut an L below the angled edge without relying on a second color.
-            [mark moveToPoint:point(9, 2.2)];
-            [mark lineToPoint:point(10, 2.2)];
-            [mark lineToPoint:point(10, 5)];
-            [mark lineToPoint:point(12.8, 5)];
-            [mark lineToPoint:point(12.8, 6)];
-            [mark lineToPoint:point(9, 6)];
-            [mark closePath];
-            mark.windingRule = NSWindingRuleEvenOdd;
-            [mark fill];
+            NSRectFill(NSMakeRect(2, 11, 8, 2));
+            NSRectFill(NSMakeRect(12, 10, 1, 4));
             return YES;
         }];
     image.template = YES;

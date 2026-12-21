@@ -3,10 +3,13 @@ use egui::{Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Them
 /// Colours for the app chrome, following the macOS light/dark appearance.
 /// One neutral ramp per appearance, one accent, one hairline weight: every
 /// surface in the window is derived from these instead of ad-hoc tints.
+///
+/// The ramp is opaque and is what `mix` and contrast checks work with. The
+/// `glass_*` tones are only ever painted: they let the blurred desktop through,
+/// or repeat the opaque ramp when there is no blur behind the window.
 pub struct Palette {
     pub dark: bool,
     pub window_bg: Color32,
-    pub card_bg: Color32,
     pub group_bg: Color32,
     pub field_bg: Color32,
     pub text: Color32,
@@ -16,61 +19,94 @@ pub struct Palette {
     pub accent_soft: Color32,
     pub control_bg: Color32,
     pub control_stroke: Color32,
-    pub card_stroke: Color32,
-    pub specular: Color32,
-    pub shadow_tint: Color32,
     pub hover_bg: Color32,
     pub separator: Color32,
+    pub glass_window: Color32,
+    pub glass_card: Color32,
+    pub glass_group: Color32,
+    pub glass_stroke: Color32,
+}
+
+fn glass_flag() -> egui::Id {
+    egui::Id::unique("popbar-window-has-glass")
+}
+
+/// Record whether the native blur is installed behind the window.
+pub fn set_glass(ctx: &Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(glass_flag(), on));
 }
 
 /// Type scale in points. The window is 520 pt wide, so five steps are enough;
 /// captions never drop below 11 pt and the specimen never exceeds the title.
 pub const TEXT_CAPTION: f32 = 11.0;
 pub const TEXT_LABEL: f32 = 13.0;
-pub const TEXT_TITLE: f32 = 15.0;
+pub const TEXT_TITLE: f32 = 15.5;
 pub const TEXT_HERO: f32 = 19.5;
 
 pub fn palette(ctx: &Context) -> Palette {
     let dark = matches!(ctx.theme(), Theme::Dark);
+    let glass = ctx.data(|d| d.get_temp(glass_flag())).unwrap_or(false);
     if dark {
+        let window_bg = Color32::from_rgb(24, 26, 30);
+        let text = Color32::from_rgb(243, 245, 247);
+        let accent = Color32::from_rgb(111, 224, 175);
         Palette {
             dark,
-            window_bg: Color32::from_rgb(22, 26, 24),
-            card_bg: Color32::from_rgb(30, 36, 33),
-            group_bg: Color32::from_rgb(37, 44, 40),
-            field_bg: Color32::from_rgb(32, 39, 35),
-            text: Color32::from_rgb(241, 245, 242),
-            weak: Color32::from_rgb(163, 176, 169),
-            accent: Color32::from_rgb(111, 224, 175),
+            window_bg,
+            group_bg: Color32::from_rgb(41, 44, 50),
+            field_bg: Color32::from_rgb(30, 33, 38),
+            text,
+            weak: Color32::from_rgb(165, 172, 181),
+            accent,
             on_accent: Color32::from_rgb(11, 33, 24),
-            accent_soft: Color32::from_rgba_unmultiplied(111, 224, 175, 34),
-            control_bg: Color32::from_rgb(40, 48, 44),
-            control_stroke: Color32::from_rgb(58, 69, 63),
-            card_stroke: Color32::from_rgba_unmultiplied(241, 245, 242, 18),
-            specular: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-            shadow_tint: Color32::from_rgba_unmultiplied(0, 0, 0, 64),
-            hover_bg: Color32::from_rgba_unmultiplied(241, 245, 242, 20),
-            separator: Color32::from_rgba_unmultiplied(241, 245, 242, 22),
+            accent_soft: fade(accent, 0.16),
+            control_bg: Color32::from_rgb(47, 50, 56),
+            control_stroke: Color32::from_rgb(68, 73, 82),
+            hover_bg: fade(text, 0.08),
+            separator: fade(text, 0.09),
+            glass_window: if glass {
+                fade(window_bg, 0.62)
+            } else {
+                window_bg
+            },
+            glass_card: if glass {
+                Color32::from_white_alpha(15)
+            } else {
+                Color32::from_rgb(34, 37, 42)
+            },
+            glass_group: fade(text, 0.05),
+            glass_stroke: Color32::from_white_alpha(26),
         }
     } else {
+        let window_bg = Color32::from_rgb(244, 245, 247);
+        let text = Color32::from_rgb(27, 30, 35);
+        let accent = Color32::from_rgb(17, 114, 79);
         Palette {
             dark,
-            window_bg: Color32::from_rgb(246, 247, 244),
-            card_bg: Color32::from_rgb(255, 255, 255),
-            group_bg: Color32::from_rgb(239, 242, 237),
-            field_bg: Color32::from_rgb(245, 247, 243),
-            text: Color32::from_rgb(24, 30, 27),
-            weak: Color32::from_rgb(102, 112, 106),
-            accent: Color32::from_rgb(17, 114, 79),
+            window_bg,
+            group_bg: Color32::from_rgb(236, 238, 241),
+            field_bg: Color32::WHITE,
+            text,
+            weak: Color32::from_rgb(92, 99, 108),
+            accent,
             on_accent: Color32::WHITE,
-            accent_soft: Color32::from_rgba_unmultiplied(17, 114, 79, 26),
-            control_bg: Color32::from_rgb(238, 241, 235),
-            control_stroke: Color32::from_rgb(220, 225, 217),
-            card_stroke: Color32::from_rgba_unmultiplied(24, 30, 27, 20),
-            specular: Color32::from_rgba_unmultiplied(255, 255, 255, 190),
-            shadow_tint: Color32::from_rgba_unmultiplied(18, 28, 22, 16),
-            hover_bg: Color32::from_rgba_unmultiplied(24, 30, 27, 18),
-            separator: Color32::from_rgba_unmultiplied(24, 30, 27, 22),
+            accent_soft: fade(accent, 0.12),
+            control_bg: Color32::from_rgb(232, 235, 239),
+            control_stroke: Color32::from_rgb(212, 216, 222),
+            hover_bg: fade(text, 0.06),
+            separator: fade(text, 0.09),
+            glass_window: if glass {
+                fade(window_bg, 0.60)
+            } else {
+                window_bg
+            },
+            glass_card: if glass {
+                Color32::from_white_alpha(153)
+            } else {
+                Color32::WHITE
+            },
+            glass_group: fade(text, 0.04),
+            glass_stroke: Color32::from_black_alpha(20),
         }
     }
 }
@@ -277,6 +313,40 @@ pub fn fade(c: Color32, alpha: f32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_appearances_keep_text_legible_on_every_surface() {
+        let luminance = |c: Color32| {
+            let c = egui::Rgba::from(c);
+            0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+        };
+        let contrast = |a: Color32, b: Color32| {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        let ctx = Context::default();
+        for theme in [Theme::Light, Theme::Dark] {
+            ctx.set_theme(theme);
+            let pal = palette(&ctx);
+            for surface in [
+                pal.window_bg,
+                pal.glass_card,
+                pal.group_bg,
+                pal.field_bg,
+                pal.control_bg,
+            ] {
+                assert_eq!(surface.a(), 255, "no blur means no transparency");
+                for ink in [pal.text, pal.weak] {
+                    let ratio = contrast(ink, surface);
+                    assert!(ratio >= 4.5, "{theme:?}: {ink:?} on {surface:?} = {ratio}");
+                }
+            }
+            assert!(contrast(pal.on_accent, pal.accent) >= 4.5);
+        }
+        set_glass(&ctx, true);
+        let pal = palette(&ctx);
+        assert!(pal.glass_window.a() < 255 && pal.glass_card.a() < 255);
+    }
 
     #[test]
     fn semantic_fonts_resolve_and_weight_names_match_installed_faces() {

@@ -50,6 +50,8 @@ extern "C" {
     fn pb_visible_frame(x: f64, y: f64, frame: *mut f64) -> u32;
     fn pb_copy_spelling_guesses(utf8: *const c_char) -> CFArrayRef;
     fn pb_reduce_motion() -> u32;
+    fn pb_reduce_transparency() -> u32;
+    fn pb_window_set_glass(view: *mut c_void, mode: u32) -> u32;
     fn pb_login_item_supported() -> u32;
     fn pb_login_item_status() -> i32;
     fn pb_login_item_set_enabled(enabled: u32, err_buf: *mut c_char, err_len: usize) -> u32;
@@ -278,6 +280,45 @@ pub fn reduce_motion() -> bool {
         return true;
     }
     unsafe { pb_reduce_motion() != 0 }
+}
+
+/// The blurred desktop behind the main window.
+pub struct Glass {
+    view: NonNull<c_void>,
+    applied: Option<u32>,
+    _main_thread: PhantomData<Rc<()>>,
+}
+
+impl Glass {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Option<Self> {
+        use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        let RawWindowHandle::AppKit(window) = cc.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        Some(Self {
+            view: window.ns_view,
+            applied: None,
+            _main_thread: PhantomData,
+        })
+    }
+
+    /// Match the appearance and "Reduce transparency". Cheap when nothing changed.
+    /// Returns whether a blur is showing; without one the caller paints opaque.
+    pub fn update(&mut self, dark: bool) -> bool {
+        let mode = if unsafe { pb_reduce_transparency() } != 0 {
+            0
+        } else {
+            1 + u32::from(dark)
+        };
+        if self.applied != Some(mode) {
+            // SAFETY: winit's view outlives the app that eframe drops before the window.
+            if unsafe { pb_window_set_glass(self.view.as_ptr(), mode) } == 0 {
+                return false;
+            }
+            self.applied = Some(mode);
+        }
+        mode != 0
+    }
 }
 
 #[derive(Clone, Copy)]

@@ -1,5 +1,5 @@
 use crate::anim::{self, SpringConfig};
-use crate::icons::{paint_glyph, Glyph};
+use crate::icons::{paint_moving_glyph, Glyph};
 use crate::model::{ColorMode, PopupConfig, Settings};
 use crate::theme::{fade, mix, Palette};
 use egui::{
@@ -61,16 +61,16 @@ pub fn colors(settings: &Settings, system_dark: bool) -> BarColors {
             )
         }
         _ if dark => (
-            Color32::from_rgb(36, 39, 43),
-            Color32::from_rgb(245, 246, 248),
-            Color32::from_rgb(72, 134, 114),
+            Color32::from_rgb(28, 31, 36),
+            Color32::from_rgb(243, 245, 247),
+            Color32::from_rgb(52, 120, 94),
             Color32::WHITE,
         ),
         _ => (
-            Color32::from_rgb(252, 252, 253),
-            Color32::from_rgb(32, 35, 38),
-            Color32::from_rgb(220, 236, 229),
-            Color32::from_rgb(15, 86, 61),
+            Color32::from_rgb(250, 251, 252),
+            Color32::from_rgb(27, 30, 35),
+            Color32::from_rgb(212, 235, 225),
+            Color32::from_rgb(12, 84, 58),
         ),
     };
     BarColors {
@@ -321,13 +321,18 @@ fn paint_contents(
         let gap = if label.is_some() { cfg.label_gap } else { 0.0 };
         let origin =
             button.center().x - (side + gap + label.as_ref().map_or(0.0, |g| g.size().x)) / 2.0;
-        let icon = Rect::from_center_size(
-            Pos2::new(origin + side / 2.0, button.center().y - hover * 1.1),
-            Vec2::splat(side * (1.0 + 0.08 * hover)),
+        let rest = Rect::from_center_size(
+            Pos2::new(origin + side / 2.0, button.center().y),
+            Vec2::splat(side),
         );
-        paint_glyph(painter, icon, item.glyph, ink);
+        let icon = Rect::from_center_size(
+            rest.center() - Vec2::new(0.0, hover),
+            Vec2::splat(side * (1.0 + 0.05 * hover)),
+        );
+        paint_moving_glyph(painter, rest, icon, item.glyph, ink);
         if let Some(galley) = label {
-            let anchor = Pos2::new(icon.right() + gap, button.center().y);
+            // The label holds still while its icon lifts.
+            let anchor = Pos2::new(rest.right() + gap, button.center().y);
             painter.galley(
                 Align2::LEFT_CENTER.anchor_size(anchor, galley.size()).min,
                 galley,
@@ -606,8 +611,9 @@ pub fn show_demo(
         .max(pressure);
         if opacity > 0.0 {
             // A quiet wash, not a button face: the row stays flat until hovered.
-            let tint = mix(pal.card_bg, pal.text, if pressed { 0.085 } else { 0.055 });
-            painter.rect_filled(button, 7, fade(tint, opacity));
+            // It is ink at low alpha, so it reads the same on glass and on a solid window.
+            let strength = if pressed { 0.11 } else { 0.07 };
+            painter.rect_filled(button, 7, fade(pal.text, strength * opacity));
         }
         if hovered {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -657,7 +663,7 @@ pub fn show_demo(
             painter.circle_filled(
                 icon_slot.center(),
                 11.0 * lens_scale,
-                mix(pal.card_bg, pal.accent, if pal.dark { 0.18 } else { 0.13 }),
+                fade(pal.accent, if pal.dark { 0.18 } else { 0.13 }),
             );
         } else if !reduced {
             let _ = anim::spring_value(
@@ -702,8 +708,9 @@ pub fn show_demo(
         } else {
             let icon = demo_icon_rect(icon_slot, item.glyph, opacity, pressure, reduced)
                 .translate(Vec2::new(0.0, wake));
-            paint_glyph(
+            paint_moving_glyph(
                 &painter,
+                icon_slot,
                 icon,
                 item.glyph,
                 if matched { pal.accent } else { ink },
@@ -1181,12 +1188,13 @@ mod tests {
         };
         assert_eq!(run(0.0, gap, None), (None, vec![])); // active, no static tiles
         let pal = crate::theme::main_palette(&ctx);
-        let (_, tints) = run(0.01, a.center(), None);
+        run(0.01, a.center(), None); // the wash leaves rest gently, not with a jump
+        let (_, tints) = run(0.018, a.center(), None);
         assert_eq!(tints.len(), 1);
         assert_eq!(tints[0].0, a);
         let (clicked, tints) = run(0.02, b.center(), Some(true));
         assert_eq!(clicked, None);
-        assert!(tints.contains(&(b, mix(pal.card_bg, pal.text, 0.085))));
+        assert!(tints.contains(&(b, fade(pal.text, 0.11))));
         assert!(tints.iter().all(|(rect, _)| *rect == a || *rect == b)); // no sliding tint
         assert_eq!(run(0.03, b.center(), Some(false)).0, Some(1));
         assert_eq!(run(0.04, disabled, Some(true)).0, None);

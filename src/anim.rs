@@ -19,10 +19,10 @@ impl SpringConfig {
         stiffness: 520.0,
         damping: 32.0,
     };
-    /// Playful overshoot for foldmark tabs, confirmation pops, and restore spin.
+    /// A touch more overshoot, for confirmation pops and the restore spin.
     pub const BOUNCY: Self = Self {
         stiffness: 420.0,
-        damping: 22.0,
+        damping: 27.0,
     };
     /// Fluid interpolation for live preview metrics, colours, and numeric readouts.
     pub const SMOOTH: Self = Self {
@@ -30,6 +30,9 @@ impl SpringConfig {
         damping: 30.0,
     };
 }
+
+/// Longest first step (seconds) after a spring has been at rest.
+const FIRST_STEP: f32 = 1.0 / 120.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct SpringState {
@@ -60,6 +63,9 @@ impl SpringState {
             self.last_time = now;
             return false;
         }
+        // egui is reactive: between interactions no frame is painted, so the time since
+        // the last step is idle time, not motion. A spring leaving rest starts gently.
+        let leaving_rest = self.velocity == 0.0 && self.value == self.target;
         self.target = target;
         let raw_dt = if now > self.last_time {
             (now - self.last_time) as f32
@@ -67,7 +73,7 @@ impl SpringState {
             0.0
         };
         self.last_time = now;
-        let dt = raw_dt.clamp(0.0, 0.05);
+        let dt = raw_dt.clamp(0.0, if leaving_rest { FIRST_STEP } else { 0.05 });
         if dt > 0.0 {
             let steps = ((dt / (1.0 / 120.0)).ceil() as usize).clamp(1, 8);
             let h = dt / steps as f32;
@@ -158,6 +164,39 @@ mod tests {
         assert_eq!(s.value, 1.0);
         assert_eq!(s.velocity, 0.0);
         assert!(!s.step(1.0, t + 0.5, SpringConfig::SNAPPY, false));
+    }
+
+    #[test]
+    fn idle_time_never_leaks_into_the_first_frame_of_motion() {
+        for cfg in [
+            SpringConfig::SNAPPY,
+            SpringConfig::BOUNCY,
+            SpringConfig::SMOOTH,
+        ] {
+            let mut fresh = SpringState::settled(0.0, 0.0);
+            fresh.step(1.0, f64::from(FIRST_STEP), cfg, false);
+            let mut idle = SpringState::settled(0.0, 0.0);
+            assert!(idle.step(1.0, 5.0, cfg, false));
+            assert!((idle.value - fresh.value).abs() < 1e-6);
+            assert!(idle.value > 0.0 && idle.value < 0.05, "{}", idle.value);
+        }
+    }
+
+    #[test]
+    fn overshoot_stays_slight() {
+        for (cfg, limit) in [
+            (SpringConfig::SNAPPY, 1.06),
+            (SpringConfig::BOUNCY, 1.09),
+            (SpringConfig::SMOOTH, 1.01),
+        ] {
+            let mut s = SpringState::settled(0.0, 0.0);
+            let mut peak = 0.0_f32;
+            for frame in 1..240 {
+                s.step(1.0, f64::from(frame) / 144.0, cfg, false);
+                peak = peak.max(s.value);
+            }
+            assert!(peak < limit, "{cfg:?} peaked at {peak}");
+        }
     }
 
     #[test]

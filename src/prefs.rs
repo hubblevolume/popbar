@@ -10,7 +10,7 @@ use crate::extensions::{Extension, ScriptKind};
 use crate::icons::{paint_glyph, Glyph};
 use crate::login::{self, LoginStatus};
 use crate::model::{ActionId, ActionKey, ColorMode, HotkeyPreset, SearchEngine, Settings};
-use crate::theme::{fade, main_emphasis_font, mix, Palette};
+use crate::theme::{fade, Palette};
 use crate::widgets;
 use egui::{
     Align, Align2, Color32, Context, CornerRadius, FontId, Layout, Margin, Rect, Response,
@@ -35,13 +35,10 @@ pub struct InlineResponse {
     pub add_extension: bool,
     pub refresh_extensions: bool,
     pub open_extensions_dir: bool,
-    /// Screen y of each heading, in document order (not clipped viewport coordinates).
-    pub sections: Vec<(Section, f32)>,
 }
 
 #[derive(Default)]
 pub struct Prefs {
-    pub pending: Option<Section>,
     percent_drafts: [Option<String>; 2],
     spectrum: Option<spectrum::Draft>,
     selected_action: Option<ActionId>,
@@ -62,19 +59,17 @@ impl Prefs {
     pub fn open_spectrum(&mut self, settings: &Settings) {
         self.spectrum
             .get_or_insert_with(|| spectrum::Draft::new(settings));
-        self.pending = Some(Section::Appearance);
     }
 
-    /// Navigation jumps may ease, but edge scrolling is already driven once per frame by
-    /// the hand. Queuing a second scroll animation here puts layout a frame behind the
-    /// pointer and can carry the last insertion slot past the viewport after scrolling stops.
-    pub fn page_scroll(&self, ui: &Ui, animate_jumps: bool) -> egui::ScrollArea {
+    /// Each page keeps its own scroll position. Edge scrolling is driven once per frame by
+    /// the hand: queuing a scroll animation there would put layout a frame behind the
+    /// pointer and could carry the last insertion slot past the viewport.
+    pub fn page_scroll(&self, ui: &Ui, section: Section) -> egui::ScrollArea {
         let tracking = self.dragging_action.is_some() || ui.input(|i| i.pointer.primary_down());
         egui::ScrollArea::vertical()
-            .id_salt("compact-home")
-            .animated(animate_jumps && !tracking)
+            .id_salt(("settings-page", section as u8))
+            .animated(!tracking && !crate::mac::reduce_motion())
             .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
     }
 
     /// No settings are mutated during the gesture, so cancellation is lossless.
@@ -205,9 +200,11 @@ fn latest_release() -> Result<String, &'static str> {
     release_message(&result.stdout, env!("CARGO_PKG_VERSION"))
 }
 
+/// One settings page. The tabs above already name it, so it starts with its content.
 #[allow(clippy::too_many_arguments)]
-pub fn inline(
+pub fn page(
     ui: &mut Ui,
+    section: Section,
     prefs: &mut Prefs,
     settings: &mut Settings,
     extensions: &[Extension],
@@ -221,54 +218,43 @@ pub fn inline(
     ui.push_id("inline-preferences", |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-        let (action_change, action_y) = actions(ui, prefs, settings, pal);
-        out.changed |= action_change;
-        out.sections.push((Section::Actions, action_y));
-        let mut heading = |ui: &mut Ui, which, title: &str, pending: &mut Option<Section>| {
-            let y = section_heading(ui, which, pending, pal, |ui| heading_label(ui, title, pal));
-            out.sections.push((which, y));
-        };
-        heading(ui, Section::Extensions, "扩展", &mut prefs.pending);
-        let (changed, run, add, refresh, open_dir) =
-            extension_list(ui, settings, extensions, has_text, pal);
-        out.changed |= changed;
-        out.run = run;
-        out.add_extension = add;
-        out.refresh_extensions = refresh;
-        out.open_extensions_dir = open_dir;
-        heading(ui, Section::Trigger, "触发与权限", &mut prefs.pending);
-        out.changed |= trigger(ui, settings, selection_authorized, status_available, pal);
-        heading(ui, Section::Appearance, "外观", &mut prefs.pending);
-        out.changed |= appearance(ui, prefs, settings, extensions, pal);
-        heading(ui, Section::Software, "软件", &mut prefs.pending);
-        out.changed |= software(ui, prefs, settings, extensions, pal);
+        match section {
+            Section::Actions => out.changed = actions(ui, prefs, settings, pal),
+            Section::Extensions => {
+                let (changed, run, add, refresh, open_dir) =
+                    extension_list(ui, settings, extensions, has_text, pal);
+                out = InlineResponse {
+                    changed,
+                    run,
+                    add_extension: add,
+                    refresh_extensions: refresh,
+                    open_extensions_dir: open_dir,
+                };
+            }
+            Section::Trigger => {
+                out.changed = trigger(ui, settings, selection_authorized, status_available, pal);
+            }
+            Section::Appearance => {
+                out.changed = appearance(ui, prefs, settings, extensions, pal);
+            }
+            Section::Software => out.changed = software(ui, prefs, settings, extensions, pal),
+        }
     });
     out
 }
 
 fn card<R>(ui: &mut Ui, pal: &Palette, vpad: i8, body: impl FnOnce(&mut Ui) -> R) -> R {
-    let resp = egui::Frame::new()
-        .fill(pal.card_bg)
-        .stroke(Stroke::new(0.75, pal.card_stroke))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(10, vpad))
+    egui::Frame::new()
+        .fill(pal.glass_card)
+        .stroke(Stroke::new(0.75, pal.glass_stroke))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(12, vpad))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
             body(ui)
-        });
-    let r = resp.response.rect;
-    ui.painter().hline(
-        (r.left() + 10.0)..=(r.right() - 10.0),
-        r.top() + 0.8,
-        Stroke::new(0.6, pal.specular),
-    );
-    ui.painter().hline(
-        (r.left() + 10.0)..=(r.right() - 10.0),
-        r.bottom() + 0.5,
-        Stroke::new(1.0, pal.shadow_tint),
-    );
-    resp.inner
+        })
+        .inner
 }
 
 fn minor(ui: &mut Ui, text: impl Into<String>, pal: &Palette) -> Response {
@@ -369,8 +355,7 @@ fn bare_button(
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        ui.painter()
-            .rect_filled(rect, 6, crate::theme::mix(pal.window_bg, pal.text, 0.06));
+        ui.painter().rect_filled(rect, 6, pal.hover_bg);
     }
     if resp.has_focus() {
         ui.painter().rect_stroke(
@@ -408,51 +393,7 @@ fn row(ui: &mut Ui, right_width: f32, left: impl FnOnce(&mut Ui), right: impl Fn
     });
 }
 
-fn heading_label(ui: &mut Ui, title: &str, pal: &Palette) -> Response {
-    ui.label(
-        RichText::new(title)
-            .font(main_emphasis_font(crate::theme::TEXT_TITLE))
-            .color(pal.text),
-    )
-}
-
-fn section_heading(
-    ui: &mut Ui,
-    which: Section,
-    pending: &mut Option<Section>,
-    pal: &Palette,
-    draw: impl FnOnce(&mut Ui) -> Response,
-) -> f32 {
-    if which != Section::Actions {
-        ui.add_space(18.0);
-        ui.painter().hline(
-            ui.max_rect().x_range(),
-            ui.cursor().top(),
-            Stroke::new(0.5, pal.separator),
-        );
-    }
-    ui.add_space(10.0);
-    let title = draw(ui);
-    ui.add_space(3.0);
-    if *pending == Some(which) {
-        *pending = None;
-        // Header coordinates reported to navigation stay real; only the scroll target
-        // includes the sticky category strip, so it cannot cover the heading.
-        let anchor = title.rect.translate(egui::vec2(0.0, -36.0));
-        if crate::mac::reduce_motion() {
-            ui.scroll_to_rect_animation(
-                anchor,
-                Some(Align::Min),
-                egui::style::ScrollAnimation::none(),
-            );
-        } else {
-            ui.scroll_to_rect(anchor, Some(Align::Min));
-        }
-    }
-    title.rect.top()
-}
-
-fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palette) -> (bool, f32) {
+fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palette) -> bool {
     let n = settings.actions.len();
     let selected = settings
         .actions
@@ -464,20 +405,15 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
     let row_id = |id: ActionId| scope.with(id.english());
     let mut delta = 0;
     let enabled = settings.actions.iter().filter(|a| a.enabled).count();
-    let heading_y = section_heading(ui, Section::Actions, &mut prefs.pending, pal, |ui| {
-        ui.horizontal(|ui| {
-            let heading = heading_label(ui, "自定义浮条", pal);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                minor(ui, format!("已启用 {enabled}/{n}"), pal);
-            });
-            heading
-        })
-        .inner
-    });
     // One stationary inspector for the selected command; keep both buttons in
     // place when its name or rank changes so repeated moves never miss.
     ui.horizontal(|ui| {
-        minor(ui, "拖动命令排序", pal).on_hover_text(
+        minor(
+            ui,
+            format!("拖动调整浮条命令的顺序 · 已启用 {enabled}/{n}"),
+            pal,
+        )
+        .on_hover_text(
             "拖住左侧六点或名称，松开插入；Esc 取消。也可点选后用上/下按钮，或按 ⌥↑ / ⌥↓ 调整",
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -586,28 +522,35 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
                         });
                         let painter = ui.painter();
                         if is_dragged_source {
-                            painter.rect_filled(rect, 6, pal.group_bg);
+                            painter.rect_filled(rect, 7, pal.glass_group);
                             painter.rect_stroke(
                                 rect,
                                 6,
                                 Stroke::new(1.0, fade(pal.accent, 0.45)),
                                 StrokeKind::Inside,
                             );
-                        } else if chosen || resp.hovered() {
-                            let hover_t = anim::spring_value(
-                                ui.ctx(),
-                                key.with("hover"),
-                                f32::from(chosen || resp.hovered()),
-                                SpringConfig::SNAPPY,
-                                instant,
-                            )
-                            .clamp(0.0, 1.0);
-                            let fill = if chosen {
-                                mix(pal.card_bg, pal.accent, if pal.dark { 0.16 } else { 0.10 })
-                            } else {
-                                pal.control_bg
+                        } else {
+                            // Two independent washes, stepped on every frame: each can fade
+                            // out after the pointer or the selection has already moved on.
+                            let wash = |part: &str, on: bool| {
+                                anim::spring_value(
+                                    ui.ctx(),
+                                    key.with(part),
+                                    f32::from(on),
+                                    SpringConfig::SNAPPY,
+                                    instant,
+                                )
+                                .clamp(0.0, 1.0)
                             };
-                            painter.rect_filled(rect, 6, fade(fill, hover_t));
+                            let hover = wash("hover", resp.hovered() && !chosen);
+                            let pick = wash("chosen", chosen);
+                            if hover > 0.0 {
+                                painter.rect_filled(rect, 7, fade(pal.text, 0.07 * hover));
+                            }
+                            if pick > 0.0 {
+                                let strength = if pal.dark { 0.16 } else { 0.10 };
+                                painter.rect_filled(rect, 7, fade(pal.accent, strength * pick));
+                            }
                         }
                         if let Some((flash_id, at)) = prefs.dropped_flash {
                             if flash_id == action.id {
@@ -713,7 +656,7 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
             ui.memory_mut(|m| m.request_focus(row_id(id)));
         }
     }
-    (changed, heading_y)
+    changed
 }
 
 fn unavailable_reason(ext: &Extension, enabled: bool, has_text: bool) -> Option<Cow<'_, str>> {
@@ -844,7 +787,12 @@ fn toggle(
         ui,
         36.0,
         |ui| {
+            // The caption belongs to its own title, not to the next row's.
+            ui.spacing_mut().item_spacing.y = 1.0;
             label(ui, title, pal);
+            if !description.is_empty() {
+                minor(ui, description, pal);
+            }
         },
         |ui| {
             let resp = ui
@@ -853,9 +801,6 @@ fn toggle(
             changed = resp.on_disabled_hover_text(description).changed();
         },
     );
-    if !description.is_empty() {
-        minor(ui, description, pal);
-    }
     changed
 }
 
@@ -892,7 +837,7 @@ fn trigger(
 ) -> bool {
     let mut changed = false;
     let adhoc = !authorized && crate::mac::signing_is_adhoc();
-    card(ui, pal, 7, |ui| {
+    card(ui, pal, 8, |ui| {
         row(
             ui,
             185.0,
@@ -935,8 +880,8 @@ fn trigger(
             },
         );
     });
-    ui.add_space(5.0);
-    card(ui, pal, 7, |ui| {
+    ui.add_space(8.0);
+    card(ui, pal, 8, |ui| {
         changed |= toggle(
             ui,
             "跨 App 选中即弹出",
@@ -945,7 +890,7 @@ fn trigger(
             true,
             pal,
         );
-        ui.add_space(3.0);
+        rule(ui, pal);
         changed |= toggle(
             ui,
             "复制时弹出（⌘C）",
@@ -954,7 +899,7 @@ fn trigger(
             true,
             pal,
         );
-        ui.add_space(3.0);
+        rule(ui, pal);
         changed |= toggle(
             ui,
             "全局快捷键唤起",
@@ -979,7 +924,7 @@ fn trigger(
                 changed = true;
             }
         }
-        ui.add_space(3.0);
+        rule(ui, pal);
         changed |= toggle(
             ui,
             "自动激活命令",
@@ -988,7 +933,7 @@ fn trigger(
             true,
             pal,
         );
-        ui.add_space(3.0);
+        rule(ui, pal);
         let menu_only_requested = settings.menu_bar_only;
         changed |= toggle(
             ui,
@@ -1003,8 +948,8 @@ fn trigger(
             pal,
         );
     });
-    ui.add_space(5.0);
-    card(ui, pal, 7, |ui| {
+    ui.add_space(8.0);
+    card(ui, pal, 8, |ui| {
         label(ui, "默认搜索引擎", pal);
         let mut engine_idx = SearchEngine::ALL
             .iter()
@@ -1155,14 +1100,15 @@ fn appearance(
     pal: &Palette,
 ) -> bool {
     let mut changed = false;
-    card(ui, pal, 4, |ui| {
+    // The open colour editor has to fit the smallest window; otherwise breathe.
+    let vpad = if prefs.spectrum.is_some() { 4 } else { 8 };
+    card(ui, pal, vpad, |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         // Keep role swatches in one place whether or not a draft is open. When opened,
         // its complete transaction (picker, sample, Hex, apply/cancel) comes first.
         let was_open = prefs.spectrum.is_some();
         changed |= spectrum::show(ui, &mut prefs.spectrum, settings, pal);
         if !was_open && prefs.spectrum.is_some() {
-            prefs.pending = Some(Section::Appearance);
             ui.ctx().request_repaint();
         }
         rule(ui, pal);
@@ -1255,7 +1201,7 @@ fn preview_well(ui: &mut Ui, settings: &Settings, extensions: &[Extension], pal:
         return;
     }
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 8, pal.group_bg);
+    painter.rect_filled(rect, 8, pal.glass_group);
     painter.rect_stroke(
         rect,
         8,
@@ -1523,8 +1469,7 @@ mod tests {
 
     #[test]
     fn complete_color_draft_is_above_the_fold_in_both_small_windows() {
-        // Reserve the real 36pt sticky strip and 16pt gutters. Include the complete
-        // section heading, even though scroll-to-appearance can skip its padding.
+        // Reserve the real 36pt tab strip, 16pt gutters and the page's top padding.
         for (w, h) in [(520.0, 332.0), (480.0, 310.0)] {
             let ctx = Context::default();
             crate::theme::install_fonts(&ctx);
@@ -1548,13 +1493,7 @@ mod tests {
                                 ui.set_width(ui.available_width());
                                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
                                 let pal = crate::theme::main_palette(ui.ctx());
-                                section_heading(
-                                    ui,
-                                    Section::Appearance,
-                                    &mut prefs.pending,
-                                    &pal,
-                                    |ui| heading_label(ui, "外观", &pal),
-                                );
+                                ui.add_space(10.0);
                                 assert!(!appearance(ui, &mut prefs, &mut settings, &[], &pal));
                             });
                     });
@@ -1572,7 +1511,6 @@ mod tests {
                 );
                 r[0]
             };
-            let heading = one("外观");
             let swatches = [one("背景"), one("文字"), one("高亮")];
             let controls = [one("Hex"), one("#777777"), one("应用"), one("取消")];
             let sample = one("浮条样张");
@@ -1591,7 +1529,7 @@ mod tests {
             assert!(visible.contains_rect(ring));
             assert!(swatches
                 .iter()
-                .all(|r| r.top() > heading.bottom() && r.bottom() < ring.top()));
+                .all(|r| r.top() > visible.top() && r.bottom() < ring.top()));
             assert!(controls
                 .iter()
                 .all(|r| r.left() > ring.right() && r.bottom() < sample.top()));
@@ -1625,6 +1563,64 @@ mod tests {
     }
 
     #[test]
+    fn row_hover_fades_in_and_out_instead_of_switching() {
+        if crate::mac::reduce_motion() {
+            return; // The system setting makes every transition instant by design.
+        }
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut settings = Settings::fresh();
+        let mut prefs = Prefs::default();
+        let mut frame = 0;
+        let mut draw = |pos: egui::Pos2| {
+            frame += 1;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(f64::from(frame) / 120.0),
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(560.0, 700.0),
+                    )),
+                    events: vec![egui::Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+                |ui| {
+                    let pal = crate::theme::main_palette(ui.ctx());
+                    actions(ui, &mut prefs, &mut settings, &pal);
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let away = egui::pos2(300.0, 690.0);
+        let row = text_rects(&draw(away), "拷贝")[0].center();
+        let wash = |output: &egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if r.rect.contains(row)
+                            && r.rect.height() < 40.0
+                            && r.stroke.width == 0.0 =>
+                    {
+                        Some(r.fill.a())
+                    }
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        let entering: Vec<u8> = (0..60).map(|_| wash(&draw(row))).collect();
+        let full = *entering.last().unwrap();
+        assert!(full > 0, "the hovered row is washed");
+        assert!(entering.iter().any(|a| (1..full).contains(a)));
+        let leaving: Vec<u8> = (0..60).map(|_| wash(&draw(away))).collect();
+        assert!(leaving.iter().any(|a| (1..full).contains(a)));
+        assert_eq!(*leaving.last().unwrap(), 0);
+    }
+
+    #[test]
     fn chinese_action_names_fit_beside_working_reorder_and_visibility_controls() {
         use crate::model::ActionId;
         let ctx = Context::default();
@@ -1649,7 +1645,7 @@ mod tests {
                             .inner_margin(Margin::symmetric(18, 10))
                             .show(ui, |ui| {
                                 let pal = crate::theme::main_palette(ui.ctx());
-                                changed = actions(ui, &mut prefs, settings, &pal).0;
+                                changed = actions(ui, &mut prefs, settings, &pal);
                             });
                     },
                 );
@@ -1709,7 +1705,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_at_minimum_width_keeps_controls_and_actions_on_one_page() {
+    fn every_settings_page_fits_the_minimum_width_and_reports_its_actions() {
         let ctx = Context::default();
         crate::theme::install_fonts(&ctx);
         let mut prefs = Prefs {
@@ -1726,13 +1722,13 @@ mod tests {
             script: ScriptKind::AppleScriptString(String::new()),
         }];
         settings.set_extension_enabled("example.id", true);
-        let mut frame = |events| {
+        let mut frame = |section, events| {
             let mut result = InlineResponse::default();
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(510.0, 2200.0),
+                        egui::vec2(480.0, 900.0),
                     )),
                     events,
                     ..Default::default()
@@ -1742,8 +1738,9 @@ mod tests {
                     let frame = egui::Frame::new()
                         .inner_margin(Margin::symmetric(18, 10))
                         .show(ui, |ui| {
-                            result = inline(
+                            result = page(
                                 ui,
+                                section,
                                 &mut prefs,
                                 &mut settings,
                                 &extensions,
@@ -1754,8 +1751,8 @@ mod tests {
                             );
                         });
                     assert!(
-                        frame.response.rect.width() <= 510.5,
-                        "inline overflow: {}pt",
+                        frame.response.rect.width() <= 480.5,
+                        "{section:?} overflow: {}pt",
                         frame.response.rect.width()
                     );
                 },
@@ -1763,19 +1760,6 @@ mod tests {
             output.textures_delta.clear(); // No GPU consumer in the headless test.
             (result, output)
         };
-        let (first, output) = frame(Vec::new());
-        let expected = [
-            Section::Actions,
-            Section::Extensions,
-            Section::Trigger,
-            Section::Appearance,
-            Section::Software,
-        ];
-        assert_eq!(
-            first.sections.iter().map(|h| h.0).collect::<Vec<_>>(),
-            expected
-        );
-        assert!(first.sections.windows(2).all(|pair| pair[0].1 < pair[1].1));
         let button = |output: &egui::FullOutput, name: &str| {
             output
                 .shapes
@@ -1790,15 +1774,21 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("missing inline control: {name}"))
         };
-        let (executed, output) = frame(click(button(&output, "执行")));
+        for section in [Section::Actions, Section::Trigger, Section::Appearance] {
+            assert!(!frame(section, vec![]).0.changed);
+        }
+        let (_, output) = frame(Section::Extensions, vec![]);
+        let (executed, _) = frame(Section::Extensions, click(button(&output, "执行")));
         assert_eq!(
             executed.run,
             Some(ActionKey::Extension("example.id".into()))
         );
-        let (opened, _) = frame(click(button(&output, "恢复默认设置")));
+        let page = Section::Software;
+        let (_, output) = frame(page, vec![]);
+        let (opened, _) = frame(page, click(button(&output, "恢复默认设置")));
         assert!(!opened.changed, "first click must not reset immediately");
-        let (_, output) = frame(vec![]);
-        let (restored, _) = frame(click(button(&output, "确认恢复")));
+        let (_, output) = frame(page, vec![]);
+        let (restored, _) = frame(page, click(button(&output, "确认恢复")));
         assert!(restored.changed, "confirm must notify root to persist");
     }
 

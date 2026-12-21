@@ -1,5 +1,5 @@
 //! Drive the same rows and ScrollArea as the preferences UI with real egui input events.
-use super::{actions, Prefs};
+use super::{actions, Prefs, Section};
 use crate::model::{ActionId, Settings};
 use egui::{pos2, vec2, Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect};
 
@@ -50,12 +50,12 @@ impl View {
                     self.prefs.cancel_reorder();
                 }
                 ui.add_space(36.0);
-                let scroll = self.prefs.page_scroll(ui, true).show(ui, |ui| {
+                let scroll = self.prefs.page_scroll(ui, Section::Actions).show(ui, |ui| {
                     self.clip = ui.clip_rect();
                     ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
                     let scope = ui.scope_id().with("float-command-list");
                     let pal = crate::theme::main_palette(ui.ctx());
-                    changed |= actions(ui, &mut self.prefs, &mut self.settings, &pal).0;
+                    changed |= actions(ui, &mut self.prefs, &mut self.settings, &pal);
                     self.rows = ActionId::ALL
                         .into_iter()
                         .map(|id| {
