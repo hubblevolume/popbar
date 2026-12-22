@@ -2,7 +2,8 @@
 
 **A lightweight selection toolbar for macOS.** Select text in any app and a small
 action bar appears next to the cursor — search, open a link, copy, cut, paste,
-look up a word, or run a PopClip-style extension.
+look up a word, tidy the text, ask an AI service of your own, or run a
+PopClip-style extension.
 
 Built with Rust and [egui](https://github.com/emilk/egui), with a few small
 Objective-C shims for the parts of macOS that egui does not cover (`NSPanel`,
@@ -22,10 +23,14 @@ the menu-bar status item, Accessibility and clipboard APIs).
 ## Features
 
 - **Try a selection** — the window opens on a practice page with “书店” selected. Switch between editable text, link and email examples; each remembers its draft and selection for the session. A small label names the kind of text, and nine fixed commands light up to match what you select. Hover a disabled command to see what it needs. Reduce Motion keeps the cues without moving the icons.
-- **Settings** — the gear at the top right (or ⌘,) opens five separate pages: actions, extensions, triggers, appearance and software. The back arrow or Esc returns to the practice page.
+- **Settings** — the gear at the top right (or ⌘,) opens six separate pages: actions, extensions, AI, triggers, appearance and software. The back arrow or Esc returns to the practice page.
 - **Customize the cross-app toolbar** — in **设置 → 操作**, drag a command by its six-dot grip or name. Release at the insertion line to save; press Esc to cancel. Hold near the list edge to scroll, or select a row and use Option–↑/↓ or the arrow buttons. Row checkboxes only control visibility. The new order survives a restart and leaves the practice grid unchanged.
 - **Frosted-glass selection toolbar** — appears next to the cursor with macOS `NSVisualEffectView` vibrancy, a shared spring-sliding highlight pill across buttons, and key-press auto-dismissal.
 - **Nine built-in actions** — Search (with selectable Google / Bing / Baidu / DuckDuckGo / custom URL template), Open Link, Cut, Copy, Paste, Reveal in Finder, Dictionary, Email, Spelling.
+- **Text tools** — *文本* turns the bar into a second row: join lines, collapse spaces, space Chinese and Latin text apart, upper / lower / title case, and a count. Everything runs on this Mac. The result replaces the selection where the app allows it and is copied otherwise.
+- **AI commands with your own interface** — translate, rewrite, summarize and explain, or up to eight commands with your own prompts. Works with any OpenAI- or Anthropic-compatible address: pick a preset (a local [Magpie](https://github.com/yetone/magpie) gateway, OpenAI, Anthropic, DeepSeek, Kimi, GLM, Qwen, SiliconFlow, OpenRouter, Ollama, LM Studio) or enter one, detect the protocol, load the model list and test it.
+  - The answer streams into a glass window that names the host and model it was sent to. Replace, copy, stop, retry, or switch to another command for the same text. If a request fails, one button opens that interface in settings.
+  - Optional `⌃⌥1` … `⌃⌥8` run the commands on the current selection without opening the bar (off by default). Without the Accessibility permission they use the text you just copied, and show it before sending.
 - **Three ways to trigger**
   - *Clipboard mode* (default, no permission needed): press ⌘C in any app and the bar appears with the copied text.
   - *Global summon hotkey* (optional, permission-free): press `⌥P`, `⌥Space`, `⌃⌥P`, or `⌘⇧P` to summon the bar on demand.
@@ -77,6 +82,14 @@ PopBar is usable without granting anything:
 
 Concealed pasteboard types (password managers) are never read.
 
+## Privacy
+
+- PopBar has no server, account or analytics. Text tools never use the network.
+- An AI command sends the selected text and its prompt to the interface you chose, and only when you click it or press its shortcut. Text over 20,000 characters asks first. The provider bills you and its privacy policy applies.
+- API keys are kept in the macOS keychain, never in `settings.json`. Because the build has no Apple developer signature, macOS may ask for your login password once after an update.
+- Plain `http` is accepted only for this Mac and the local network, and redirects are refused so that a key cannot follow one to another host.
+- Questions and answers are not saved.
+
 ## Extensions
 
 PopBar looks for extensions in, in order:
@@ -98,9 +111,11 @@ and `{popclip full text}` are substituted in place. `javascriptFile` and
 | --- | --- |
 | Settings | `~/Library/Application Support/PopBar/settings.json` |
 | Installed extensions | `~/Library/Application Support/PopBar/Extensions` |
+| API keys | login keychain, item “PopBar AI 接口密钥” |
 | Launch-at-login agent | `~/Library/LaunchAgents/com.popbar.app.plist` |
 
 Settings are plain JSON; deleting the file restores the defaults.
+Keys stay in the keychain until you delete the interface or use **恢复默认设置**.
 
 ## Project layout
 
@@ -111,8 +126,9 @@ src/
   anim.rs            damped spring physics solver and stagger helpers
   bar.rs             floating bar preview and 3×3 practice grid
   lens.rs            practice page header, glass card, selection kinds
-  prefs.rs           the five settings pages and live preview
+  prefs.rs           the six settings pages and live preview
   prefs/
+    ai.rs            interfaces, presets, model list and command editor
     reorder.rs       drag-to-reorder geometry, spring insertion line, floating chip
     spectrum.rs      custom color ring, SV square, and color presets
   theme.rs           light/dark palette tokens and system font stack
@@ -120,11 +136,16 @@ src/
   model.rs           settings, search engine presets, hotkeys, atomic save
   icons.rs           the app icon and action glyphs (drawn in code)
   login.rs           SMAppService login item and legacy LaunchAgent migration
+  textops.rs         text tools (pure functions)
+  ai.rs              interfaces, commands, both protocols, streaming, error messages
+  assist.rs          the state of one AI answer and its result window
+  net.rs / net.m     streaming HTTP on NSURLSession
+  secrets.rs         API keys in the macOS keychain
   extensions.rs      .popclipext discovery, installation, script running
   clipwatch.rs       pasteboard watcher, idle/keypress counters, pointer helpers
   selectionwatch.rs  Accessibility-based selection watching with idle backoff
   word.rs            Microsoft Word Apple Events bridge
-  mac.rs / *.m       Objective-C shims (vibrancy panel, status item, hotkey, login item)
+  mac.rs / *.m       Objective-C shims (selection bar, result window, status item, hotkeys, login item)
 scripts/
   ensure-local-signing-cert.sh  creates/verifies local code-signing cert for stable TCC grants
 build.rs             compiles the Objective-C sources and links frameworks
@@ -150,10 +171,14 @@ is a macOS-only project, so the CI runs on macOS.
 ### 功能
 
 - **划词试验台**：主窗口打开就是试验台，默认选中「书店」。文字、链接和邮箱示例都可以编辑，切换后再回来，草稿和选区仍在。试验台是一张玻璃卡片，左下角标出选区类型，九个固定位置的命令会随选区亮起；悬停在灰色命令上可查看启用条件。「减少动态效果」保留全部提示，图标不再位移。
-- **设置**：点首页右上角的齿轮或按 ⌘, 进入，操作、扩展、触发与权限、外观、软件各占一页；左上角箭头或 Esc 返回首页。
+- **设置**：点首页右上角的齿轮或按 ⌘, 进入，操作、扩展、AI、触发与权限、外观、软件各占一页；左上角箭头或 Esc 返回首页。
 - **自定义跨 App 浮条**：在「设置 → 操作」按住六点抓手或命令名称拖动，弹簧插入线会跟随缝隙，在目标位置松手即保存，重开后顺序仍在。贴近列表边缘可自动滚动，按 Esc 可取消；也能选中一行后用 ⌥↑ / ⌥↓ 或列表上方箭头微调。行尾胶囊开关只管显隐，首页九格不跟着换位。
 - **毛玻璃原生浮条**：浅色/深色模式下启用 macOS `NSVisualEffectView` 毛玻璃材质与共享滑动弹簧高亮胶囊，悬停时图标轻弹微抬，按下键盘即可顺滑收起。
 - **内置 9 个操作**：搜索（支持切换 Google / Bing / 百度 / DuckDuckGo / 自定义 `{q}` URL 模板）、打开链接、剪切、拷贝、粘贴、在访达中显示、词典、电子邮件、拼写。
+- **文本处理**：点「文本」，浮条换成一排按钮：合并换行、去多余空格、中英空格、大写、小写、首字母大写和字数。全部在本机完成；能替换就直接替换原文，不能就拷贝。
+- **AI 命令，接口自己定**：自带翻译、改写、总结、解释，可改名、排序、改提示词，最多 8 个。支持任意 OpenAI 或 Anthropic 兼容地址：可选预设（本机 [Magpie](https://github.com/yetone/magpie)、OpenAI、Anthropic、DeepSeek、Kimi、智谱、通义千问、硅基流动、OpenRouter、Ollama、LM Studio），也可自己填写，并能检测协议、读取模型列表、测试连接。
+  - 结果在光标旁的玻璃窗里逐步显示，顶部写明发往哪个地址、哪个模型。可替换、拷贝、停止、重试，也可直接换一个命令处理同一段文字；请求失败时可一键打开该接口的设置。
+  - 可开启 `⌃⌥1` 至 `⌃⌥8`，选中文字后直接执行对应命令（默认关闭）。没有辅助功能权限时改用刚拷贝的文字，并会先显示内容、由你确认后再发送。
 - **三种唤起方式**
   - 剪贴板模式（默认，**无需授权**）：在任意 App 里按 ⌘C，操作栏就会出现在光标旁。
   - 全局快捷键模式（可选，**无需授权**）：按 `⌥P` / `⌥Space` / `⌃⌥P` / `⌘⇧P` 随时呼出当前剪贴板文字的操作栏。
@@ -184,9 +209,18 @@ cargo run                  # 开发运行
 - 要监听其他 App 的实时选区，需要在“系统设置 → 隐私与安全性 → 辅助功能”里允许 PopBar。
 - Word 适配会请求“自动化”权限。
 
+### 隐私
+
+- PopBar 没有服务器、账号和统计。文本处理不联网。
+- 只有点 AI 命令或按它的快捷键时，选中的文字和提示词才会发给你选的接口；超过 2 万字会先询问。费用由服务商收取，数据处理按服务商的隐私政策。
+- 密钥只存在 macOS 钥匙串，不写入 `settings.json`。本构建没有苹果开发者签名，更新后系统可能要求输入一次登录密码。
+- 普通 `http` 只允许本机和局域网地址；拒绝重定向，避免密钥被带到其他地址。
+- 不保存提问和回答。
+
 ### 数据位置
 
 - 设置：`~/Library/Application Support/PopBar/settings.json`（纯 JSON，删掉即恢复默认）
+- 密钥：登录钥匙串中的「PopBar AI 接口密钥」，删除接口或「恢复默认设置」时一并清除
 - 扩展：`~/Library/Application Support/PopBar/Extensions`
 
 ### 声明

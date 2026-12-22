@@ -1,5 +1,7 @@
+mod ai;
 mod anim;
 mod app;
+mod assist;
 mod bar;
 mod clipwatch;
 mod extensions;
@@ -8,8 +10,11 @@ mod lens;
 mod login;
 mod mac;
 mod model;
+mod net;
 mod prefs;
+mod secrets;
 mod selectionwatch;
+mod textops;
 mod theme;
 mod widgets;
 mod word;
@@ -33,6 +38,8 @@ fn main() -> eframe::Result<()> {
     let mut shot_empty = false;
     let mut sample = lens::Sample::Words;
     let mut shot_section = None;
+    let mut shot_ai = None;
+    let mut shot_provider = false;
     let mut spectrum = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -63,9 +70,16 @@ fn main() -> eframe::Result<()> {
         } else if arg == "--screenshot-settings" {
             shot_section = Some(prefs::Section::Appearance);
         } else if let Some(rest) = arg.strip_prefix("--screenshot-section=") {
+            shot_ai = match rest {
+                "ai-presets" => Some(app::AiShot::Presets),
+                "ai-form" => Some(app::AiShot::Form),
+                _ => None,
+            };
+            shot_provider = matches!(rest, "ai-list" | "ai-form");
             shot_section = match rest {
                 "actions" => Some(prefs::Section::Actions),
                 "extensions" => Some(prefs::Section::Extensions),
+                "ai" | "ai-list" | "ai-presets" | "ai-form" => Some(prefs::Section::Ai),
                 "trigger" => Some(prefs::Section::Trigger),
                 "appearance" => Some(prefs::Section::Appearance),
                 "software" => Some(prefs::Section::Software),
@@ -98,9 +112,13 @@ fn main() -> eframe::Result<()> {
         select_text: !shot_empty,
         sample,
         section: shot_section,
+        ai: shot_ai,
         spectrum,
     });
     let capturing = screenshot.is_some();
+    if capturing {
+        secrets::use_memory_only();
+    }
     if !capturing && !PREVIEW_BUILD {
         if mac::activate_existing_instance() {
             return Ok(());
@@ -131,7 +149,22 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     let settings = if capturing {
-        model::Settings::fresh()
+        let mut settings = model::Settings::fresh();
+        if shot_provider {
+            for (id, tail) in [("magpie", ""), ("deepseek", "7f3a")] {
+                let preset = ai::find_preset(id).expect("a known preset");
+                settings.put_provider(ai::Provider {
+                    id: id.into(),
+                    preset: id.into(),
+                    name: preset.name.into(),
+                    protocol: preset.protocol,
+                    base_url: preset.base_url.into(),
+                    model: "deepseek-chat".into(),
+                    key_tail: tail.into(),
+                });
+            }
+        }
+        settings
     } else {
         model::Settings::load()
     };

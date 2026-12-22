@@ -101,15 +101,19 @@ pub enum Change {
 pub enum EditAction {
     Cut,
     Paste,
+    /// Paste a result that PopBar has just put on the clipboard.
+    PasteResult,
     Replace(String),
+    /// Change nothing; only confirm that this is still exactly what is selected.
+    Check,
 }
 
 impl EditAction {
     fn menu_key(&self) -> Option<usize> {
         match self {
             Self::Cut => Some(0),
-            Self::Paste => Some(2),
-            Self::Replace(_) => None,
+            Self::Paste | Self::PasteResult => Some(2),
+            Self::Replace(_) | Self::Check => None,
         }
     }
 
@@ -117,7 +121,9 @@ impl EditAction {
         match self {
             Self::Cut => "已剪切",
             Self::Paste => "已粘贴",
-            Self::Replace(_) => "已替换拼写",
+            Self::Replace(_) => "已替换",
+            Self::PasteResult => "已替换，结果也在剪贴板",
+            Self::Check => "",
         }
     }
 }
@@ -136,6 +142,9 @@ pub struct Update {
     pub authorized: bool,
     pub change: Option<Change>,
     pub reply: Option<(u64, &'static str, bool)>,
+    /// The answer to a `Check`. Apart from edits, whose success says nothing about what is
+    /// selected now.
+    pub checked: Option<(u64, Result<(), &'static str>)>,
 }
 
 pub struct Watcher {
@@ -160,6 +169,7 @@ impl Watcher {
                 authorized: state.authorized,
                 change: state.change.take(),
                 reply: state.reply.take(),
+                checked: state.checked.take(),
             })
             .unwrap_or_default()
     }
@@ -301,17 +311,35 @@ fn watch(ctx: egui::Context, state: &Mutex<Update>, requests: Receiver<Request>)
         match requests.recv_timeout(interval) {
             Ok(request) => {
                 let outcome = match (&app, &system, &tracker.last) {
+                    (Some(app), Some(system), Some(last))
+                        if source == Some(request.source)
+                            && matches!(request.action, EditAction::Check) =>
+                    {
+                        let pid = request.source.pid;
+                        let same = selected_text(app, Some(system), pid, hit_point)
+                            .is_some_and(|sample| sample.key() == *last);
+                        if same && still_active(system, &request) {
+                            Ok(())
+                        } else {
+                            Err("选区已变化，请重新选择文字")
+                        }
+                    }
                     (Some(app), Some(system), Some(last)) if source == Some(request.source) => {
                         apply_edit(app, system, last, &request)
                     }
                     _ => Err("选区已变化，请重新选择文字"),
                 };
                 if let Ok(mut state) = state.lock() {
-                    let (message, success) = match outcome {
-                        Ok(()) => (request.action.success(), true),
-                        Err(message) => (message, false),
-                    };
-                    state.reply = Some((request.source.token, message, success));
+                    let token = request.source.token;
+                    if matches!(request.action, EditAction::Check) {
+                        state.checked = Some((token, outcome));
+                    } else {
+                        let (message, success) = match outcome {
+                            Ok(()) => (request.action.success(), true),
+                            Err(message) => (message, false),
+                        };
+                        state.reply = Some((token, message, success));
+                    }
                 }
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }

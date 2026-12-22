@@ -15,11 +15,22 @@ fn main() {
         "x86_64" => "x86_64",
         _ => panic!("PopBar needs a macOS target"),
     };
-    for header in ["src/popup_panel.h", "src/status_item.h"] {
+    for header in [
+        "src/glass.h",
+        "src/popup_panel.h",
+        "src/result_panel.h",
+        "src/status_item.h",
+    ] {
         println!("cargo:rerun-if-changed={header}");
     }
     let mut objects = Vec::new();
-    for source in ["src/mac.m", "src/popup_panel.m", "src/status_item.m"] {
+    for source in [
+        "src/mac.m",
+        "src/net.m",
+        "src/popup_panel.m",
+        "src/result_panel.m",
+        "src/status_item.m",
+    ] {
         println!("cargo:rerun-if-changed={source}");
         let object = out
             .join(source.trim_start_matches("src/"))
@@ -51,6 +62,7 @@ fn main() {
         "AppKit",
         "ApplicationServices",
         "Carbon",
+        "Foundation",
         "QuartzCore",
         "Security",
         "ServiceManagement",

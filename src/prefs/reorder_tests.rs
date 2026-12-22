@@ -171,7 +171,7 @@ fn drag_cancel_noop_focus_loss_and_outside_switch_never_commit() {
                 s.frame(vec![key(Key::Escape, Modifiers::NONE)], true);
                 to
             }
-            "outside" => pos2(from.x, s.row(ActionId::Spelling).bottom() + 22.0),
+            "outside" => pos2(from.x, s.row(before.last().unwrap().0).bottom() + 22.0),
             "switch" => pos2(s.clip.right() - 12.0, to.y),
             "blur" => {
                 s.frame(vec![Event::WindowFocused(false)], false);

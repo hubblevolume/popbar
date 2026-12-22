@@ -230,6 +230,98 @@ pub fn surface(rect: Rect, radius: u8, fill: Color32, depth: f32, pal: &Palette)
     ])
 }
 
+/// A soft pool of light that falls off to nothing at `radius`.
+pub fn glow(center: Pos2, radius: Vec2, color: Color32) -> Shape {
+    const RINGS: u32 = 7;
+    const SIDES: u32 = 40;
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(center, color);
+    for ring in 1..=RINGS {
+        let t = ring as f32 / RINGS as f32;
+        let ink = fade(color, (1.0 - t * t).powi(2));
+        for side in 0..SIDES {
+            let turn = side as f32 / SIDES as f32 * std::f32::consts::TAU;
+            mesh.colored_vertex(center + Vec2::angled(turn) * radius * t, ink);
+        }
+        for side in 0..SIDES {
+            let next = (side + 1) % SIDES;
+            let outer = 1 + (ring - 1) * SIDES;
+            if ring == 1 {
+                mesh.add_triangle(0, outer + side, outer + next);
+            } else {
+                let inner = outer - SIDES;
+                mesh.add_triangle(inner + side, outer + side, inner + next);
+                mesh.add_triangle(outer + side, outer + next, inner + next);
+            }
+        }
+    }
+    mesh.into()
+}
+
+/// The same light on a rounded card. A clip rectangle would leave a lit square behind each
+/// round corner, so the mesh is the card itself: rows from edge to edge, never overlapping.
+pub fn glow_in(card: Rect, corner: f32, center: Pos2, radius: Vec2, color: Color32) -> Shape {
+    const BEND: u32 = 6;
+    const MIDDLE: u32 = 10;
+    const COLUMNS: u32 = 28;
+    let mut mesh = Mesh::default();
+    let straight = card.height() - 2.0 * corner;
+    let rows = 2 * BEND + MIDDLE;
+    for row in 0..=rows {
+        // How far down, and how far in the round corners push the edges there.
+        let bend = |step: u32| {
+            let turn = step as f32 / BEND as f32 * std::f32::consts::FRAC_PI_2;
+            (corner * (1.0 - turn.cos()), corner * (1.0 - turn.sin()))
+        };
+        let (y, inset) = if row < BEND {
+            bend(row)
+        } else if row <= BEND + MIDDLE {
+            let t = (row - BEND) as f32 / MIDDLE as f32;
+            (corner + straight * t, 0.0)
+        } else {
+            let (up, inset) = bend(rows - row);
+            (card.height() - up, inset)
+        };
+        for column in 0..=COLUMNS {
+            let t = column as f32 / COLUMNS as f32;
+            let x = inset + (card.width() - 2.0 * inset) * t;
+            let pos = card.min + vec2(x, y);
+            let far = ((pos - center) / radius).length_sq().min(1.0);
+            mesh.colored_vertex(pos, fade(color, (1.0 - far).powi(2)));
+        }
+    }
+    let width = COLUMNS + 1;
+    for row in 0..rows {
+        for column in 0..COLUMNS {
+            let a = row * width + column;
+            mesh.add_triangle(a, a + 1, a + width);
+            mesh.add_triangle(a + 1, a + width + 1, a + width);
+        }
+    }
+    mesh.into()
+}
+
+/// Two faint colours of light in opposite corners give the window depth without a picture
+/// behind it. Weak enough that text contrast stays that of the plain ground.
+pub fn ambient(window: Rect, pal: &Palette) -> Shape {
+    let (mint, cool) = if pal.dark {
+        (
+            fade(MINT, 0.075),
+            fade(Color32::from_rgb(96, 158, 255), 0.060),
+        )
+    } else {
+        (
+            fade(Color32::from_rgb(40, 190, 130), 0.085),
+            fade(Color32::from_rgb(70, 140, 255), 0.060),
+        )
+    };
+    let reach = vec2(window.width() * 0.62, window.height() * 0.70);
+    Shape::Vec(vec![
+        glow(window.left_top() + vec2(30.0, 0.0), reach, mint),
+        glow(window.right_bottom(), reach, cool),
+    ])
+}
+
 /// The preferences window and the demo share the app palette. Kept as a
 /// separate entry point so callers do not need to know that.
 pub fn main_palette(ctx: &Context) -> Palette {
@@ -467,6 +559,22 @@ pub fn fade(c: Color32, alpha: f32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_in_a_card_never_reaches_past_its_round_corners() {
+        let card = Rect::from_min_size(Pos2::new(10.0, 20.0), vec2(160.0, 42.0));
+        for center in [card.left_bottom(), card.center(), Pos2::new(-40.0, 0.0)] {
+            let light = glow_in(card, 8.0, center, Vec2::splat(92.0), MINT);
+            let Shape::Mesh(mesh) = light else {
+                panic!("light is one mesh")
+            };
+            assert!(mesh.is_valid());
+            for vertex in &mesh.vertices {
+                let core = card.shrink(8.0).clamp(vertex.pos);
+                assert!((vertex.pos - core).length() <= 8.01, "{:?}", vertex.pos);
+            }
+        }
+    }
 
     #[test]
     fn both_appearances_keep_text_legible_on_every_surface() {

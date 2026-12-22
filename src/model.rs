@@ -1,3 +1,4 @@
+use crate::ai::AiSettings;
 use egui::Pos2;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -19,10 +20,12 @@ pub enum ActionId {
     Lookup,
     Mail,
     Spelling,
+    Text,
+    Ai,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 9] = [
+    pub const ALL: [ActionId; 11] = [
         ActionId::Search,
         ActionId::OpenLink,
         ActionId::Cut,
@@ -32,6 +35,8 @@ impl ActionId {
         ActionId::Lookup,
         ActionId::Mail,
         ActionId::Spelling,
+        ActionId::Text,
+        ActionId::Ai,
     ];
 
     pub fn title(self) -> &'static str {
@@ -45,6 +50,8 @@ impl ActionId {
             ActionId::Lookup => "词典",
             ActionId::Mail => "电子邮件",
             ActionId::Spelling => "拼写",
+            ActionId::Text => "文本",
+            ActionId::Ai => "AI",
         }
     }
 
@@ -60,6 +67,8 @@ impl ActionId {
             ActionId::Lookup => "Dictionary",
             ActionId::Mail => "Email",
             ActionId::Spelling => "Spelling",
+            ActionId::Text => "Text Tools",
+            ActionId::Ai => "AI",
         }
     }
 
@@ -74,6 +83,8 @@ impl ActionId {
             ActionId::Lookup => "在系统词典中查询选中的词语",
             ActionId::Mail => "用邮件 App 给选中的地址写信",
             ActionId::Spelling => "用 macOS 词典检查拼写并给出修改建议",
+            ActionId::Text => "合并换行、整理空格、转换大小写并统计字数，全在本机处理",
+            ActionId::Ai => "用自己的接口翻译、改写、总结或解释选中的文字",
         }
     }
 
@@ -237,6 +248,7 @@ pub struct Settings {
     pub show_labels: bool,
     /// Keep the status item, but hide the Dock icon and start without a window.
     pub menu_bar_only: bool,
+    #[serde(deserialize_with = "known_actions")]
     pub actions: Vec<ActionSetting>,
     pub extensions: Vec<ExtensionSetting>,
     pub auto_update: bool,
@@ -249,6 +261,7 @@ pub struct Settings {
     pub custom_search_url: String,
     pub global_hotkey_enabled: bool,
     pub global_hotkey_preset: HotkeyPreset,
+    pub ai: AiSettings,
 }
 
 impl Default for Settings {
@@ -268,7 +281,7 @@ impl Default for Settings {
                 .iter()
                 .map(|id| ActionSetting {
                     id: *id,
-                    enabled: true,
+                    enabled: *id != ActionId::Ai,
                 })
                 .collect(),
             extensions: Vec::new(),
@@ -279,7 +292,49 @@ impl Default for Settings {
             custom_search_url: String::new(),
             global_hotkey_enabled: false,
             global_hotkey_preset: HotkeyPreset::default(),
+            ai: AiSettings::default(),
         }
+    }
+}
+
+/// A newer build's commands are skipped, instead of losing every other setting with them.
+fn known_actions<'de, D: serde::Deserializer<'de>>(
+    source: D,
+) -> Result<Vec<ActionSetting>, D::Error> {
+    let all = Vec::<serde_json::Value>::deserialize(source)?;
+    Ok(all
+        .into_iter()
+        .filter_map(|action| serde_json::from_value(action).ok())
+        .collect())
+}
+
+/// Keep every field that can be read when the file as a whole cannot.
+fn salvage(text: &str) -> Option<Settings> {
+    let serde_json::Value::Object(fields) = serde_json::from_str(text).ok()? else {
+        return None;
+    };
+    let mut kept = serde_json::to_value(Settings::fresh()).ok()?;
+    for (name, value) in fields {
+        let mut next = kept.clone();
+        next[&name] = value;
+        if serde_json::from_value::<Settings>(next.clone()).is_ok() {
+            kept = next;
+        }
+    }
+    serde_json::from_value(kept).ok()
+}
+
+/// 0.5 and older reset everything when they meet a command they do not know. Leave them a
+/// copy from before the first upgrade.
+fn keep_old_copy(path: &Path, text: &str) {
+    let copy = path.with_file_name("settings-0.5.json");
+    let old = serde_json::from_str::<serde_json::Value>(text).is_ok_and(|saved| {
+        saved["actions"]
+            .as_array()
+            .is_some_and(|actions| !actions.iter().any(|action| action["id"] == "Text"))
+    });
+    if old && !copy.exists() {
+        let _ = std::fs::write(copy, text);
     }
 }
 
@@ -304,7 +359,11 @@ impl Settings {
         let Ok(text) = std::fs::read_to_string(path) else {
             return Self::fresh();
         };
-        let mut settings: Self = serde_json::from_str(&text).unwrap_or_else(|_| Self::fresh());
+        keep_old_copy(path, &text);
+        let mut settings: Self = serde_json::from_str(&text)
+            .ok()
+            .or_else(|| salvage(&text))
+            .unwrap_or_else(Self::fresh);
         settings.sanitize();
         settings
     }
@@ -343,10 +402,11 @@ impl Settings {
             if !seen.contains(&id) {
                 self.actions.push(ActionSetting {
                     id,
-                    enabled: id == ActionId::Spelling,
+                    enabled: matches!(id, ActionId::Spelling | ActionId::Text),
                 });
             }
         }
+        self.ai.sanitize();
         // Extensions keep their saved switch state; make sure every
         // discovered extension has an entry, and drop duplicates.
         let mut seen_extensions: Vec<String> = Vec::new();
@@ -358,6 +418,20 @@ impl Settings {
                 true
             }
         });
+    }
+
+    /// Save an interface and switch to it. The first one also puts the AI command in the bar.
+    pub fn put_provider(&mut self, provider: crate::ai::Provider) {
+        if self.ai.providers.is_empty() {
+            self.set_action_enabled(ActionId::Ai, true);
+        }
+        self.ai.put(provider);
+    }
+
+    fn set_action_enabled(&mut self, id: ActionId, enabled: bool) {
+        if let Some(action) = self.actions.iter_mut().find(|action| action.id == id) {
+            action.enabled = enabled;
+        }
     }
 
     /// Adds a saved on/off entry for each newly discovered extension.
@@ -746,7 +820,7 @@ pub fn selection_rects(
 
 #[cfg(test)]
 mod tests {
-    use super::{HotkeyPreset, SearchEngine, Settings};
+    use super::{ActionId, HotkeyPreset, SearchEngine, Settings};
 
     #[test]
     fn every_selected_range_is_visible_even_a_lone_line_break() {
@@ -776,6 +850,64 @@ mod tests {
         assert_eq!(settings.search_engine, SearchEngine::Google);
         assert!(!settings.global_hotkey_enabled);
         assert_eq!(settings.global_hotkey_preset, HotkeyPreset::OptionP);
+    }
+
+    #[test]
+    fn unknown_commands_and_values_never_reset_the_other_settings() {
+        let dir = std::env::temp_dir().join(format!("popbar-upgrade-{}", crate::ai::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let copy = dir.join("settings-0.5.json");
+        let old = r#"{"popup_size":0.8,"actions":[{"id":"Mail","enabled":false},
+            {"id":"Teleport","enabled":true},{"id":"Search","enabled":true}]}"#;
+        std::fs::write(&path, old).unwrap();
+
+        let settings = Settings::load_from(&path);
+        assert_eq!(settings.popup_size, 0.8);
+        assert_eq!(settings.actions.len(), ActionId::ALL.len());
+        assert_eq!(settings.actions[0].id, ActionId::Mail);
+        assert!(!settings.actions[0].enabled);
+        assert_eq!(settings.actions[1].id, ActionId::Search);
+        let on = |id| settings.actions.iter().any(|a| a.id == id && a.enabled);
+        assert!(on(ActionId::Text) && !on(ActionId::Ai));
+        assert_eq!(settings.ai.commands[0].name, "翻译");
+        assert_eq!(settings.ai.commands.len(), 4);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), old);
+
+        // The copy is from before the upgrade; later starts leave it alone.
+        // Written directly: the shared writer only keeps the newest of parallel tests' saves.
+        let saved = serde_json::to_string(&settings).unwrap();
+        assert!(super::write_settings(&path, &saved));
+        std::fs::remove_file(&copy).unwrap();
+        let again = Settings::load_from(&path);
+        assert!(!copy.exists());
+        assert_eq!(again.actions[0].id, ActionId::Mail);
+
+        let newer = r#"{"popup_size":0.8,"color_mode":"Sepia","show_labels":true}"#;
+        std::fs::write(&path, newer).unwrap();
+        let settings = Settings::load_from(&path);
+        assert!(settings.show_labels && settings.popup_size == 0.8);
+        assert_eq!(settings.color_mode, super::ColorMode::Auto);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_first_interface_turns_the_ai_command_on_once() {
+        let mut settings = Settings::fresh();
+        let on = |s: &Settings| s.actions.iter().any(|a| a.id == ActionId::Ai && a.enabled);
+        assert!(!on(&settings));
+        let provider = |id: &str| crate::ai::Provider {
+            id: id.into(),
+            ..Default::default()
+        };
+        settings.put_provider(provider("a"));
+        assert!(on(&settings));
+        settings.set_action_enabled(ActionId::Ai, false);
+        settings.put_provider(provider("b"));
+        assert!(!on(&settings));
+        assert_eq!(settings.ai.active().unwrap().id, "b");
+        settings.ai.remove("b");
+        assert_eq!(settings.ai.active().unwrap().id, "a");
     }
 
     #[test]

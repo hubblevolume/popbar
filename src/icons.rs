@@ -15,6 +15,8 @@ pub enum Glyph {
     Book,
     Mail,
     Spelling,
+    Text,
+    Spark,
     Restore,
     Settings,
     Back,
@@ -34,6 +36,8 @@ impl From<ActionId> for Glyph {
             ActionId::Lookup => Glyph::Book,
             ActionId::Mail => Glyph::Mail,
             ActionId::Spelling => Glyph::Spelling,
+            ActionId::Text => Glyph::Text,
+            ActionId::Ai => Glyph::Spark,
         }
     }
 }
@@ -60,6 +64,8 @@ impl Glyph {
             Self::Book => c"book",
             Self::Mail => c"envelope",
             Self::Spelling => c"textformat.abc",
+            Self::Text => c"textformat",
+            Self::Spark => c"sparkles",
             Self::Restore => c"arrow.counterclockwise",
             Self::Settings => c"gearshape",
             Self::Back => c"chevron.left",
@@ -215,7 +221,7 @@ pub fn paint_glyph(painter: &Painter, rect: Rect, glyph: Glyph, color: Color32) 
 }
 
 /// The marks the native bar may ask for by symbol name.
-const ACTION_GLYPHS: [Glyph; 9] = [
+const ACTION_GLYPHS: [Glyph; 11] = [
     Glyph::Search,
     Glyph::Link,
     Glyph::Scissors,
@@ -225,6 +231,8 @@ const ACTION_GLYPHS: [Glyph; 9] = [
     Glyph::Book,
     Glyph::Mail,
     Glyph::Spelling,
+    Glyph::Text,
+    Glyph::Spark,
 ];
 
 /// One stroke of the shared round pen, in a 24-unit frame.
@@ -335,6 +343,29 @@ impl Glyph {
                 Path(&[(3.8, 15.4), (8.2, 4.5), (12.6, 15.4)], 0.7),
                 Path(&[(5.4, 11.7), (11.0, 11.7)], 0.0),
                 Path(&[(13.9, 17.5), (16.3, 19.9), (20.6, 14.3)], 0.5),
+            ],
+            Self::Text => &[
+                // The bars sit on pixel centres at 16 px, where the stem cannot.
+                Path(&[(4.5, 7.6), (4.5, 3.75), (19.5, 3.75), (19.5, 7.6)], 0.9),
+                Path(&[(12.0, 3.75), (12.0, 20.25)], 0.0),
+                Path(&[(8.9, 20.25), (15.1, 20.25)], 0.0),
+            ],
+            Self::Spark => &[
+                Loop(
+                    &[
+                        (10.4, 5.9),
+                        (12.3, 11.2),
+                        (17.6, 13.1),
+                        (12.3, 15.0),
+                        (10.4, 20.3),
+                        (8.5, 15.0),
+                        (3.7, 13.1),
+                        (8.5, 11.2),
+                    ],
+                    0.9,
+                ),
+                Path(&[(18.1, 3.7), (18.1, 8.1)], 0.0),
+                Path(&[(15.9, 5.9), (20.3, 5.9)], 0.0),
             ],
             Self::Restore => &[
                 Arc((12.3, 12.5), 7.5, -0.137, 2.5),
@@ -857,6 +888,8 @@ mod tests {
             ActionId::Lookup,
             ActionId::Mail,
             ActionId::Spelling,
+            ActionId::Text,
+            ActionId::Ai,
         ];
         for (action, expected) in actions.into_iter().zip(ACTION_GLYPHS) {
             assert_eq!(Glyph::from(action).symbol(), expected.symbol());

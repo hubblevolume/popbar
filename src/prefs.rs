@@ -1,4 +1,5 @@
 //! Inline preferences. The main window owns scrolling, persistence and action dispatch.
+mod ai;
 mod reorder;
 #[cfg(test)]
 mod reorder_tests;
@@ -23,6 +24,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 pub enum Section {
     Actions,
     Extensions,
+    Ai,
     Trigger,
     Appearance,
     Software,
@@ -51,6 +53,7 @@ pub struct Prefs {
     launch_checked: bool,
     update_rx: Option<Receiver<String>>,
     update_message: Option<String>,
+    pub ai: ai::AiPage,
 }
 
 impl Prefs {
@@ -214,6 +217,8 @@ pub fn page(
     pal: &Palette,
 ) -> InlineResponse {
     prefs.poll_check();
+    // Saving a key can finish after the person has moved to another page.
+    let saved = prefs.ai.poll(settings);
     let mut out = InlineResponse::default();
     ui.push_id("inline-preferences", |ui| {
         ui.set_width(ui.available_width());
@@ -231,6 +236,7 @@ pub fn page(
                     open_extensions_dir: open_dir,
                 };
             }
+            Section::Ai => out.changed = prefs.ai.show(ui, settings, pal),
             Section::Trigger => {
                 out.changed = trigger(ui, settings, selection_authorized, status_available, pal);
             }
@@ -240,6 +246,7 @@ pub fn page(
             Section::Software => out.changed = software(ui, prefs, settings, extensions, pal),
         }
     });
+    out.changed |= saved;
     out
 }
 
@@ -1356,7 +1363,7 @@ fn software(
         if prefs.confirming_reset {
             minor(
                 ui,
-                "恢复默认设置？将重置动作顺序、启停、触发和外观；保留扩展文件及系统登录项。",
+                "恢复默认设置？将重置动作顺序、启停、触发和外观，并删除 AI 接口、密钥和自定义命令；保留扩展文件及系统登录项。",
                 pal,
             );
             ui.horizontal(|ui| {
@@ -1364,6 +1371,8 @@ fn software(
                     prefs.confirming_reset = false;
                 }
                 if widgets::button(ui, "确认恢复", true, pal).clicked() {
+                    let keyed = settings.ai.providers.iter().any(|p| !p.key_tail.is_empty());
+                    prefs.ai.reset(ui.ctx(), keyed);
                     *settings = Settings::fresh();
                     settings.sync_extensions(
                         &extensions
@@ -1795,7 +1804,12 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("missing inline control: {name}"))
         };
-        for section in [Section::Actions, Section::Trigger, Section::Appearance] {
+        for section in [
+            Section::Actions,
+            Section::Ai,
+            Section::Trigger,
+            Section::Appearance,
+        ] {
             assert!(!frame(section, vec![]).0.changed);
         }
         let (_, output) = frame(Section::Extensions, vec![]);

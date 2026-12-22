@@ -606,6 +606,16 @@ pub fn show_demo(
         if ready {
             let key = crate::theme::surface(button, RADIUS_CONTROL, pal.glass_card, 5.0, pal);
             grid.add(key);
+            // The pointer carries a small light over the keys, brightest on the nearest one.
+            if let Some(pointer) = pointer.filter(|pos| !reduced && track.contains(*pos)) {
+                if button.expand(70.0).contains(pointer) {
+                    let light = fade(pal.accent, if pal.dark { 0.13 } else { 0.10 });
+                    let inside = button.shrink(1.0);
+                    let corner = f32::from(RADIUS_CONTROL) - 1.0;
+                    let reach = Vec2::splat(92.0);
+                    painter.add(crate::theme::glow_in(inside, corner, pointer, reach, light));
+                }
+            }
         } else {
             painter.rect_filled(button, RADIUS_CONTROL, idle_key(pal));
         }

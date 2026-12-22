@@ -1,3 +1,4 @@
+#define __STDC_WANT_LIB_EXT1__ 1
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
@@ -318,6 +319,8 @@ uint32_t pb_signing_is_adhoc(void) {
 }
 
 static EventHotKeyRef PBHotKeyRef = NULL;
+// One per AI command, on the digits 1 to 8.
+static EventHotKeyRef PBCommandKeys[8] = {NULL};
 static EventHandlerRef PBHotKeyHandler = NULL;
 static _Atomic(uint32_t) PBHotKeyTriggered = 0;
 static void (*PBHotKeyWake)(void *) = NULL;
@@ -332,7 +335,7 @@ static OSStatus PBHotKeyCallback(EventHandlerCallRef next, EventRef event, void 
     EventHotKeyID hid = {0};
     if (GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof(hid), NULL, &hid) == noErr &&
         hid.signature == 'PBAR') {
-        atomic_store(&PBHotKeyTriggered, 1);
+        atomic_store(&PBHotKeyTriggered, hid.id);
         if (PBHotKeyWake) PBHotKeyWake(PBHotKeyContext);
         return noErr;
     }
@@ -351,15 +354,36 @@ void pb_hotkey_unregister(void) {
     }
 }
 
+static BOOL PBHotKeyReady(void) {
+    if (PBHotKeyHandler) return YES;
+    EventTypeSpec spec = {kEventClassKeyboard, kEventHotKeyPressed};
+    return InstallApplicationEventHandler(&PBHotKeyCallback, 1, &spec, NULL, &PBHotKeyHandler) == noErr;
+}
+
+// Control-Option-1 and up run AI commands. Returns a bit for each key another app holds.
+uint32_t pb_hotkey_commands(uint32_t count) {
+    static const UInt32 digits[8] = {
+        kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8,
+    };
+    uint32_t taken = 0;
+    for (uint32_t i = 0; i < 8; ++i) {
+        if (PBCommandKeys[i]) UnregisterEventHotKey(PBCommandKeys[i]);
+        PBCommandKeys[i] = NULL;
+        if (i >= count) continue;
+        EventHotKeyID hid = {'PBAR', 2 + i};
+        if (!PBHotKeyReady() || RegisterEventHotKey(digits[i], controlKey | optionKey, hid,
+                GetApplicationEventTarget(), 0, &PBCommandKeys[i]) != noErr) {
+            PBCommandKeys[i] = NULL;
+            taken |= 1u << i;
+        }
+    }
+    return taken;
+}
+
 uint32_t pb_hotkey_register(uint32_t key_code, uint32_t modifiers) {
     pb_hotkey_unregister();
     if (key_code == 0) return 1;
-    if (!PBHotKeyHandler) {
-        EventTypeSpec spec = {kEventClassKeyboard, kEventHotKeyPressed};
-        if (InstallApplicationEventHandler(&PBHotKeyCallback, 1, &spec, NULL, &PBHotKeyHandler) != noErr) {
-            return 0;
-        }
-    }
+    if (!PBHotKeyReady()) return 0;
     UInt32 carbonMods = 0;
     if (modifiers & 1) carbonMods |= cmdKey;
     if (modifiers & 2) carbonMods |= optionKey;
@@ -373,4 +397,56 @@ uint32_t pb_hotkey_register(uint32_t key_code, uint32_t modifiers) {
 
 uint32_t pb_hotkey_take_triggered(void) {
     return atomic_exchange(&PBHotKeyTriggered, 0);
+}
+
+// ---------------------------------------------------------------------------
+// API keys: one generic password in the login keychain. Keep in sync with secrets.rs.
+// ---------------------------------------------------------------------------
+
+static NSMutableDictionary *PBSecretQuery(const char *service) {
+    return [@{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: @(service),
+        (__bridge id)kSecAttrAccount: @"api-keys",
+    } mutableCopy];
+}
+
+int32_t pb_secret_read(const char *service, uint8_t **bytes, size_t *length) {
+    @autoreleasepool {
+        NSMutableDictionary *query = PBSecretQuery(service);
+        query[(__bridge id)kSecReturnData] = @YES;
+        query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+        CFTypeRef found = NULL;
+        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &found);
+        if (status != errSecSuccess) return status;
+        NSData *data = CFBridgingRelease(found);
+        *length = data.length;
+        *bytes = malloc(MAX(data.length, 1));
+        if (!*bytes) return errSecAllocate;
+        [data getBytes:*bytes length:data.length];
+        return errSecSuccess;
+    }
+}
+
+int32_t pb_secret_write(const char *service, const uint8_t *bytes, size_t length) {
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytes:bytes length:length];
+        NSMutableDictionary *query = PBSecretQuery(service);
+        OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query,
+                                        (__bridge CFDictionaryRef)@{(__bridge id)kSecValueData: data});
+        if (status != errSecItemNotFound) return status;
+        query[(__bridge id)kSecValueData] = data;
+        query[(__bridge id)kSecAttrLabel] = @"PopBar AI 接口密钥";
+        return SecItemAdd((__bridge CFDictionaryRef)query, NULL);
+    }
+}
+
+int32_t pb_secret_delete(const char *service) {
+    @autoreleasepool { return SecItemDelete((__bridge CFDictionaryRef)PBSecretQuery(service)); }
+}
+
+void pb_secret_free(uint8_t *bytes, size_t length) {
+    if (!bytes) return;
+    memset_s(bytes, length, 0, length);
+    free(bytes);
 }

@@ -61,6 +61,7 @@ extern "C" {
     fn pb_hotkey_set_callback(wake: extern "C" fn(*mut c_void), context: *mut c_void);
     fn pb_hotkey_register(key_code: u32, modifiers: u32) -> u32;
     fn pb_hotkey_unregister();
+    fn pb_hotkey_commands(count: u32) -> u32;
     fn pb_hotkey_take_triggered() -> u32;
     fn pb_status_create(
         view: *mut c_void,
@@ -99,7 +100,7 @@ extern "C" {
     fn pb_panel_take_click(handle: *mut c_void) -> i32;
 }
 
-extern "C" fn wake_egui(context: *mut c_void) {
+pub extern "C" fn wake_egui(context: *mut c_void) {
     if context.is_null() {
         return;
     }
@@ -167,6 +168,13 @@ pub fn signing_is_adhoc() -> bool {
     unsafe { pb_signing_is_adhoc() != 0 }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hotkey {
+    Summon,
+    /// Position in the list of AI commands.
+    Command(usize),
+}
+
 pub struct GlobalHotkey {
     _context: Box<egui::Context>,
     _main_thread: PhantomData<Rc<()>>,
@@ -191,8 +199,22 @@ impl GlobalHotkey {
         unsafe { pb_hotkey_unregister() }
     }
 
-    pub fn take_triggered(&self) -> bool {
-        unsafe { pb_hotkey_take_triggered() != 0 }
+    /// Give the first `count` AI commands ⌃⌥1 and up. Returns the positions, counted from
+    /// one, whose keys another app already holds.
+    pub fn set_commands(&self, count: usize) -> Vec<usize> {
+        let taken = unsafe { pb_hotkey_commands(count.min(8) as u32) };
+        (0..8)
+            .filter(|i| taken >> i & 1 == 1)
+            .map(|i| i + 1)
+            .collect()
+    }
+
+    pub fn take_triggered(&self) -> Option<Hotkey> {
+        match unsafe { pb_hotkey_take_triggered() } {
+            0 => None,
+            1 => Some(Hotkey::Summon),
+            id => Some(Hotkey::Command(id as usize - 2)),
+        }
     }
 }
 
@@ -200,6 +222,7 @@ impl Drop for GlobalHotkey {
     fn drop(&mut self) {
         unsafe {
             pb_hotkey_unregister();
+            pb_hotkey_commands(0);
             pb_hotkey_set_callback(wake_egui, std::ptr::null_mut());
         }
     }
@@ -444,6 +467,24 @@ impl PanelContent {
         Self::fit(items, style, max_width)
     }
 
+    /// A passing message; a finished one starts with a tick that draws itself.
+    pub fn notice(
+        message: String,
+        done: bool,
+        cfg: &PopupConfig,
+        colors: BarColors,
+        max_width: f32,
+        popup_under: bool,
+    ) -> Self {
+        let words = std::iter::once((message, false));
+        let mut content = Self::words(words, cfg, colors, f32::INFINITY, true, popup_under);
+        if done {
+            content.items[0].1 = c"checkmark";
+            content.items[0].2 += 14.0;
+        }
+        Self::fit(content.items, content.style, max_width)
+    }
+
     fn fit(
         mut items: Vec<(CString, &'static std::ffi::CStr, f32, bool)>,
         style: Style,
@@ -573,6 +614,6 @@ fn cstring(text: &str) -> CString {
     CString::new(text.replace(['\0', '\n', '\r'], " ")).unwrap_or_default()
 }
 
-fn rgba(color: Color32) -> u32 {
+pub fn rgba(color: Color32) -> u32 {
     u32::from_be_bytes(color.to_srgba_unmultiplied())
 }

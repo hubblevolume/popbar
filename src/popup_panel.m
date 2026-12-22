@@ -1,113 +1,8 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
+#include "glass.h"
 #include "popup_panel.h"
-
-static NSColor *PBColor(uint32_t rgba) {
-    return [NSColor colorWithSRGBRed:((rgba >> 24) & 255) / 255.0
-                              green:((rgba >> 16) & 255) / 255.0
-                               blue:((rgba >> 8) & 255) / 255.0
-                              alpha:(rgba & 255) / 255.0];
-}
-
-static NSString *PBString(const char *s) {
-    return s ? ([NSString stringWithUTF8String:s] ?: @"") : @"";
-}
-
-static NSBezierPath *PBRoundedRect(NSRect rect, CGFloat radius) {
-    CGFloat r = MAX(0, MIN(radius, MIN(NSWidth(rect), NSHeight(rect)) / 2));
-    return [NSBezierPath bezierPathWithRoundedRect:rect xRadius:r yRadius:r];
-}
-
-static BOOL PBReduceMotion(void) {
-    return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
-}
-
-static NSImage *PBRoundedMaskImage(NSSize size, CGFloat radius) {
-    if (size.width <= 0 || size.height <= 0) return nil;
-    NSImage *mask = [NSImage imageWithSize:size flipped:NO
-        drawingHandler:^BOOL(NSRect bounds) {
-            [NSColor.clearColor setFill];
-            NSRectFill(bounds);
-            [NSColor.blackColor setFill];
-            [PBRoundedRect(bounds, radius) fill];
-            return YES;
-        }];
-    mask.cacheMode = NSImageCacheNever;
-    return mask;
-}
-
-// Configure SF Symbols at their on-screen point size, not at the resolution of
-// an intermediate image. Broad, sparse symbols and dense stacked documents
-// need different optical sizes to look equally weighted in the same slot.
-static NSImage *PBSymbol(NSString *name, CGFloat points) {
-    if (!name.length || !isfinite(points) || points <= 0) return nil;
-    // The small standalone AppKit host has no Rust renderer. Keep the native
-    // symbol path for it and for extension glyphs outside our nine marks.
-    extern uint32_t pb_action_glyph_rgba(const char *, uint8_t *, size_t) __attribute__((weak_import));
-    if (pb_action_glyph_rgba && points >= 4 && points <= 64) {
-        static NSCache<NSString *, NSImage *> *cache;
-        static dispatch_once_t once;
-        dispatch_once(&once, ^{ cache = [[NSCache alloc] init]; cache.countLimit = 96; });
-        NSString *key = [NSString stringWithFormat:@"%@-%g", name, (double)points];
-        NSImage *cached = [cache objectForKey:key];
-        if (cached) return cached;
-        NSInteger side = (NSInteger)ceil(points * 2);
-        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
-            pixelsWide:side pixelsHigh:side bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
-            isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
-            bytesPerRow:side*4 bitsPerPixel:32];
-        if (rep.bitmapData && pb_action_glyph_rgba(name.UTF8String, rep.bitmapData, (size_t)side)) {
-            rep.size = NSMakeSize(points, points);
-            NSImage *mark = [[NSImage alloc] initWithSize:rep.size];
-            [mark addRepresentation:rep]; mark.template = YES;
-            [cache setObject:mark forKey:key];
-            return mark;
-        }
-    }
-    NSImage *image = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
-    if (!image) image = [NSImage imageWithSystemSymbolName:@"ellipsis.circle" accessibilityDescription:nil];
-    CGFloat extent = 0.88;
-    NSFontWeight weight = NSFontWeightMedium;
-    if ([name isEqualToString:@"textformat.abc"]) {
-        extent = 0.97;
-        weight = NSFontWeightSemibold;
-    } else if ([name isEqualToString:@"scissors"] || [name isEqualToString:@"puzzlepiece"]) {
-        extent = 0.93;
-    } else if ([name isEqualToString:@"envelope"]) {
-        extent = 0.91;
-        weight = NSFontWeightRegular;
-    } else if ([name isEqualToString:@"doc.on.clipboard"]) {
-        extent = 0.83;
-        weight = NSFontWeightRegular;
-    } else if ([name isEqualToString:@"doc.on.doc"]) {
-        weight = NSFontWeightRegular;
-    } else if ([name isEqualToString:@"link"]) {
-        weight = NSFontWeightSemibold;
-    }
-    NSImageSymbolConfiguration *style = [NSImageSymbolConfiguration
-        configurationWithPointSize:MAX(1, points * 0.78) weight:weight scale:NSImageSymbolScaleMedium];
-    NSImage *symbol = [image imageWithSymbolConfiguration:style] ?: image;
-    NSSize size = symbol.size;
-    if (size.width <= 0 || size.height <= 0) return nil;
-    NSImage *canvas = [NSImage imageWithSize:NSMakeSize(points, points) flipped:NO
-        drawingHandler:^BOOL(NSRect bounds) {
-            CGFloat scale = extent * MIN(NSWidth(bounds) / size.width, NSHeight(bounds) / size.height);
-            NSSize fit = NSMakeSize(size.width * scale, size.height * scale);
-            NSRect target = NSMakeRect(NSMidX(bounds) - fit.width / 2, NSMidY(bounds) - fit.height / 2,
-                                       fit.width, fit.height);
-            CGContextRef cg = NSGraphicsContext.currentContext.CGContext;
-            CGPoint origin = CGContextConvertPointToDeviceSpace(cg, target.origin);
-            origin.x = round(origin.x);
-            origin.y = round(origin.y);
-            target.origin = CGContextConvertPointToUserSpace(cg, origin);
-            [symbol drawInRect:target];
-            return YES;
-        }];
-    canvas.cacheMode = NSImageCacheNever;
-    canvas.template = YES;
-    return canvas;
-}
 
 uint32_t pb_symbol_rgba_at_size(const char *symbol, uint8_t *rgba, size_t pixels, double points) {
     if (!rgba || pixels < 2 || pixels > 128) return 0;
@@ -171,20 +66,6 @@ uint32_t pb_symbol_rgba(const char *symbol, uint8_t *rgba, size_t pixels) {
 - (void)updateRim;
 - (void)updateHoverForButton:(PBPopupButton *)button hovered:(BOOL)hovered pressed:(BOOL)pressed animated:(BOOL)animated;
 @end
-
-// Keep AppKit's backing-layer anchor and layout untouched. Offset the scale so
-// the layer's center, rather than a possibly off-center anchor, is its pivot.
-static CATransform3D PBCenteredScaleTransform(CALayer *layer, CGFloat lift, CGFloat scale) {
-    CATransform3D pose = CATransform3DMakeScale(scale, scale, 1);
-    if (scale != 1 && layer) {
-        pose.m41 = (scale - 1) * (layer.anchorPoint.x - 0.5) * CGRectGetWidth(layer.bounds);
-        pose.m42 = (scale - 1) * (layer.anchorPoint.y - 0.5) * CGRectGetHeight(layer.bounds);
-    }
-    if (lift != 0 && layer.superlayer) {
-        pose.m42 += layer.superlayer.contentsAreFlipped ? -lift : lift;
-    }
-    return pose;
-}
 
 static NSValue *PBGlyphPose(CALayer *glyph, CGFloat lift, CGFloat scale) {
     return [NSValue valueWithCATransform3D:PBCenteredScaleTransform(glyph, lift, scale)];
@@ -523,6 +404,7 @@ static void PBTransition(CALayer *layer, NSString *property, NSString *key,
 @interface PBPopupPanel : NSPanel
 @property(nonatomic) int32_t click;
 @property(nonatomic) NSUInteger generation;
+@property(nonatomic, copy) NSString *signature; // the commands or words on show
 @property(nonatomic) void (*wake)(void *);
 @property(nonatomic) void *wakeContext;
 - (void)recordClick:(NSButton *)sender;
@@ -603,16 +485,27 @@ static PBPopupView *PBMakeBar(PBPopupPanel *panel, NSSize size, const PBStyle *s
         [bar addSubview:backdrop];
         bar.backdropView = backdrop;
 
-        CALayer *tint = [CALayer layer];
+        // Thinner towards the top, where light would enter the glass.
+        CAGradientLayer *tint = [CAGradientLayer layer];
         tint.frame = bar.bounds;
-        tint.backgroundColor = [rawBg colorWithAlphaComponent:opacity * (darkGlass ? 0.52 : 0.58)].CGColor;
+        CGFloat body = opacity * (darkGlass ? 0.52 : 0.58);
+        tint.colors = @[(id)[rawBg colorWithAlphaComponent:MIN(1, body * 1.10)].CGColor,
+                        (id)[rawBg colorWithAlphaComponent:body * 0.86].CGColor];
+        tint.startPoint = CGPointMake(0.5, 0);
+        tint.endPoint = CGPointMake(0.5, 1);
         [bar.layer addSublayer:tint];
         bar.tintLayer = tint;
         bar.fillColor = NSColor.clearColor;
     }
 
-    CALayer *specular = [CALayer layer];
-    specular.backgroundColor = [NSColor colorWithWhite:1.0 alpha:(style->material_mode == 1 ? 0.22 : 0.42)].CGColor;
+    // The highlight fades out before the corners instead of stopping short of them.
+    CAGradientLayer *specular = [CAGradientLayer layer];
+    NSColor *shine = [NSColor colorWithWhite:1.0 alpha:(style->material_mode == 1 ? 0.34 : 0.60)];
+    id clear = (id)[shine colorWithAlphaComponent:0].CGColor;
+    specular.colors = @[clear, (id)shine.CGColor, (id)shine.CGColor, clear];
+    specular.locations = @[@0, @0.22, @0.6, @1];
+    specular.startPoint = CGPointMake(0, 0.5);
+    specular.endPoint = CGPointMake(1, 0.5);
     specular.zPosition = 1;
     [bar.layer addSublayer:specular];
     bar.specularLayer = specular;
@@ -631,8 +524,18 @@ static PBPopupView *PBMakeBar(PBPopupPanel *panel, NSSize size, const PBStyle *s
     CGFloat fontSize = MAX(1, MIN(requestedSize, size.height * 0.65));
     NSFont *font = [NSFont systemFontOfSize:fontSize weight:NSFontWeightMedium];
     if (style->passive) {
-        NSTextField *notice = PBLabel(PBString(items[0].title), font, 8, MAX(0, size.width - 16), size.height / 2);
+        BOOL done = [PBString(items[0].symbol) isEqualToString:@"checkmark"] && size.width > 60;
+        CGFloat inset = done ? 26 : 8;
+        NSTextField *notice = PBLabel(PBString(items[0].title), font, inset,
+                                      MAX(0, size.width - inset - (done ? 12 : 8)), size.height / 2);
         notice.textColor = foreground;
+        if (done) {
+            CGFloat side = 13;
+            CAShapeLayer *tick = PBCheck(CGRectMake(11, (size.height - side) / 2, side, side), NO, foreground,
+                                         MAX(panel.backingScaleFactor, 1), 0.06);
+            tick.zPosition = 3;
+            [bar.layer addSublayer:tick];
+        }
         [bar addSubview:notice];
         return bar;
     }
@@ -807,6 +710,12 @@ void pb_panel_show(void *handle, double x, double y, const PBStyle *style,
         BOOL moved = hypot(NSMidX(frame) - NSMidX(panel.frame), NSMinY(frame) - NSMinY(panel.frame)) > 24;
         BOOL entering = !panel.visible || panel.alphaValue < 0.99 || moved;
         BOOL passive = style->passive != 0;
+        // Other commands in the same place, such as a second row, flow in one by one.
+        NSMutableString *signature = [NSMutableString string];
+        for (size_t i = 0; i < count; ++i) [signature appendFormat:@"%@\n", PBString(items[i].title)];
+        BOOL swapping = !entering && panel.signature && ![panel.signature isEqualToString:signature];
+        CGFloat oldWidth = NSWidth(panel.frame);
+        panel.signature = signature;
         NSUInteger generation = ++panel.generation;
         PBResetPanelAlpha(panel);
         PBPopupView *bar = PBMakeBar(panel, frame.size, style, items, count);
@@ -853,6 +762,33 @@ void pb_panel_show(void *handle, double x, double y, const PBStyle *style,
             fade.duration = 0.095;
             fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
             [layer addAnimation:fade forKey:@"popbar.panelEnterOpacity"];
+            // The icons rise into place just behind the glass.
+            CFTimeInterval delay = 0.02;
+            for (PBPopupButton *button in bar.actionButtons) {
+                PBArrive(button.glyphView.layer, 0, button.isFlipped ? 5 : -5, delay);
+                delay += 0.014;
+            }
+            [CATransaction commit];
+        } else if (swapping && !PBReduceMotion() && bar.layer) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            CALayer *layer = bar.layer;
+            // The glass leans from its old width into the new one.
+            CGFloat stretch = MAX(0.92, MIN(1.05, oldWidth / MAX(1, NSWidth(frame))));
+            CASpringAnimation *settle = [CASpringAnimation animationWithKeyPath:@"transform"];
+            settle.fromValue = [NSValue valueWithCATransform3D:
+                PBAboutCenter(layer, CATransform3DMakeScale(stretch, 0.97, 1))];
+            settle.toValue = [NSValue valueWithCATransform3D:CATransform3DIdentity];
+            settle.stiffness = 460.0;
+            settle.damping = 28.0;
+            settle.duration = settle.settlingDuration;
+            [layer addAnimation:settle forKey:@"popbar.panelSwap"];
+            CFTimeInterval delay = 0;
+            for (PBPopupButton *button in bar.actionButtons) {
+                PBArrive(button.glyphView.layer, 9, 0, delay);
+                PBArrive(button.labelView.layer, 9, 0, delay);
+                delay += 0.018;
+            }
             [CATransaction commit];
         }
         if (panel.generation == generation) [panel invalidateShadow];

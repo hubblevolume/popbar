@@ -1,13 +1,18 @@
+use crate::ai;
 use crate::anim::{self, SpringConfig};
+use crate::assist::{self, Assist};
 use crate::bar;
 use crate::clipwatch::{self, PointerInfo};
 use crate::extensions::{self, Extension};
 use crate::icons::Glyph;
 use crate::lens::{self, Kind, Sample};
-use crate::mac::{self, GlobalHotkey, Guess, Panel, PanelContent, StatusCommand, StatusItem};
+use crate::mac::{
+    self, GlobalHotkey, Guess, Hotkey, Panel, PanelContent, StatusCommand, StatusItem,
+};
 use crate::model::{self, ActionId, ActionKey, HotkeyPreset, Settings};
 use crate::prefs::{self, Prefs, Section};
 use crate::selectionwatch::{self, Change as SelectionChange, EditAction, Source};
+use crate::textops::{Count, TextOp};
 use crate::theme::{self, fade, Palette};
 use crate::widgets;
 use crate::word;
@@ -47,7 +52,14 @@ fn selection_range(document: &str, word: &str) -> Option<(usize, usize)> {
     Some((start, start + word.chars().count()))
 }
 
+#[derive(Clone, Copy)]
+pub enum AiShot {
+    Presets,
+    Form,
+}
+
 pub struct Screenshot {
+    pub ai: Option<AiShot>,
     pub path: PathBuf,
     pub select_text: bool,
     pub sample: Sample,
@@ -77,6 +89,16 @@ struct DemoSpelling {
 enum FloatChoice {
     Action(ActionKey),
     Suggestion(Guess),
+    TextOp(TextOp),
+    AiCommand(ai::Command),
+}
+
+/// How a changed text reached the person.
+enum Delivery {
+    /// The source app was asked to take it; its reply comes later.
+    Queued,
+    Copied,
+    Failed(String),
 }
 
 /// The window shows one page at a time: the home specimen, or one settings section.
@@ -97,6 +119,23 @@ fn fade_in(since: &mut Option<f64>, now: f64, instant: bool) -> f32 {
     anim::cubic_out((age / SECONDS) as f32)
 }
 
+/// The last text the person copied, and what tells whether it is still there.
+struct RecentCopy {
+    text: String,
+    count: i64,
+    at: Instant,
+}
+
+/// What to do once the selection is confirmed.
+enum AfterCheck {
+    Ask(ai::Command),
+    /// Put this on the clipboard and paste it over `expected`.
+    Paste {
+        expected: String,
+        text: String,
+    },
+}
+
 /// Keep the exact choices used to draw this panel, not live action indices.
 struct FloatBar {
     text: String,
@@ -108,6 +147,8 @@ struct FloatBar {
     expires: Instant,
     choices: Vec<Option<FloatChoice>>,
     pending_edit: bool,
+    /// The replacement on its way, to copy instead if the source app cannot take it.
+    replacement: Option<String>,
     action_status: Option<ActionStatus>,
     pressed: u32,
     key_presses: u32,
@@ -130,6 +171,7 @@ pub struct PopBarApp {
     page: Page,
     /// The settings section to come back to.
     last_section: Section,
+    page_from_right: bool,
     page_since: Option<f64>,
     nav_since: Option<f64>,
     /// A settings control had the keyboard on the previous frame, so Escape is for it.
@@ -156,10 +198,22 @@ pub struct PopBarApp {
     own_clipboard: Option<i64>,
     panel: Option<Panel>,
     float: Option<FloatBar>,
+    assist: Assist,
     selection_watch: Option<selectionwatch::Watcher>,
     selection_authorized: bool,
     hotkey: Option<GlobalHotkey>,
     hotkey_applied: Option<(bool, HotkeyPreset)>,
+    command_keys: usize,
+    /// What is selected in the app in front, while it stays selected.
+    live_selection: Option<(String, Source)>,
+    /// The last text copied by the person, for the keys that send straight away.
+    recent_copy: Option<RecentCopy>,
+    /// What waits until the watcher confirms that the same text is still selected.
+    after_check: Option<(Source, AfterCheck)>,
+    /// The clipboard as it was when a replacement was asked for.
+    clipboard_before_edit: i64,
+    /// The result went onto the clipboard, for an app that can only paste.
+    result_on_clipboard: bool,
     status_item: Option<StatusItem>,
     // Effective AppKit mode, not the saved preference. They can differ if a
     // native entry point could not be created on this launch.
@@ -219,6 +273,11 @@ impl PopBarApp {
         if screenshot.as_ref().is_some_and(|shot| shot.spectrum) {
             prefs.open_spectrum(&settings);
         }
+        match screenshot.as_ref().and_then(|shot| shot.ai) {
+            Some(AiShot::Form) => prefs.ai.open_first(&settings),
+            Some(AiShot::Presets) => prefs.ai.pick(),
+            None => {}
+        }
         if screenshot.is_none() {
             prefs.check_on_launch(&cc.egui_ctx, &settings);
         }
@@ -241,6 +300,7 @@ impl PopBarApp {
             demo_keyboard: false,
             page: section.map_or(Page::Home, Page::Settings),
             last_section: section.unwrap_or(Section::Actions),
+            page_from_right: false,
             page_since: Some(f64::NEG_INFINITY),
             nav_since: Some(f64::NEG_INFINITY),
             editing_setting: false,
@@ -270,10 +330,17 @@ impl PopBarApp {
             own_clipboard: None,
             panel: None,
             float: None,
+            assist: Assist::default(),
             selection_watch: None,
             selection_authorized: false,
             hotkey,
             hotkey_applied: None,
+            command_keys: 0,
+            live_selection: None,
+            recent_copy: None,
+            after_check: None,
+            clipboard_before_edit: 0,
+            result_on_clipboard: false,
             status_item,
             menu_bar_active: menu_window_hidden,
             menu_window_hidden,
@@ -288,6 +355,19 @@ impl PopBarApp {
         let Some(hotkey) = &self.hotkey else {
             return;
         };
+        let commands = self.settings.ai.hotkey_count();
+        if commands != self.command_keys {
+            self.command_keys = commands;
+            let taken = hotkey.set_commands(commands);
+            if !taken.is_empty() {
+                let keys: Vec<_> = taken.iter().map(|n| format!("⌃⌥{n}")).collect();
+                self.toast = Some(Toast {
+                    text: format!("{} 已被其他 App 占用", keys.join("、")),
+                    at: ctx.input(|i| i.time),
+                    ok: false,
+                });
+            }
+        }
         let target = (
             self.settings.global_hotkey_enabled,
             self.settings.global_hotkey_preset,
@@ -324,6 +404,12 @@ impl PopBarApp {
                 self.nav_since = None;
             }
         }
+        // Pages lie side by side in the order of their tabs, home first.
+        let place = |page: Page| match page {
+            Page::Home => 0,
+            Page::Settings(section) => 1 + section as usize,
+        };
+        self.page_from_right = place(page) > place(self.page);
         self.page = page;
         self.page_since = None;
         self.editing_setting = false;
@@ -622,7 +708,8 @@ impl PopBarApp {
                         Err(err) => message = Some((format!("无法打开词典：{err}"), false)),
                     }
                 }
-                ActionId::Spelling => return None, // handled by the two popup presenters
+                // These open a second row in the popup presenters.
+                ActionId::Spelling | ActionId::Text | ActionId::Ai => return None,
                 ActionId::Mail => {
                     let uri = format!("mailto:{}", percent(text.trim()));
                     match open_argv(&[uri.as_str()]) {
@@ -690,6 +777,7 @@ impl PopBarApp {
         let tabs = [
             (Section::Actions, "操作"),
             (Section::Extensions, "扩展"),
+            (Section::Ai, "AI"),
             (Section::Trigger, "触发与权限"),
             (Section::Appearance, "外观"),
             (Section::Software, "软件"),
@@ -868,6 +956,16 @@ impl PopBarApp {
         } else {
             kind.caption(count)
         };
+        // The kind of selection lights its corner of the card.
+        if self.selection.is_some() && !paused {
+            let light = fade(pal.accent, shown * if pal.dark { 0.13 } else { 0.09 });
+            let at = egui::pos2(field.left() + 34.0, field.bottom());
+            let inside = field.shrink(1.0);
+            let corner = f32::from(theme::RADIUS_CARD) - 1.0;
+            let reach = egui::vec2(190.0, 74.0);
+            ui.painter()
+                .add(theme::glow_in(inside, corner, at, reach, light));
+        }
         let badge_width = 46.0;
         let available = (if paused {
             footer.width() - 90.0
@@ -1207,20 +1305,10 @@ impl PopBarApp {
             self.perform_external(ctx, choice, now);
         }
         if let Some((token, message, ok)) = update.reply {
-            if self.float.as_ref().is_some_and(|float| {
-                float.pending_edit && float.source.is_some_and(|source| source.token == token)
-            }) {
-                self.show_float_notice(
-                    ctx,
-                    message.to_owned(),
-                    ok,
-                    now,
-                    Duration::from_millis(2400),
-                );
-                if let Some(float) = &mut self.float {
-                    float.pending_edit = false;
-                }
-            }
+            self.edit_replied(ctx, token, message, ok, now);
+        }
+        if let Some((token, outcome)) = update.checked {
+            self.selection_checked(ctx, token, outcome, now);
         }
         let finished = self
             .float
@@ -1231,6 +1319,26 @@ impl PopBarApp {
             if !message.is_empty() {
                 self.show_float_notice(ctx, message, ok, now, Duration::from_millis(2400));
             }
+        }
+
+        // The keys that run a command send at once, so they must never pick up a selection
+        // that is gone or belongs to another app.
+        match &update.change {
+            Some(SelectionChange::Selected { text, source, .. }) => {
+                self.live_selection = Some((text.clone(), *source));
+            }
+            Some(SelectionChange::Cleared) => self.live_selection = None,
+            None => {}
+        }
+        if secure
+            || !self.settings.external_selection
+            || !self.selection_authorized
+            || self
+                .live_selection
+                .as_ref()
+                .is_some_and(|(_, source)| foreground.is_some_and(|pid| pid != source.pid))
+        {
+            self.live_selection = None;
         }
 
         match update.change {
@@ -1278,16 +1386,26 @@ impl PopBarApp {
                 && mac::clipboard_count() == copy.count
                 && (!secure || vm)
             {
+                self.recent_copy = Some(RecentCopy {
+                    text: copy.text.clone(),
+                    count: copy.count,
+                    at: now,
+                });
                 self.summon_float(ctx, copy.text, copy.anchor, source_pid, None, now);
                 return;
             }
         }
 
-        if self
-            .hotkey
-            .as_ref()
-            .is_some_and(GlobalHotkey::take_triggered)
-        {
+        let hotkey = self.hotkey.as_ref().and_then(GlobalHotkey::take_triggered);
+        if let Some(Hotkey::Command(index)) = hotkey {
+            self.run_command_key(ctx, index, foreground, now);
+            return;
+        }
+        if hotkey == Some(Hotkey::Summon) {
+            if self.assist.is_open() {
+                self.assist.close();
+                return;
+            }
             if self.float.as_ref().is_some_and(|f| !f.choices.is_empty()) {
                 self.float = None;
                 if let Some(panel) = &mut self.panel {
@@ -1353,6 +1471,7 @@ impl PopBarApp {
                     expires: now + Duration::from_millis(1600),
                     choices: Vec::new(),
                     pending_edit: false,
+                    replacement: None,
                     action_status: None,
                     pressed: clipwatch::mouse_presses(),
                     key_presses: clipwatch::key_presses(),
@@ -1445,6 +1564,7 @@ impl PopBarApp {
                 .map(|(key, item)| item.enabled.then_some(FloatChoice::Action(key)))
                 .collect(),
             pending_edit: false,
+            replacement: None,
             action_status: None,
             pressed: clipwatch::mouse_presses(),
             key_presses: clipwatch::key_presses(),
@@ -1499,12 +1619,14 @@ impl PopBarApp {
             colors.fg = Color32::WHITE;
             colors.material_mode = 2;
         }
-        let content = PanelContent::words(
-            std::iter::once((message, false)),
+        // “正在…” is still under way; only what has happened gets the tick.
+        let done = ok && message.starts_with('已');
+        let content = PanelContent::notice(
+            message,
+            done,
             &cfg,
             colors,
             max_width(float.screen),
-            true,
             self.settings.popup_under,
         );
         self.present_float(ctx, &content, cfg.pointer_distance);
@@ -1539,8 +1661,329 @@ impl PopBarApp {
         }
     }
 
+    /// Swap the bar for a second row of worded choices.
+    fn show_float_choices(
+        &mut self,
+        ctx: &Context,
+        words: Vec<(String, bool)>,
+        choices: Vec<Option<FloatChoice>>,
+        now: Instant,
+    ) {
+        let Some(float) = &mut self.float else { return };
+        let cfg = model::PopupConfig::update(self.settings.popup_size);
+        let colors = bar::colors(&self.settings, matches!(ctx.theme(), egui::Theme::Dark));
+        let content = PanelContent::words(
+            words.into_iter(),
+            &cfg,
+            colors,
+            max_width(float.screen),
+            false,
+            self.settings.popup_under,
+        );
+        float.choices = choices;
+        float.expires = now + Duration::from_secs(12);
+        self.present_float(ctx, &content, cfg.pointer_distance);
+    }
+
+    /// Put a changed text where the original was, or on the clipboard if that cannot work and
+    /// `or_copy` allows it. The watcher checks the app, the selection and the text again
+    /// before anything is written.
+    fn deliver(
+        &mut self,
+        source: Option<Source>,
+        expected: &str,
+        text: &str,
+        or_copy: bool,
+    ) -> Delivery {
+        self.clipboard_before_edit = mac::clipboard_count();
+        self.result_on_clipboard = false;
+        let target = source
+            .filter(|source| can_replace(*source))
+            .zip(self.selection_watch.as_ref());
+        if let Some((source, watcher)) = target {
+            let expected = expected.to_owned();
+            if source.replaceable {
+                if watcher.edit(source, expected, EditAction::Replace(text.to_owned())) {
+                    return Delivery::Queued;
+                }
+            } else if watcher.edit(source, String::new(), EditAction::Check) {
+                // Some browsers and editors only take text through their Paste command. The
+                // clipboard stays as it is until the selection is known to be right.
+                let text = text.to_owned();
+                self.after_check = Some((source, AfterCheck::Paste { expected, text }));
+                return Delivery::Queued;
+            }
+        }
+        if !or_copy {
+            return Delivery::Failed("未替换：选区已变化，可点“拷贝”".into());
+        }
+        match set_clipboard(text) {
+            Ok(count) => {
+                self.own_clipboard = Some(count);
+                Delivery::Copied
+            }
+            Err(err) => Delivery::Failed(format!("无法访问剪贴板：{err}")),
+        }
+    }
+
+    /// The watcher has looked at the selection again for something that was waiting for it.
+    fn selection_checked(
+        &mut self,
+        ctx: &Context,
+        token: u64,
+        outcome: Result<(), &'static str>,
+        now: Instant,
+    ) {
+        let waiting = self
+            .after_check
+            .take_if(|(source, _)| source.token == token);
+        match waiting {
+            None => {}
+            Some((_, AfterCheck::Ask(command))) => {
+                let current = self.float.as_ref().is_some_and(|float| {
+                    float.source.is_some_and(|source| source.token == token)
+                        && float.choices.is_empty()
+                });
+                match outcome {
+                    Ok(()) if current => self.ask_ai(ctx, command, false, now),
+                    Err(message) if current => {
+                        let wait = Duration::from_millis(1600);
+                        self.show_float_notice(ctx, message.to_owned(), false, now, wait);
+                    }
+                    _ => {}
+                }
+            }
+            Some((source, AfterCheck::Paste { expected, text })) => {
+                if let Err(message) =
+                    outcome.and_then(|()| self.paste_over(source, expected, &text))
+                {
+                    self.edit_replied(ctx, token, message, false, now);
+                }
+            }
+        }
+    }
+
+    fn paste_over(
+        &mut self,
+        source: Source,
+        expected: String,
+        text: &str,
+    ) -> Result<(), &'static str> {
+        if mac::clipboard_count() != self.clipboard_before_edit {
+            return Err("剪贴板已变化，请重试");
+        }
+        let count = set_clipboard(text).map_err(|_| "无法访问剪贴板")?;
+        self.own_clipboard = Some(count);
+        self.clipboard_before_edit = count;
+        self.result_on_clipboard = true;
+        self.selection_watch
+            .as_ref()
+            .is_some_and(|watcher| watcher.edit(source, expected, EditAction::PasteResult))
+            .then_some(())
+            .ok_or("没有准备好，请重试")
+    }
+
+    fn edit_replied(&mut self, ctx: &Context, token: u64, message: &str, ok: bool, now: Instant) {
+        if self.assist.expects(token) {
+            // The result stays in its window, so nothing needs to go to the clipboard.
+            let (message, report) = if ok {
+                (message.to_owned(), assist::Report::Replaced)
+            } else if self.result_on_clipboard {
+                let message = format!("未替换，结果已拷贝：{message}");
+                (message, assist::Report::Failed)
+            } else {
+                (format!("未替换：{message}"), assist::Report::Failed)
+            };
+            self.assist.report(&message, report, now);
+        } else if self.float.as_ref().is_some_and(|float| {
+            float.pending_edit && float.source.is_some_and(|source| source.token == token)
+        }) {
+            let replacement = self.float.as_mut().and_then(|f| f.replacement.take());
+            let message = self.settle_edit(message, ok, replacement);
+            self.show_float_notice(ctx, message, ok, now, Duration::from_millis(2400));
+            if let Some(float) = &mut self.float {
+                float.pending_edit = false;
+            }
+        }
+    }
+
+    /// The message for a finished replacement. One that failed is copied instead, unless
+    /// the person has copied something else in the meantime.
+    fn settle_edit(&mut self, message: &str, ok: bool, replacement: Option<String>) -> String {
+        match replacement {
+            Some(_) if !ok && mac::clipboard_count() != self.clipboard_before_edit => {
+                format!("未替换，已保留你刚拷贝的内容：{message}")
+            }
+            Some(text) if !ok => match set_clipboard(&text) {
+                Ok(count) => {
+                    self.own_clipboard = Some(count);
+                    format!("未替换，结果已拷贝：{message}")
+                }
+                Err(_) => message.to_owned(),
+            },
+            _ => message.to_owned(),
+        }
+    }
+
+    fn finish_float(&mut self, ctx: &Context, text: String, copied: &str, now: Instant) {
+        let Some(float) = &self.float else { return };
+        let (source, expected) = (float.source, float.text.clone());
+        let (message, ok, wait) = match self.deliver(source, &expected, &text, true) {
+            Delivery::Queued => {
+                if let Some(float) = &mut self.float {
+                    float.pending_edit = true;
+                    float.replacement = Some(text);
+                }
+                ("正在替换…".to_owned(), true, 3000)
+            }
+            Delivery::Copied => (copied.to_owned(), true, 2400),
+            Delivery::Failed(error) => (error, false, 2400),
+        };
+        self.show_float_notice(ctx, message, ok, now, Duration::from_millis(wait));
+    }
+
+    fn ask_ai(&mut self, ctx: &Context, command: ai::Command, unseen: bool, now: Instant) {
+        let Some(provider) = self.settings.ai.active().cloned() else {
+            return;
+        };
+        let Some(float) = &self.float else { return };
+        let (anchor, screen) = (float.anchor, float.screen);
+        let job = assist::Job {
+            provider,
+            command,
+            commands: self.settings.ai.commands.clone(),
+            text: float.text.clone(),
+            source: float.source,
+            unseen,
+        };
+        let cfg = model::PopupConfig::update(self.settings.popup_size);
+        let colors = bar::colors(&self.settings, matches!(ctx.theme(), egui::Theme::Dark));
+        if self
+            .assist
+            .open(ctx, job, colors, anchor, screen, cfg.pointer_distance)
+        {
+            self.close_float();
+        } else {
+            self.show_float_notice(
+                ctx,
+                "无法打开结果窗".into(),
+                false,
+                now,
+                Duration::from_millis(2400),
+            );
+        }
+    }
+
+    /// Run an AI command on what is selected now. Text copied a moment ago works too, but the
+    /// window shows it and asks before sending.
+    fn run_command_key(
+        &mut self,
+        ctx: &Context,
+        index: usize,
+        foreground: Option<u32>,
+        now: Instant,
+    ) {
+        let Some(command) = self.settings.ai.commands.get(index).cloned() else {
+            return;
+        };
+        let Some(pointer) = clipwatch::pointer() else {
+            return;
+        };
+        // A replacement is still being made; its text must not be sent as if it were current.
+        if self.float.as_ref().is_some_and(|float| float.pending_edit) {
+            return;
+        }
+        // Without the Accessibility permission only a copy says what is meant.
+        let copied = self.recent_copy.as_ref().filter(|copy| {
+            copy.at.elapsed() < Duration::from_secs(60) && mac::clipboard_count() == copy.count
+        });
+        let picked = match (&self.live_selection, copied) {
+            (Some((text, source)), _) => Some((text.clone(), Some(*source))),
+            (None, Some(copy)) => Some((copy.text.clone(), None)),
+            (None, None) => None,
+        };
+        if picked
+            .as_ref()
+            .and_then(|(_, source)| *source)
+            .is_some_and(|source| self.assist.expects(source.token))
+        {
+            return;
+        }
+        let anchor = pointer_pos(pointer);
+        let screen = mac::work_area(anchor);
+        let missing = picked.is_none();
+        let (text, source) = picked.unwrap_or_default();
+        self.float = Some(FloatBar {
+            text,
+            pid: foreground.or(source.map(|s| s.pid)).unwrap_or(0),
+            source,
+            anchor,
+            screen,
+            bounds: Rect::NOTHING,
+            expires: now + Duration::from_secs(2),
+            choices: Vec::new(),
+            pending_edit: false,
+            replacement: None,
+            action_status: None,
+            pressed: clipwatch::mouse_presses(),
+            key_presses: clipwatch::key_presses(),
+            outside_since: None,
+            starting_pointer: Some(anchor),
+        });
+        if missing {
+            self.show_float_notice(
+                ctx,
+                "先选中或复制一段文字".into(),
+                false,
+                now,
+                Duration::from_millis(1600),
+            );
+        } else if let Some(source) = source {
+            // What was read last can be a moment old, and this sends without another look.
+            let watcher = self.selection_watch.as_ref();
+            if watcher.is_some_and(|w| w.edit(source, String::new(), EditAction::Check)) {
+                self.after_check = Some((source, AfterCheck::Ask(command)));
+            } else {
+                let wait = Duration::from_millis(1600);
+                self.show_float_notice(ctx, "没有准备好，请再按一次".into(), false, now, wait);
+            }
+        } else {
+            self.ask_ai(ctx, command, true, now);
+        }
+    }
+
+    fn update_assist(&mut self, ctx: &Context, now: Instant) {
+        match self.assist.poll(ctx, now) {
+            Some(assist::Request::Settings(id)) => {
+                self.go(Page::Settings(Section::Ai));
+                self.prefs.ai.open(&self.settings, &id);
+                self.open_window(ctx);
+            }
+            Some(assist::Request::Copy(text)) => {
+                let (message, report) = match set_clipboard(&text) {
+                    Ok(count) => {
+                        self.own_clipboard = Some(count);
+                        ("已拷贝".to_owned(), assist::Report::Copied)
+                    }
+                    Err(err) => (format!("无法访问剪贴板：{err}"), assist::Report::Failed),
+                };
+                self.assist.report(&message, report, now);
+            }
+            Some(assist::Request::Replace {
+                source,
+                expected,
+                text,
+            }) => match self.deliver(Some(source), &expected, &text, false) {
+                Delivery::Queued => {}
+                Delivery::Copied => {}
+                Delivery::Failed(error) => self.assist.report(&error, assist::Report::Failed, now),
+            },
+            None => {}
+        }
+    }
+
     fn perform_external(&mut self, ctx: &Context, choice: FloatChoice, now: Instant) {
-        use ActionId::{Cut, Paste, Spelling};
+        use ActionId::{Ai, Cut, Paste, Spelling, Text};
         match choice {
             FloatChoice::Action(ActionKey::Builtin(Cut)) => {
                 self.start_external_edit(ctx, EditAction::Cut, now)
@@ -1549,26 +1992,57 @@ impl PopBarApp {
                 self.start_external_edit(ctx, EditAction::Paste, now)
             }
             FloatChoice::Suggestion(guess) => {
-                if self
-                    .float
-                    .as_ref()
-                    .and_then(|float| float.source)
-                    .is_some_and(|source| source.replaceable)
-                {
-                    self.start_external_edit(ctx, EditAction::Replace(guess.replacement), now);
-                } else {
-                    let (message, ok) = match set_clipboard(&guess.replacement) {
-                        Ok(count) => {
-                            self.own_clipboard = Some(count);
-                            ("已拷贝拼写建议".into(), true)
-                        }
-                        Err(err) => (format!("无法访问剪贴板：{err}"), false),
-                    };
-                    self.show_float_notice(ctx, message, ok, now, Duration::from_millis(2400));
+                self.finish_float(ctx, guess.replacement, "已拷贝拼写建议", now)
+            }
+            FloatChoice::TextOp(op) => {
+                let Some(float) = &self.float else { return };
+                let result = op.apply(&float.text);
+                self.finish_float(ctx, result, "已处理并拷贝，可直接粘贴", now);
+            }
+            FloatChoice::AiCommand(command) => self.ask_ai(ctx, command, false, now),
+            FloatChoice::Action(ActionKey::Builtin(Text)) => {
+                let Some(float) = &self.float else { return };
+                let mut words = Vec::new();
+                let mut choices = Vec::new();
+                for op in TextOp::ALL {
+                    let useful = op.apply(&float.text) != float.text;
+                    words.push((op.label().to_owned(), useful));
+                    choices.push(useful.then_some(FloatChoice::TextOp(op)));
+                }
+                words.push((Count::of(&float.text).label(), false));
+                choices.push(None);
+                self.show_float_choices(ctx, words, choices, now);
+            }
+            FloatChoice::Action(ActionKey::Builtin(Ai)) => {
+                if !self.settings.ai.active().is_some_and(ai::Provider::ready) {
+                    // Nothing to ask yet: go straight to where an interface is added.
+                    self.close_float();
+                    self.go(Page::Settings(Section::Ai));
+                    self.open_window(ctx);
+                    return;
+                }
+                let commands = self.settings.ai.commands.clone();
+                match commands.as_slice() {
+                    [] => self.show_float_notice(
+                        ctx,
+                        "请先在设置里添加一条 AI 命令".into(),
+                        false,
+                        now,
+                        Duration::from_millis(2400),
+                    ),
+                    [only] => self.ask_ai(ctx, only.clone(), false, now),
+                    _ => {
+                        let words = commands.iter().map(|c| (c.name.clone(), true)).collect();
+                        let choices = commands
+                            .into_iter()
+                            .map(|c| Some(FloatChoice::AiCommand(c)))
+                            .collect();
+                        self.show_float_choices(ctx, words, choices, now);
+                    }
                 }
             }
             FloatChoice::Action(ActionKey::Builtin(Spelling)) => {
-                let Some(float) = &mut self.float else { return };
+                let Some(float) = &self.float else { return };
                 let guesses = mac::spelling_guesses(&float.text);
                 if guesses.is_empty() {
                     self.show_float_notice(
@@ -1580,29 +2054,17 @@ impl PopBarApp {
                     );
                     return;
                 }
-                let replace = float.source.is_some_and(|source| source.replaceable);
-                let cfg = model::PopupConfig::update(self.settings.popup_size);
-                let colors = bar::colors(&self.settings, matches!(ctx.theme(), egui::Theme::Dark));
-                let words = guesses.iter().map(|guess| {
-                    (
-                        format!("{} {}", if replace { "替换为" } else { "拷贝" }, guess.word),
-                        true,
-                    )
-                });
-                let content = PanelContent::words(
-                    words,
-                    &cfg,
-                    colors,
-                    max_width(float.screen),
-                    false,
-                    self.settings.popup_under,
-                );
-                float.choices = guesses
+                let replace = float.source.is_some_and(can_replace);
+                let verb = if replace { "替换为" } else { "拷贝" };
+                let words = guesses
+                    .iter()
+                    .map(|guess| (format!("{verb} {}", guess.word), true))
+                    .collect();
+                let choices = guesses
                     .into_iter()
                     .map(|guess| Some(FloatChoice::Suggestion(guess)))
                     .collect();
-                float.expires = now + Duration::from_secs(12);
-                self.present_float(ctx, &content, cfg.pointer_distance);
+                self.show_float_choices(ctx, words, choices, now);
             }
             FloatChoice::Action(key) => {
                 let Some(float) = &mut self.float else { return };
@@ -1774,6 +2236,9 @@ impl PopBarApp {
 
 impl eframe::App for PopBarApp {
     fn on_exit(&mut self) {
+        if self.prefs.ai.finish_saving(&mut self.settings) {
+            self.settings.save();
+        }
         if !model::flush_settings() {
             eprintln!("popbar: the latest settings could not be written");
         }
@@ -1806,6 +2271,9 @@ impl eframe::App for PopBarApp {
                     }
                 }
                 StatusCommand::Quit => {
+                    if self.prefs.ai.finish_saving(&mut self.settings) {
+                        self.settings.save();
+                    }
                     if model::flush_settings() || self.warned_unsaved {
                         self.quitting = true;
                         ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1854,6 +2322,11 @@ impl eframe::App for PopBarApp {
         }
         let active = mac::foreground_pid().filter(|pid| *pid != std::process::id());
         self.update_external_bar(ctx, active, Instant::now());
+        self.update_assist(ctx, Instant::now());
+        // A key can finish saving after the person has left the settings.
+        if self.prefs.ai.poll(&mut self.settings) {
+            self.settings.save();
+        }
         if self.float.is_some() {
             ctx.request_repaint_after(Duration::from_millis(55));
         }
@@ -1951,7 +2424,8 @@ impl eframe::App for PopBarApp {
                 Page::Settings(section) => {
                     let handled = self.prefs.cancel_reorder()
                         || section == Section::Appearance && self.prefs.cancel_spectrum()
-                        || self.editing_setting;
+                        || self.editing_setting
+                        || section == Section::Ai && self.prefs.ai.cancel();
                     if !handled {
                         self.go(Page::Home);
                     }
@@ -1976,12 +2450,16 @@ impl eframe::App for PopBarApp {
         let previous_mode = self.settings.menu_bar_only;
         ui.painter()
             .rect_filled(ctx.viewport_rect(), 0.0, pal.glass_window);
+        ui.painter().add(theme::ambient(ctx.viewport_rect(), &pal));
         ui.add_space(TITLE_BAR);
         ui.spacing_mut().item_spacing.y = 0.0;
         let content = ui.available_rect_before_wrap();
         let instant = mac::reduce_motion() || self.screenshot.is_some();
         let shown = fade_in(&mut self.page_since, now, instant);
         let nav_shown = fade_in(&mut self.nav_since, now, instant);
+        // A page comes in from the side its tab is on, over a few points only.
+        let side = if self.page_from_right { 14.0 } else { -14.0 };
+        let travel = egui::vec2(side * (1.0 - shown), 0.0);
         if shown.min(nav_shown) < 1.0 {
             ctx.request_repaint();
         }
@@ -1990,7 +2468,8 @@ impl eframe::App for PopBarApp {
                 let page = Rect::from_min_max(
                     content.min + egui::vec2(20.0, 4.0),
                     content.max - egui::vec2(20.0, 16.0),
-                );
+                )
+                .translate(travel);
                 let mut home = ui.new_child(UiBuilder::new().id_salt("home").max_rect(page));
                 home.spacing_mut().item_spacing.y = 0.0;
                 home.multiply_opacity(shown);
@@ -2011,7 +2490,7 @@ impl eframe::App for PopBarApp {
                 let mut nav = ui.new_child(UiBuilder::new().id_salt("strip").max_rect(strip));
                 nav.multiply_opacity(nav_shown);
                 self.draw_nav(&mut nav, &pal, strip, section);
-                let below = Rect::from_min_max(strip.left_bottom(), content.max);
+                let below = Rect::from_min_max(strip.left_bottom(), content.max).translate(travel);
                 let mut body = ui.new_child(
                     UiBuilder::new()
                         .id_salt(("settings", section as u8))
@@ -2125,6 +2604,10 @@ fn float_window_pos(at: Pos2, win: Vec2, screen: Option<Rect>, below: bool, gap:
     Pos2::new(left.clamp(min_x, max_x), y.clamp(top, bottom))
 }
 
+fn can_replace(source: Source) -> bool {
+    source.replaceable || source.editable
+}
+
 fn applies(action: ActionId, text: &str, editable: bool) -> bool {
     let trimmed = text.trim();
     match action {
@@ -2134,6 +2617,7 @@ fn applies(action: ActionId, text: &str, editable: bool) -> bool {
         ActionId::Copy => true,
         ActionId::RevealFile => model::looks_like_path(trimmed),
         ActionId::Lookup => !trimmed.is_empty() && trimmed.chars().count() <= 120,
+        ActionId::Text | ActionId::Ai => !trimmed.is_empty(),
         ActionId::Mail => model::looks_like_email(trimmed),
         ActionId::Spelling => {
             trimmed.chars().count() <= 120
@@ -2243,6 +2727,7 @@ mod tests {
             &cc,
             Settings::default(),
             Some(Screenshot {
+                ai: None,
                 path: Default::default(),
                 select_text: false,
                 sample: super::Sample::Words,
@@ -2351,6 +2836,7 @@ mod tests {
             &cc,
             Settings::fresh(),
             Some(Screenshot {
+                ai: None,
                 path: Default::default(),
                 select_text: false,
                 sample: Sample::Words,
@@ -2416,6 +2902,7 @@ mod tests {
             &cc,
             Settings::fresh(),
             Some(Screenshot {
+                ai: None,
                 path: Default::default(),
                 select_text: false,
                 sample: Sample::Words,
@@ -2494,6 +2981,7 @@ mod tests {
             &cc,
             Settings::fresh(),
             Some(Screenshot {
+                ai: None,
                 path: Default::default(),
                 select_text: false,
                 sample: super::Sample::Words,
@@ -2560,9 +3048,12 @@ mod tests {
                 assert!(find(texts, name).unwrap().1, "{name} is cut off");
             }
         };
-        let commands = ActionId::ALL.map(ActionId::title);
+        let every = ActionId::ALL.map(ActionId::title);
+        // The text tools and AI live on the bar; home keeps its nine.
+        let commands = &every[..9];
+        assert!(find(&home, "文本").is_none() && find(&home, "AI").is_none());
         whole(&home, &["划词试验台"]);
-        whole(&home, &commands);
+        whole(&home, commands);
         // Spelling suggestions take their own row and still leave all nine in view.
         app.spelling = Some(super::DemoSpelling {
             selection: super::Selection {
@@ -2578,7 +3069,7 @@ mod tests {
         paint(&mut app, vec![]);
         let home = paint(&mut app, vec![]);
         whole(&home, &["建议"]);
-        whole(&home, &commands);
+        whole(&home, commands);
         app.spelling = None;
         assert!(find(&home, "触发与权限").is_none(), "home has no settings");
 
@@ -2586,6 +3077,7 @@ mod tests {
         assert_eq!(app.page, Page::Settings(Section::Actions));
         for (tab, section, content) in [
             ("扩展", Section::Extensions, "添加扩展…"),
+            ("AI", Section::Ai, "添加接口"),
             ("触发与权限", Section::Trigger, "跨 App 选中即弹出"),
             ("外观", Section::Appearance, "配色模式"),
             ("软件", Section::Software, "恢复默认设置"),
@@ -2609,7 +3101,10 @@ mod tests {
         window.set(Rect::from_min_size(Pos2::ZERO, super::DEFAULT_SIZE.into()));
         app.go(Page::Settings(Section::Actions));
         paint(&mut app, vec![]);
-        whole(&paint(&mut app, vec![]), &commands);
+        let page = paint(&mut app, vec![]);
+        whole(&page, commands);
+        // The two newest are one short scroll away.
+        assert!(every[9..].iter().all(|name| find(&page, name).is_some()));
         app.go(Page::Settings(Section::Trigger));
         paint(&mut app, vec![]);
         let page = paint(&mut app, vec![]);
@@ -2657,6 +3152,7 @@ mod tests {
             &cc,
             Settings::fresh(),
             Some(Screenshot {
+                ai: None,
                 path: Default::default(),
                 select_text: false,
                 sample: super::Sample::Words,

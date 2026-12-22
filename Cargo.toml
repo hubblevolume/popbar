@@ -1,6 +1,6 @@
 [package]
 name = "popbar"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 description = "A lightweight macOS selection toolbar, built with Rust and egui"
 license = "MIT"

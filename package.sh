@@ -53,7 +53,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>18</string>
+    <string>19</string>
     <key>LSMinimumSystemVersion</key>
     <string>11.0</string>
     <key>LSApplicationCategoryType</key>
@@ -64,6 +64,15 @@ cat > "$APP/Contents/Info.plist" <<PLIST
          translate action asks Word for the complete current selection. -->
     <key>NSAppleEventsUsageDescription</key>
     <string>PopBar 需要读取 Microsoft Word 中当前选中的文字，才能把完整选区交给翻译扩展。</string>
+    <!-- Plain HTTP only reaches this Mac and its own network (Magpie, Ollama,
+         LM Studio); net.rs refuses it for any other address. -->
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>PopBar 只在你把 AI 接口设为局域网里的服务时连接它。</string>
     <!-- Keep the clipboard watcher responsive while the window is minimized:
          App Nap would otherwise coalesce its timer in the background. -->
     <key>NSAppSleepDisabled</key>
