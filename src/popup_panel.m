@@ -242,6 +242,9 @@ static void PBTransition(CALayer *layer, NSString *property, NSString *key,
 }
 
 - (void)mouseDown:(NSEvent *)event {
+    // A second row opens under the pointer, where the second half of a double click would
+    // choose a command nobody has read yet.
+    if (event.clickCount > 1) return;
     if (!self.enabled) { [super mouseDown:event]; return; }
     _trackingMouse = YES;
     _hovered = [self containsWindowPoint:event.locationInWindow];
@@ -707,13 +710,18 @@ void pb_panel_show(void *handle, double x, double y, const PBStyle *style,
             return;
         }
         // A visible bar that is only refreshed stays put; one summoned somewhere else enters.
-        BOOL moved = hypot(NSMidX(frame) - NSMidX(panel.frame), NSMinY(frame) - NSMinY(panel.frame)) > 24;
-        BOOL entering = !panel.visible || panel.alphaValue < 0.99 || moved;
-        BOOL passive = style->passive != 0;
-        // Other commands in the same place, such as a second row, flow in one by one.
+        // Other commands in the same place, such as a second row, flow in one by one. That row
+        // is narrower and sits under the pointer, somewhere along the old one.
         NSMutableString *signature = [NSMutableString string];
         for (size_t i = 0; i < count; ++i) [signature appendFormat:@"%@\n", PBString(items[i].title)];
-        BOOL swapping = !entering && panel.signature && ![panel.signature isEqualToString:signature];
+        BOOL changed = panel.signature && ![panel.signature isEqualToString:signature];
+        BOOL within = changed && fabs(NSMinY(frame) - NSMinY(panel.frame)) <= 24 &&
+            NSMidX(frame) >= NSMinX(panel.frame) && NSMidX(frame) <= NSMaxX(panel.frame);
+        BOOL moved = !within &&
+            hypot(NSMidX(frame) - NSMidX(panel.frame), NSMinY(frame) - NSMinY(panel.frame)) > 24;
+        BOOL entering = !panel.visible || panel.alphaValue < 0.99 || moved;
+        BOOL passive = style->passive != 0;
+        BOOL swapping = !entering && changed;
         CGFloat oldWidth = NSWidth(panel.frame);
         panel.signature = signature;
         NSUInteger generation = ++panel.generation;

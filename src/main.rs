@@ -3,6 +3,7 @@ mod anim;
 mod app;
 mod assist;
 mod bar;
+mod borrow;
 mod clipwatch;
 mod extensions;
 mod icons;

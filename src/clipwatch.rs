@@ -2,7 +2,7 @@
 //! Copying text in another app can show the bar even if automatic selection
 //! is off or the user hasn't granted Accessibility access.
 
-use crate::{mac, selectionwatch};
+use crate::{borrow, mac, selectionwatch};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -72,12 +72,26 @@ pub fn is_selecting() -> bool {
     }
 }
 
+pub fn left_down() -> bool {
+    unsafe { CGEventSourceButtonState(COMBINED_SESSION, 0) }
+}
+
 pub fn left_releases() -> u32 {
     unsafe { CGEventSourceCounterForEventType(COMBINED_SESSION, LEFT_UP) }
 }
 
 pub fn left_release_age() -> f64 {
     unsafe { CGEventSourceSecondsSinceLastEventType(COMBINED_SESSION, LEFT_UP) }
+}
+
+/// Seconds since a key or button last moved on the hardware itself.
+pub fn hardware_input_age() -> f64 {
+    const HARDWARE: i32 = 1;
+    [LEFT_DOWN, LEFT_UP, RIGHT_DOWN, KEY_DOWN]
+        .into_iter()
+        .map(|kind| unsafe { CGEventSourceSecondsSinceLastEventType(HARDWARE, kind) })
+        .filter(|age| age.is_finite() && *age >= 0.0)
+        .fold(f64::INFINITY, f64::min)
 }
 
 pub fn mouse_presses() -> u32 {
@@ -198,10 +212,15 @@ fn watch(
         Err(RecvTimeoutError::Timeout)
     ) {
         let count = mac::clipboard_count();
-        if count == last {
+        // While PopBar borrows the clipboard to read a selection, wait: the person may have
+        // copied something in the meantime.
+        if count == last || borrow::active() {
             continue;
         }
         last = count;
+        if borrow::put_back(count) {
+            continue;
+        }
         // VM and remote-desktop windows need the manual copy trigger: their
         // guest text is not in the host Accessibility tree, and their
         // clipboard bridges may mark synced text transient or enable Secure

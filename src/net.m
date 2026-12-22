@@ -5,13 +5,13 @@ enum { PBNetStatus = 0, PBNetData = 1, PBNetDone = 2, PBNetFailed = 3 };
 typedef void (*PBNetEvent)(void *context, int32_t kind, int32_t code, const uint8_t *bytes, size_t length);
 typedef void (*PBNetRelease)(void *context);
 
-@interface PBRequest : NSObject <NSURLSessionDataDelegate>
+@interface PBNetRequest : NSObject <NSURLSessionDataDelegate>
 @property(nonatomic) void *context;
 @property(nonatomic) PBNetEvent event;
 @property(nonatomic) PBNetRelease release_context;
 @end
 
-@implementation PBRequest
+@implementation PBNetRequest
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task
     didReceiveResponse:(NSURLResponse *)response
      completionHandler:(void (^)(NSURLSessionResponseDisposition))completion {
@@ -86,7 +86,7 @@ void *pb_net_start(const char *method, const char *url, const char *const *heade
         }
         if (length) request.HTTPBody = [NSData dataWithBytes:body length:length];
 
-        PBRequest *delegate = [PBRequest new];
+        PBNetRequest *delegate = [PBNetRequest new];
         delegate.event = event;
         delegate.release_context = release_context;
         delegate.context = context;

@@ -2,6 +2,7 @@ use crate::ai;
 use crate::anim::{self, SpringConfig};
 use crate::assist::{self, Assist};
 use crate::bar;
+use crate::borrow;
 use crate::clipwatch::{self, PointerInfo};
 use crate::extensions::{self, Extension};
 use crate::icons::Glyph;
@@ -154,6 +155,29 @@ struct FloatBar {
     key_presses: u32,
     outside_since: Option<Instant>,
     starting_pointer: Option<Pos2>,
+    shown: Instant,
+}
+
+impl FloatBar {
+    /// A bar that a copy brought up can appear while the keys of that copy are still down or
+    /// pressed again, above all when the text comes from a remote desktop. That is no typing.
+    /// The first moment covers a key that came down just before the bar did.
+    fn still_copying(&self, copy_keys_down: bool, now: Instant) -> bool {
+        self.source.is_none()
+            && self.first_row()
+            && (copy_keys_down || now < self.shown + Duration::from_millis(250))
+    }
+
+    /// How long the pointer may stay away from the bar.
+    fn patience(&self) -> Duration {
+        Duration::from_millis(if self.first_row() { 500 } else { 1400 })
+    }
+
+    fn first_row(&self) -> bool {
+        let action =
+            |choice: &Option<FloatChoice>| matches!(choice, None | Some(FloatChoice::Action(_)));
+        self.choices.iter().all(action)
+    }
 }
 
 pub struct PopBarApp {
@@ -1477,6 +1501,7 @@ impl PopBarApp {
                     key_presses: clipwatch::key_presses(),
                     outside_since: None,
                     starting_pointer: Some(anchor_pos),
+                    shown: now,
                 });
                 return;
             }
@@ -1486,8 +1511,13 @@ impl PopBarApp {
             if float.choices.is_empty() {
                 return false;
             }
-            if clipwatch::key_presses() != float.key_presses {
-                return true;
+            let keys = clipwatch::key_presses();
+            if keys != float.key_presses {
+                if !float.still_copying(borrow::copy_keys_down(), now) {
+                    return true;
+                }
+                float.key_presses = keys;
+                float.expires = float.expires.max(now + Duration::from_secs(6));
             }
             let Some(pointer) = clipwatch::pointer().map(pointer_pos) else {
                 return false;
@@ -1508,8 +1538,7 @@ impl PopBarApp {
                 float.outside_since = None;
                 false
             } else {
-                now.duration_since(*float.outside_since.get_or_insert(now))
-                    >= Duration::from_millis(500)
+                now.duration_since(*float.outside_since.get_or_insert(now)) >= float.patience()
             }
         });
         if dismiss {
@@ -1570,6 +1599,7 @@ impl PopBarApp {
             key_presses: clipwatch::key_presses(),
             outside_since: None,
             starting_pointer: clipwatch::pointer().map(pointer_pos),
+            shown: now,
         });
         self.present_float(ctx, &content, cfg.pointer_distance);
     }
@@ -1682,6 +1712,11 @@ impl PopBarApp {
         );
         float.choices = choices;
         float.expires = now + Duration::from_secs(12);
+        // The second row is often narrower. Bring it to the pointer, and forget the click
+        // that opened it: judged against the new row, it would look like a click elsewhere.
+        if let Some(pointer) = clipwatch::pointer().map(pointer_pos) {
+            follow_click(float, pointer, clipwatch::mouse_presses());
+        }
         self.present_float(ctx, &content, cfg.pointer_distance);
     }
 
@@ -1929,6 +1964,7 @@ impl PopBarApp {
             key_presses: clipwatch::key_presses(),
             outside_since: None,
             starting_pointer: Some(anchor),
+            shown: now,
         });
         if missing {
             self.show_float_notice(
@@ -2310,7 +2346,8 @@ impl eframe::App for PopBarApp {
         }
         if self.settings.external_selection {
             self.selection_watch
-                .get_or_insert_with(|| selectionwatch::Watcher::spawn(ctx.clone()));
+                .get_or_insert_with(|| selectionwatch::Watcher::spawn(ctx.clone()))
+                .allow_borrowing(self.settings.borrow_clipboard, self.settings.cage_selection);
         } else {
             self.selection_watch = None;
         }
@@ -2327,8 +2364,10 @@ impl eframe::App for PopBarApp {
         if self.prefs.ai.poll(&mut self.settings) {
             self.settings.save();
         }
-        if self.float.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(55));
+        if let Some(float) = &self.float {
+            // Often enough to tell a second Command-C from typing.
+            let step = if float.source.is_none() { 30 } else { 55 };
+            ctx.request_repaint_after(Duration::from_millis(step));
         }
     }
 
@@ -2582,6 +2621,15 @@ fn max_width(screen: Option<Rect>) -> f32 {
     screen.map_or(960.0, |screen| (screen.width() - 12.0).max(20.0))
 }
 
+fn follow_click(float: &mut FloatBar, pointer: Pos2, presses: u32) {
+    if float.bounds.expand(4.0).contains(pointer) {
+        float.anchor.x = pointer.x;
+    }
+    float.starting_pointer = Some(pointer);
+    float.pressed = presses;
+    float.outside_since = None;
+}
+
 fn float_window_pos(at: Pos2, win: Vec2, screen: Option<Rect>, below: bool, gap: f32) -> Pos2 {
     let left = at.x - win.x / 2.0;
     let above = at.y - gap - win.y;
@@ -2714,6 +2762,60 @@ fn open_argv(args: &[&str]) -> Result<(), String> {
 mod tests {
     use super::{applies, float_window_pos, ActionId};
     use egui::{pos2, vec2, Pos2, Rect};
+
+    fn wide_bar(now: std::time::Instant, source: Option<super::Source>) -> super::FloatBar {
+        super::FloatBar {
+            text: "text".into(),
+            pid: 1,
+            source,
+            anchor: pos2(500.0, 400.0),
+            screen: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))),
+            bounds: Rect::from_min_size(pos2(300.0, 350.0), vec2(400.0, 36.0)),
+            expires: now,
+            choices: vec![None],
+            pending_edit: false,
+            replacement: None,
+            action_status: None,
+            pressed: 3,
+            key_presses: 0,
+            outside_since: Some(now),
+            starting_pointer: None,
+            shown: now,
+        }
+    }
+
+    #[test]
+    fn a_second_row_opens_under_the_pointer_and_outlives_the_click_that_opened_it() {
+        let now = std::time::Instant::now();
+        // The AI button is the last one of a wide row; four short words are much narrower.
+        let click = pos2(690.0, 368.0);
+        let mut float = wide_bar(now, None);
+        let size = vec2(180.0, 36.0);
+        let place = |float: &super::FloatBar| {
+            let pos = float_window_pos(float.anchor, size, float.screen, false, 14.0);
+            Rect::from_min_size(pos, size)
+        };
+        assert!(!place(&float).x_range().contains(click.x));
+        super::follow_click(&mut float, click, 4);
+        let row = place(&float);
+        assert!(row.contains(click), "{row:?}");
+        assert_eq!((float.pressed, float.outside_since), (4, None));
+        // Opened with a key, the row stays where the text is.
+        let mut float = wide_bar(now, None);
+        super::follow_click(&mut float, pos2(20.0, 20.0), 4);
+        assert_eq!(float.anchor.x, 500.0);
+    }
+
+    #[test]
+    fn the_keys_of_the_copy_itself_do_not_close_the_bar() {
+        use std::time::Duration;
+        let now = std::time::Instant::now();
+        let float = wide_bar(now, None);
+        let later = now + Duration::from_secs(2);
+        assert!(float.still_copying(false, now + Duration::from_millis(100)));
+        assert!(float.still_copying(true, later));
+        assert!(!float.still_copying(false, later));
+    }
 
     #[test]
     fn demo_selection_survives_tab_and_escape_dismisses_actions() {

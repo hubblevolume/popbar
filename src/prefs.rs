@@ -868,6 +868,28 @@ fn trigger(
             true,
             pal,
         );
+        if settings.external_selection {
+            rule(ui, pal);
+            changed |= toggle(
+                ui,
+                "兼容取词",
+                "微信等 App 读不到选区时，借用拷贝取词并还原剪贴板",
+                &mut settings.borrow_clipboard,
+                true,
+                pal,
+            );
+            if settings.borrow_clipboard {
+                rule(ui, pal);
+                changed |= toggle(
+                    ui,
+                    "在 Cage 里也取词",
+                    "松开鼠标后代按一次 ⌘C；在 Cage 的终端里会中断正在运行的命令",
+                    &mut settings.cage_selection,
+                    true,
+                    pal,
+                );
+            }
+        }
         rule(ui, pal);
         changed |= toggle(
             ui,
@@ -1437,6 +1459,7 @@ mod tests {
         // The page is 280 pt wide at 150% zoom in the smallest window.
         for width in [280.0, 360.0, 440.0, 520.0] {
             let mut settings = Settings::fresh();
+            settings.external_selection = true;
             let mut output = Default::default();
             for _ in 0..2 {
                 output = ctx.run_ui(Default::default(), |ui| {

@@ -393,6 +393,11 @@ int main(int argc, char **argv) {
         assert(pb_panel_take_click(panel) == -1);
         ClickLocally(app, on, NSMakePoint(NSMidX(on.frame), NSMidY(on.frame)));
         assert(pb_panel_take_click(panel) == 0 && pb_panel_take_click(panel) == -1);
+        // The second half of a double click chooses nothing.
+        [on mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(NSMidX(on.frame), NSMidY(on.frame))
+            modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber
+            context:nil eventNumber:2 clickCount:2 pressure:1]];
+        assert(pb_panel_take_click(panel) == -1);
         AssertPressAndRelease(on, reduceMotion);
 
         PBStyle passive = style;

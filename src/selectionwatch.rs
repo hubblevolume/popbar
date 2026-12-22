@@ -1,6 +1,7 @@
 //! Opt-in foreground selection through macOS Accessibility. The worker holds
 //! AX objects locally. Only a click on a current, validated selection can edit it.
 
+use crate::borrow::{self, Gesture, Release, Rules};
 use crate::clipwatch::{self, PointerInfo};
 use crate::mac;
 use core_foundation::array::{CFArray, CFArrayRef};
@@ -10,6 +11,7 @@ use core_foundation::number::CFNumber;
 use core_foundation::string::{kCFStringEncodingUTF8, CFString, CFStringGetBytes, CFStringRef};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -151,6 +153,20 @@ pub struct Watcher {
     // Drop disconnects the command channel; at most one edit can be queued.
     requests: SyncSender<Request>,
     state: Arc<Mutex<Update>>,
+    may_borrow: Arc<Permission>,
+}
+
+/// Which apps may be asked to copy a selection they do not report.
+#[derive(Default)]
+struct Permission {
+    apps: AtomicBool,
+    remote: AtomicBool,
+}
+
+impl Permission {
+    fn covers(&self, rules: Rules) -> bool {
+        self.apps.load(Ordering::Relaxed) && (!rules.remote || self.remote.load(Ordering::Relaxed))
+    }
 }
 
 impl Watcher {
@@ -158,8 +174,20 @@ impl Watcher {
         let (requests, rx) = sync_channel(1);
         let state = Arc::new(Mutex::new(Update::default()));
         let worker_state = Arc::clone(&state);
-        std::thread::spawn(move || watch(ctx, &worker_state, rx));
-        Self { requests, state }
+        let may_borrow = Arc::new(Permission::default());
+        let borrowing = Arc::clone(&may_borrow);
+        std::thread::spawn(move || watch(ctx, &worker_state, rx, &borrowing));
+        Self {
+            requests,
+            state,
+            may_borrow,
+        }
+    }
+
+    /// Whether apps that do not report a selection may be asked to copy it, and Cage too.
+    pub fn allow_borrowing(&self, apps: bool, remote: bool) {
+        self.may_borrow.apps.store(apps, Ordering::Relaxed);
+        self.may_borrow.remote.store(remote, Ordering::Relaxed);
     }
 
     pub fn poll(&self) -> Update {
@@ -197,7 +225,17 @@ pub fn secure_input() -> bool {
     unsafe { IsSecureEventInputEnabled() != 0 }
 }
 
-fn watch(ctx: egui::Context, state: &Mutex<Update>, requests: Receiver<Request>) {
+fn watch(
+    ctx: egui::Context,
+    state: &Mutex<Update>,
+    requests: Receiver<Request>,
+    may_borrow: &Permission,
+) {
+    let mut gesture = Gesture::default();
+    let mut rules = Rules::default();
+    let mut borrow_at: Option<Instant> = None;
+    // Text an app had to copy for us. It counts as selected until the next click.
+    let mut borrowed: Option<Sample> = None;
     let mut app = None;
     let mut system = None;
     let mut pid = None;
@@ -220,6 +258,10 @@ fn watch(ctx: egui::Context, state: &Mutex<Update>, requests: Receiver<Request>)
             app = None;
             source = None;
             hit_point = None;
+            gesture = Gesture::default();
+            borrow_at = None;
+            borrowed = None;
+            rules = next_pid.map(borrow::rules).unwrap_or_default();
         }
         if !allowed {
             system = None;
@@ -227,8 +269,33 @@ fn watch(ctx: egui::Context, state: &Mutex<Update>, requests: Receiver<Request>)
         pid = next_pid;
         let now_releases = clipwatch::left_releases();
         if interactive && releases != now_releases {
-            hit_point = clipwatch::pointer();
-            tracker.interrupt();
+            let pointer = clipwatch::pointer();
+            let window = pointer.and_then(|p| borrow::window_at(p.x, p.y));
+            // A click on PopBar's own bar says nothing about the app underneath. Looking
+            // there for the selection would lose it and close the bar.
+            if window.is_some_and(|window| window.own()) {
+                gesture = Gesture::default();
+            } else {
+                hit_point = pointer;
+                tracker.interrupt();
+                if borrowed.take().is_some() && tracker.clear() {
+                    source = None;
+                    change = Some(Change::Cleared);
+                }
+                borrow_at = pointer.zip(next_pid).and_then(|(p, pid)| {
+                    let release = Release {
+                        at: (p.x, p.y),
+                        window,
+                        over_text: borrow::text_pointer(),
+                    };
+                    gesture.released(release, pid, rules, Instant::now())
+                });
+            }
+        } else if interactive && clipwatch::left_down() {
+            if let Some(p) = clipwatch::pointer() {
+                let at = (p.x, p.y);
+                gesture.pressed(at, || borrow::window_at(p.x, p.y), borrow::text_pointer());
+            }
         }
         releases = now_releases;
         if interactive && !clipwatch::is_selecting() && clipwatch::left_release_age() >= 0.075 {
@@ -239,9 +306,43 @@ fn watch(ctx: egui::Context, state: &Mutex<Update>, requests: Receiver<Request>)
             if app.is_none() {
                 app = Element::application(foreground);
             }
-            let sample = app
-                .as_ref()
-                .and_then(|app| selected_text(app, system.as_ref(), foreground, hit_point));
+            let reading = app.as_ref().map_or(Reading::Nothing, |app| {
+                selected_text(app, system.as_ref(), foreground, hit_point)
+            });
+            // What Cage's own page says is not about the desktop it shows.
+            let reading = match reading {
+                Reading::Nothing if rules.remote => Reading::Unknown,
+                other => other,
+            };
+            let sample = match reading {
+                Reading::Selected(sample) => {
+                    borrow_at = None;
+                    borrowed = None;
+                    Some(sample)
+                }
+                Reading::Refused | Reading::Nothing => {
+                    borrow_at = None;
+                    borrowed = None;
+                    None
+                }
+                Reading::Unknown => {
+                    if borrow_at.is_some_and(|at| Instant::now() >= at) {
+                        borrow_at = None;
+                        if may_borrow.covers(rules) {
+                            borrowed =
+                                app.as_ref().zip(system.as_ref()).and_then(|(app, system)| {
+                                    borrow_selection(app, system, foreground, rules, hit_point)
+                                });
+                            // It has just been read, so one more look is enough.
+                            if let Some(sample) = &borrowed {
+                                tracker.interrupt();
+                                tracker.observe(Some(sample.key()));
+                            }
+                        }
+                    }
+                    borrowed.clone()
+                }
+            };
             if secure_input() || mac::foreground_pid() != Some(foreground) {
                 if tracker.clear() {
                     change = Some(Change::Cleared);
@@ -308,7 +409,7 @@ fn watch(ctx: egui::Context, state: &Mutex<Update>, requests: Receiver<Request>)
                 IDLE_DEEP_INTERVAL
             }
         };
-        match requests.recv_timeout(interval) {
+        match wait_for_request(&requests, interval, releases) {
             Ok(request) => {
                 let outcome = match (&app, &system, &tracker.last) {
                     (Some(app), Some(system), Some(last))
@@ -316,8 +417,23 @@ fn watch(ctx: egui::Context, state: &Mutex<Update>, requests: Receiver<Request>)
                             && matches!(request.action, EditAction::Check) =>
                     {
                         let pid = request.source.pid;
-                        let same = selected_text(app, Some(system), pid, hit_point)
-                            .is_some_and(|sample| sample.key() == *last);
+                        let same = match selected_text(app, Some(system), pid, hit_point) {
+                            Reading::Selected(sample) if sample.key() == *last => true,
+                            Reading::Selected(_) | Reading::Refused => false,
+                            _ if borrowed.is_some() => {
+                                // The keys that started the command may still be down.
+                                let started = Instant::now();
+                                while borrow::modifiers_down()
+                                    && started.elapsed() < Duration::from_millis(900)
+                                {
+                                    std::thread::sleep(Duration::from_millis(10));
+                                }
+                                may_borrow.covers(rules)
+                                    && borrow_selection(app, system, pid, rules, hit_point)
+                                        .is_some_and(|sample| sample.key() == *last)
+                            }
+                            _ => false,
+                        };
                         if same && still_active(system, &request) {
                             Ok(())
                         } else {
@@ -345,6 +461,28 @@ fn watch(ctx: egui::Context, state: &Mutex<Update>, requests: Receiver<Request>)
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+/// Sleep between looks, but wake for the mouse: a gesture must be seen from its start.
+fn wait_for_request(
+    requests: &Receiver<Request>,
+    interval: Duration,
+    releases: u32,
+) -> Result<Request, RecvTimeoutError> {
+    let until = Instant::now() + interval;
+    let dragging = clipwatch::left_down();
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        let slice = left.min(Duration::from_millis(if dragging { 45 } else { 100 }));
+        match requests.recv_timeout(slice) {
+            Err(RecvTimeoutError::Timeout)
+                if left > slice
+                    && !dragging
+                    && !clipwatch::left_down()
+                    && clipwatch::left_releases() == releases => {}
+            other => return other,
         }
     }
 }
@@ -394,6 +532,27 @@ impl<K: PartialEq> Settled<K> {
 struct Element(CFType);
 
 impl Element {
+    fn is_secure(&self) -> bool {
+        self.attrs(["AXRole", "AXSubrole"])
+            .into_iter()
+            .flatten()
+            .filter_map(CFType::downcast_into::<CFString>)
+            .any(|value| value == "AXSecureTextField")
+    }
+
+    /// A password field, or something inside one.
+    fn within_secure(self) -> bool {
+        let mut next = Some(self);
+        for _ in 0..6 {
+            let Some(element) = next else { break };
+            if element.is_secure() {
+                return true;
+            }
+            next = element.element("AXParent");
+        }
+        false
+    }
+
     fn from_value(value: CFType) -> Option<Self> {
         (value.type_of() == unsafe { AXUIElementGetTypeID() }).then_some(Self(value))
     }
@@ -529,33 +688,129 @@ fn focused_el(app: &Element, system: Option<&Element>, pid: u32) -> Option<Eleme
         .filter(|element| element.pid() == Some(pid))
 }
 
+enum Reading {
+    Selected(Sample),
+    /// A password field, or something that does not say what it is.
+    Refused,
+    /// The app says that nothing is selected.
+    Nothing,
+    /// The app does not say.
+    Unknown,
+}
+
+/// Ask an app that does not report its selection to copy it. See borrow.rs.
+fn borrow_selection(
+    app: &Element,
+    system: &Element,
+    pid: u32,
+    rules: Rules,
+    hit: Option<PointerInfo>,
+) -> Option<Sample> {
+    if !rules.allowed
+        || secure_input()
+        || (mac::vm_host_active() && !rules.remote)
+        || clipwatch::is_selecting()
+        || borrow::modifiers_down()
+        || mac::foreground_pid() != Some(pid)
+    {
+        return None;
+    }
+    if hit
+        .and_then(|hit| app.hit_test(hit))
+        .is_some_and(Element::within_secure)
+    {
+        return None;
+    }
+    // Asks the system itself; the process id kept for quick checks can lag behind.
+    let in_front = || {
+        !secure_input()
+            && !clipwatch::is_selecting()
+            && system
+                .element("AXFocusedApplication")
+                .and_then(|app| app.pid())
+                == Some(pid)
+    };
+    let deadline = Instant::now() + Duration::from_millis(600);
+    // Cage's menu acts on its own page; only the key reaches the desktop inside.
+    let item = if rules.remote {
+        None
+    } else {
+        find_edit_item(app, pid, 1, deadline)
+    };
+    let press = |item: &Element| {
+        let press = CFString::new("AXPress");
+        unsafe { AXUIElementPerformAction(item.raw(), press.as_concrete_TypeRef()) == 0 }
+    };
+    let text = match &item {
+        Some((item, true)) => borrow::selection(
+            borrow::Command::Menu(&|| press(item)),
+            pid,
+            rules,
+            &in_front,
+        ),
+        // The menu knows better, except in apps that never update it.
+        Some((_, false)) if !rules.eager => None,
+        _ => borrow::selection(borrow::Command::Key, pid, rules, &in_front),
+    }?;
+    let length = text.encode_utf16().count() as isize;
+    if length > MAX_UTF16 || text.trim().is_empty() || mac::foreground_pid() != Some(pid) {
+        return None;
+    }
+    Some(Sample {
+        element: app.clone(),
+        range: None,
+        bounds_parameter: None,
+        text,
+        focused: false,
+    })
+}
+
 fn selected_text(
     app: &Element,
     system: Option<&Element>,
     pid: u32,
     hit: Option<PointerInfo>,
-) -> Option<Sample> {
+) -> Reading {
     if let Some(focused) = focused_el(app, system, pid) {
         // Secure or unknown focused roles fail closed.
-        let role = safe_role(&focused)?;
+        let Some(role) = safe_role(&focused) else {
+            return Reading::Refused;
+        };
         if let Some(sample) = read_selection(&focused, &role, true) {
-            return Some(sample);
+            return Reading::Selected(sample);
         }
         if is_text_editor(&role) || role == "AXWebArea" {
             // An active editor with no selection must not resurrect an
             // unrelated selection in the surrounding page.
-            return None;
+            let reports = focused
+                .attr("AXSelectedTextRange")
+                .is_some_and(|range| read_range(&range).is_some());
+            // A chat keeps the focus in its input box while its messages are selected.
+            let elsewhere = hit.is_some_and(|hit| {
+                focused
+                    .attr("AXFrame")
+                    .and_then(read_bounds)
+                    .is_some_and(|frame| !frame.contains(&hit))
+            });
+            return if is_text_editor(&role) && reports && !elsewhere {
+                Reading::Nothing
+            } else {
+                Reading::Unknown
+            };
         }
         if let Some(sample) = focused
             .element("AXParent")
             .and_then(|p| probe_ancestors(p, pid))
         {
-            return Some(sample);
+            return Reading::Selected(sample);
         }
     }
     // Some apps focus the window, not the selected element. Only inspect
     // beneath the last mouse-up, in the same active app; never crawl the tree.
-    probe_ancestors(app.hit_test(hit?)?, pid)
+    let Some(under) = hit.and_then(|hit| app.hit_test(hit)) else {
+        return Reading::Unknown;
+    };
+    probe_ancestors(under, pid).map_or(Reading::Unknown, Reading::Selected)
 }
 
 fn safe_role(element: &Element) -> Option<CFString> {
@@ -602,6 +857,7 @@ struct SelectionKey {
     text_hash: u64,
 }
 
+#[derive(Clone)]
 struct Sample {
     element: Element,
     range: Option<CFRange>,
@@ -753,6 +1009,13 @@ struct Bounds {
     height: f64,
 }
 
+impl Bounds {
+    fn contains(&self, point: &PointerInfo) -> bool {
+        (self.x..=self.x + self.width).contains(&point.x)
+            && (self.y..=self.y + self.height).contains(&point.y)
+    }
+}
+
 fn read_bounds(value: CFType) -> Option<Bounds> {
     let bounds = ax_value(&value, AX_VALUE_RECT, Bounds::default())?;
     ([bounds.x, bounds.y, bounds.width, bounds.height]
@@ -862,6 +1125,18 @@ fn menu_key(value: &CFString, modifiers: i32) -> Option<usize> {
 }
 
 fn edit_menu_item(app: &Element, pid: u32, desired: usize, deadline: Instant) -> Option<Element> {
+    find_edit_item(app, pid, desired, deadline)
+        .filter(|(_, enabled)| *enabled)
+        .map(|(item, _)| item)
+}
+
+/// A Cut, Copy or Paste menu item and whether it is enabled.
+fn find_edit_item(
+    app: &Element,
+    pid: u32,
+    desired: usize,
+    deadline: Instant,
+) -> Option<(Element, bool)> {
     let bar = app.element("AXMenuBar")?;
     let mut menus = bar.children(16);
     // Try the normal Edit position before searching the other menus. Use the
@@ -897,8 +1172,8 @@ fn edit_menu_item(app: &Element, pid: u32, desired: usize, deadline: Instant) ->
                 continue;
             };
             count[index] += 1;
-            if index == desired && enabled.and_then(flag) == Some(true) && item.pid() == Some(pid) {
-                found = Some(item);
+            if index == desired && item.pid() == Some(pid) {
+                found = Some((item, enabled.and_then(flag) == Some(true)));
             }
         }
         if count == [1, 1, 1] {

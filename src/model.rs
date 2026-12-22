@@ -257,6 +257,10 @@ pub struct Settings {
     pub external_clipboard: bool,
     /// Opt in to reading selected text through macOS Accessibility.
     pub external_selection: bool,
+    /// Where an app reports no selection, let it copy the text and put the clipboard back.
+    pub borrow_clipboard: bool,
+    /// Do the same in Cage, where the copy reaches the Linux desktop inside.
+    pub cage_selection: bool,
     pub search_engine: SearchEngine,
     pub custom_search_url: String,
     pub global_hotkey_enabled: bool,
@@ -288,6 +292,8 @@ impl Default for Settings {
             auto_update: true,
             external_clipboard: true,
             external_selection: false,
+            borrow_clipboard: true,
+            cage_selection: false,
             search_engine: SearchEngine::default(),
             custom_search_url: String::new(),
             global_hotkey_enabled: false,

@@ -25,6 +25,7 @@ fn main() {
     }
     let mut objects = Vec::new();
     for source in [
+        "src/borrow.m",
         "src/mac.m",
         "src/net.m",
         "src/popup_panel.m",
