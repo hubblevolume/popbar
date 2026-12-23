@@ -2388,7 +2388,7 @@ impl PopBarApp {
         let y_shift = if reduce { 0.0 } else { (1.0 - enter) * 8.0 };
         let center = Pos2::new(screen.center().x, screen.bottom() - 62.0 + y_shift);
         let (fill, dot) = if toast.ok {
-            (pal.notice, theme::MINT)
+            (pal.notice, theme::LEAF)
         } else {
             (pal.danger, Color32::WHITE)
         };
@@ -2903,7 +2903,7 @@ fn configure_style(ctx: &Context) {
     let selected_text = if matches!(ctx.theme(), egui::Theme::Dark) {
         Color32::WHITE
     } else {
-        Color32::from_rgb(29, 29, 31)
+        pal.text
     };
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = Vec2::new(8.0, 7.0);

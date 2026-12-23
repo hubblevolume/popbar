@@ -1,7 +1,7 @@
 use crate::anim::{self, SpringConfig};
 use crate::icons::{paint_moving_glyph, Glyph};
 use crate::model::{ColorMode, Glow, PopupConfig, Settings};
-use crate::theme::{fade, mix, Palette, RADIUS_CONTROL};
+use crate::theme::{fade, mix, Palette, ORANGE, RADIUS_CONTROL};
 use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, Id, Painter, Pos2, Rect, Role, Sense,
     Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
@@ -33,7 +33,6 @@ pub struct BarColors {
 
 /// As in popup_panel.m.
 const GLOW_SECONDS: f64 = 1.5;
-const CLAUDE_ORANGE: Color32 = Color32::from_rgb(217, 119, 87);
 /// White would be too faint for small words on it.
 const ON_ORANGE: Color32 = Color32::from_rgb(38, 18, 10);
 
@@ -67,15 +66,15 @@ pub fn colors(settings: &Settings, system_dark: bool) -> BarColors {
             )
         }
         _ if dark => (
-            Color32::from_rgb(28, 31, 36),
-            Color32::from_rgb(243, 245, 247),
-            CLAUDE_ORANGE,
+            Color32::from_rgb(38, 38, 36),
+            Color32::from_rgb(250, 249, 245),
+            ORANGE,
             ON_ORANGE,
         ),
         _ => (
-            Color32::from_rgb(250, 251, 252),
-            Color32::from_rgb(27, 30, 35),
-            CLAUDE_ORANGE,
+            Color32::from_rgb(250, 249, 245),
+            Color32::from_rgb(31, 30, 29),
+            ORANGE,
             ON_ORANGE,
         ),
     };

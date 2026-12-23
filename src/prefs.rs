@@ -826,7 +826,7 @@ fn trigger(
                 ui.spacing_mut().item_spacing.y = 3.0;
                 label(ui, "辅助功能权限", pal);
                 let (light, state) = if authorized {
-                    (pal.accent, "已授权 · 支持跨 App 选区")
+                    (pal.good, "已授权 · 支持跨 App 选区")
                 } else if adhoc {
                     (pal.warn, "未授权 · 临时签名更新后需移除旧条目再重加")
                 } else {

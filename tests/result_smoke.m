@@ -60,8 +60,8 @@ int main(int argc, const char **argv) {
         NSApp.activationPolicy = NSApplicationActivationPolicyAccessory;
         PBResultContent dark = {
             .title = "改写", .destination = "发送到 api.deepseek.com · deepseek-chat", .text = "", .note = "等待回应…",
-            .background = 0x1C1F24FF, .border = 0xFFFFFF30, .foreground = 0xF3F5F7FF,
-            .accent = 0x34785EFF, .accent_text = 0xFFFFFFFF, .material_mode = 1, .opacity = 0.96, .dim = 1,
+            .background = 0x262624FF, .border = 0xFFFFFF30, .foreground = 0xFAF9F5FF,
+            .accent = 0xD97757FF, .accent_text = 0x26120AFF, .material_mode = 1, .opacity = 0.96, .dim = 1,
             .phase = PBResultWaiting,
         };
         PBResultButton running[] = {{"替换", 1, 0, 1}, {"拷贝", 2, 0, 0}, {"停止", 4, 1, 0}};
@@ -154,11 +154,11 @@ int main(int argc, const char **argv) {
         Drain(1.3);
 
         PBResultContent light = dark;
-        light.background = 0xFAFBFCFF;
+        light.background = 0xFAF9F5FF;
         light.border = 0x00000020;
-        light.foreground = 0x1B1E23FF;
-        light.accent = 0xD4EBE1FF;
-        light.accent_text = 0x0C543AFF;
+        light.foreground = 0x1F1E1DFF;
+        light.accent = 0xD97757FF;
+        light.accent_text = 0x26120AFF;
         light.material_mode = 0;
         PBResultButton many[8];
         char names[8][40];

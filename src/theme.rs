@@ -5,8 +5,8 @@ use egui::{
 };
 
 /// Colours for the app chrome, following the macOS light/dark appearance.
-/// One neutral ramp per appearance, one accent, one hairline weight: every
-/// surface in the window is derived from these instead of ad-hoc tints.
+/// Claude's colours: a warm neutral ramp per appearance and one orange. With one hairline
+/// weight, every surface in the window is derived from these instead of ad-hoc tints.
 ///
 /// The ramp is opaque and is what `mix` and contrast checks work with. The
 /// `glass_*` tones are only ever painted: they let the blurred desktop through,
@@ -32,6 +32,8 @@ pub struct Palette {
     /// The one raised surface: the capsule behind whatever is selected.
     pub raised: Color32,
     pub switch_off: Color32,
+    /// Something went well. The accent cannot say so: it is too close to `warn`.
+    pub good: Color32,
     pub warn: Color32,
     /// Fills behind white text: a passing notice, and one that reports a failure.
     pub notice: Color32,
@@ -56,8 +58,11 @@ pub const TEXT_LABEL: f32 = 13.0;
 pub const TEXT_TITLE: f32 = 16.0;
 pub const TEXT_HERO: f32 = 22.0;
 
-/// The accent on dark ground, whatever the appearance.
-pub const MINT: Color32 = Color32::from_rgb(111, 224, 175);
+/// Claude's orange, for areas without words on them. Small words on a light ground need the
+/// deeper `accent`.
+pub const ORANGE: Color32 = Color32::from_rgb(217, 119, 87);
+/// Something went well, on dark ground whatever the appearance.
+pub const LEAF: Color32 = Color32::from_rgb(160, 184, 128);
 
 /// Corner radii: a pane, a control on it, and the capsule inside a control.
 pub const RADIUS_CARD: u8 = 12;
@@ -68,21 +73,21 @@ pub fn palette(ctx: &Context) -> Palette {
     let dark = matches!(ctx.theme(), Theme::Dark);
     let glass = ctx.data(|d| d.get_temp(glass_flag())).unwrap_or(false);
     if dark {
-        let window_bg = Color32::from_rgb(24, 26, 30);
-        let text = Color32::from_rgb(243, 245, 247);
-        let accent = Color32::from_rgb(111, 224, 175);
+        let window_bg = Color32::from_rgb(31, 30, 29);
+        let text = Color32::from_rgb(250, 249, 245);
+        let accent = Color32::from_rgb(217, 119, 87);
         Palette {
             dark,
             window_bg,
-            group_bg: Color32::from_rgb(41, 44, 50),
-            field_bg: Color32::from_rgb(30, 33, 38),
+            group_bg: Color32::from_rgb(48, 48, 46),
+            field_bg: Color32::from_rgb(38, 38, 36),
             text,
-            weak: Color32::from_rgb(165, 172, 181),
+            weak: Color32::from_rgb(176, 174, 165),
             accent,
-            on_accent: Color32::from_rgb(11, 33, 24),
+            on_accent: Color32::from_rgb(38, 18, 10),
             accent_soft: fade(accent, 0.16),
-            control_bg: Color32::from_rgb(47, 50, 56),
-            control_stroke: Color32::from_rgb(68, 73, 82),
+            control_bg: Color32::from_rgb(56, 55, 52),
+            control_stroke: Color32::from_rgb(78, 76, 71),
             hover_bg: fade(text, 0.08),
             separator: fade(text, 0.09),
             glass_window: if glass {
@@ -93,34 +98,35 @@ pub fn palette(ctx: &Context) -> Palette {
             glass_card: if glass {
                 Color32::from_white_alpha(15)
             } else {
-                Color32::from_rgb(34, 37, 42)
+                Color32::from_rgb(42, 41, 39)
             },
             glass_group: fade(text, 0.05),
             glass_stroke: Color32::from_white_alpha(20),
-            raised: Color32::from_rgb(78, 84, 94),
-            switch_off: Color32::from_rgb(66, 71, 80),
+            raised: Color32::from_rgb(92, 90, 84),
+            switch_off: Color32::from_rgb(77, 75, 70),
+            good: Color32::from_rgb(160, 184, 128),
             warn: Color32::from_rgb(240, 178, 74),
-            notice: Color32::from_rgb(58, 63, 72),
+            notice: Color32::from_rgb(66, 64, 60),
             danger: Color32::from_rgb(122, 48, 51),
             highlight: Color32::from_white_alpha(58),
             shadow: Color32::from_black_alpha(66),
         }
     } else {
-        let window_bg = Color32::from_rgb(244, 245, 247);
-        let text = Color32::from_rgb(27, 30, 35);
-        let accent = Color32::from_rgb(17, 114, 79);
+        let window_bg = Color32::from_rgb(250, 249, 245);
+        let text = Color32::from_rgb(31, 30, 29);
+        let accent = Color32::from_rgb(178, 83, 50);
         Palette {
             dark,
             window_bg,
-            group_bg: Color32::from_rgb(236, 238, 241),
+            group_bg: Color32::from_rgb(240, 238, 230),
             field_bg: Color32::WHITE,
             text,
-            weak: Color32::from_rgb(92, 99, 108),
+            weak: Color32::from_rgb(100, 97, 89),
             accent,
             on_accent: Color32::WHITE,
             accent_soft: fade(accent, 0.12),
-            control_bg: Color32::from_rgb(232, 235, 239),
-            control_stroke: Color32::from_rgb(212, 216, 222),
+            control_bg: Color32::from_rgb(237, 234, 225),
+            control_stroke: Color32::from_rgb(218, 214, 202),
             hover_bg: fade(text, 0.06),
             separator: fade(text, 0.09),
             glass_window: if glass {
@@ -133,12 +139,13 @@ pub fn palette(ctx: &Context) -> Palette {
             } else {
                 Color32::WHITE
             },
-            glass_group: fade(text, 0.04),
+            glass_group: fade(Color32::from_rgb(120, 104, 64), 0.08),
             glass_stroke: Color32::from_black_alpha(20),
             raised: Color32::WHITE,
-            switch_off: Color32::from_rgb(206, 211, 218),
+            switch_off: Color32::from_rgb(209, 205, 193),
+            good: Color32::from_rgb(88, 108, 62),
             warn: Color32::from_rgb(196, 122, 16),
-            notice: Color32::from_rgb(36, 40, 46),
+            notice: Color32::from_rgb(48, 47, 44),
             danger: Color32::from_rgb(156, 48, 52),
             highlight: Color32::from_black_alpha(12),
             shadow: Color32::from_black_alpha(20),
@@ -301,24 +308,24 @@ pub fn glow_in(card: Rect, corner: f32, center: Pos2, radius: Vec2, color: Color
     mesh.into()
 }
 
-/// Two faint colours of light in opposite corners give the window depth without a picture
+/// Two faint warm lights in opposite corners give the window depth without a picture
 /// behind it. Weak enough that text contrast stays that of the plain ground.
 pub fn ambient(window: Rect, pal: &Palette) -> Shape {
-    let (mint, cool) = if pal.dark {
+    let (orange, sand) = if pal.dark {
         (
-            fade(MINT, 0.075),
-            fade(Color32::from_rgb(96, 158, 255), 0.060),
+            fade(ORANGE, 0.055),
+            fade(Color32::from_rgb(212, 162, 127), 0.055),
         )
     } else {
         (
-            fade(Color32::from_rgb(40, 190, 130), 0.085),
-            fade(Color32::from_rgb(70, 140, 255), 0.060),
+            fade(Color32::from_rgb(222, 160, 110), 0.100),
+            fade(Color32::from_rgb(212, 162, 127), 0.110),
         )
     };
     let reach = vec2(window.width() * 0.62, window.height() * 0.70);
     Shape::Vec(vec![
-        glow(window.left_top() + vec2(30.0, 0.0), reach, mint),
-        glow(window.right_bottom(), reach, cool),
+        glow(window.left_top() + vec2(30.0, 0.0), reach, orange),
+        glow(window.right_bottom(), reach, sand),
     ])
 }
 
@@ -564,7 +571,7 @@ mod tests {
     fn light_in_a_card_never_reaches_past_its_round_corners() {
         let card = Rect::from_min_size(Pos2::new(10.0, 20.0), vec2(160.0, 42.0));
         for center in [card.left_bottom(), card.center(), Pos2::new(-40.0, 0.0)] {
-            let light = glow_in(card, 8.0, center, Vec2::splat(92.0), MINT);
+            let light = glow_in(card, 8.0, center, Vec2::splat(92.0), LEAF);
             let Shape::Mesh(mesh) = light else {
                 panic!("light is one mesh")
             };
@@ -610,6 +617,13 @@ mod tests {
                 }
             }
             assert!(contrast(pal.on_accent, pal.accent) >= 4.5);
+            // Both are also used for small words on a card or the window.
+            for ink in [pal.accent, pal.good] {
+                for surface in [pal.window_bg, pal.glass_card] {
+                    let ratio = contrast(ink, surface);
+                    assert!(ratio >= 4.5, "{theme:?}: {ink:?} on {surface:?} = {ratio}");
+                }
+            }
         }
         set_glass(&ctx, true);
         let pal = palette(&ctx);

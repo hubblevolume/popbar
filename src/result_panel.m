@@ -730,15 +730,6 @@ void pb_result_destroy(void *handle) {
 // Content
 // ---------------------------------------------------------------------------
 
-// The bar's light highlight is a pale wash; a button that acts needs a firmer colour.
-static NSColor *PBActFill(const PBResultContent *content) {
-    if (content->material_mode != 0) return PBColor(content->accent);
-    return [PBColor(content->accent_text) blendedColorWithFraction:0.35 ofColor:PBColor(0x18A673FF)];
-}
-static NSColor *PBActInk(const PBResultContent *content) {
-    return content->material_mode != 0 ? PBColor(content->accent_text) : NSColor.whiteColor;
-}
-
 static NSString *PBButtonSymbol(NSString *title) {
     NSDictionary *symbols = @{
         @"替换": @"arrow.left.arrow.right", @"拷贝": @"doc.on.doc", @"重试": @"arrow.clockwise",
@@ -750,7 +741,7 @@ static NSString *PBButtonSymbol(NSString *title) {
 static void PBResultButtons(PBResultPanel *panel, const PBResultContent *content,
                             const PBResultButton *buttons, size_t count) {
     NSMutableArray<PBResultPill *> *next = [NSMutableArray arrayWithCapacity:count];
-    NSColor *ink = PBColor(content->foreground), *accent = PBActFill(content);
+    NSColor *ink = PBColor(content->foreground), *accent = PBColor(content->accent);
     CFTimeInterval delay = panel.visible ? 0 : 0.08;
     for (size_t i = 0; i < count; ++i) {
         // A button that stays keeps its view, so a press or a tick is never cut short.
@@ -770,7 +761,7 @@ static void PBResultButtons(PBResultPanel *panel, const PBResultContent *content
         }
         BOOL enabled = buttons[i].enabled != 0, primary = buttons[i].primary && enabled;
         pill.enabled = enabled;
-        pill.ink = primary ? PBActInk(content) : ink;
+        pill.ink = primary ? PBColor(content->accent_text) : ink;
         pill.fill = primary ? accent : [ink colorWithAlphaComponent:enabled ? 0.085 : 0.045];
         pill.hoverFill = primary ? [accent blendedColorWithFraction:0.16 ofColor:ink]
                                  : [ink colorWithAlphaComponent:0.16];
@@ -896,10 +887,9 @@ static void PBResultGlass(PBResultPanel *panel, const PBResultContent *content) 
         ? @[(id)[fill colorWithAlphaComponent:1].CGColor, (id)[fill colorWithAlphaComponent:1].CGColor]
         : @[(id)[fill colorWithAlphaComponent:MIN(1, opacity * (body + 0.08))].CGColor,
             (id)[lifted colorWithAlphaComponent:opacity * (body - 0.10)].CGColor];
-    NSColor *mint = night ? [accent blendedColorWithFraction:0.35 ofColor:white]
-                          : [accent blendedColorWithFraction:0.45 ofColor:PBColor(content->accent_text)];
-    panel.bloom.colors = @[(id)[mint colorWithAlphaComponent:night ? 0.20 : 0.26].CGColor,
-                           (id)[mint colorWithAlphaComponent:0].CGColor];
+    NSColor *warmth = night ? [accent blendedColorWithFraction:0.20 ofColor:white] : accent;
+    panel.bloom.colors = @[(id)[warmth colorWithAlphaComponent:night ? 0.20 : 0.26].CGColor,
+                           (id)[warmth colorWithAlphaComponent:0].CGColor];
     panel.divider.backgroundColor = [ink colorWithAlphaComponent:0.08].CGColor;
     panel.edgeLight.colors = night
         ? @[(id)[white colorWithAlphaComponent:0.10].CGColor, (id)[white colorWithAlphaComponent:0.16].CGColor,
@@ -907,10 +897,10 @@ static void PBResultGlass(PBResultPanel *panel, const PBResultContent *content) 
         : @[(id)[NSColor colorWithWhite:0 alpha:0.20].CGColor, (id)[NSColor colorWithWhite:0 alpha:0.11].CGColor,
             (id)[NSColor colorWithWhite:0 alpha:0.09].CGColor];
     panel.edgeLight.locations = @[@0, @0.6, @1];
-    NSColor *glow = night ? PBColor(0x6BE3B0FF) : PBColor(0x18A673FF);
-    NSColor *cool = night ? PBColor(0x6CC8FFFF) : PBColor(0x2B8FE0FF);
+    NSColor *glow = night ? PBColor(0xF0916BFF) : PBColor(0xD97757FF);
+    NSColor *sand = night ? PBColor(0xF2C79BFF) : PBColor(0xE0A35EFF);
     id none = (id)[glow colorWithAlphaComponent:0].CGColor;
-    panel.flowLight.colors = @[none, (id)glow.CGColor, (id)cool.CGColor, none, none,
+    panel.flowLight.colors = @[none, (id)glow.CGColor, (id)sand.CGColor, none, none,
                                (id)[glow colorWithAlphaComponent:0.55].CGColor, none, none];
     panel.flowLight.locations = @[@0, @0.13, @0.21, @0.32, @0.52, @0.64, @0.76, @1];
     panel.skeleton.layer.backgroundColor = [ink colorWithAlphaComponent:0.09].CGColor;
@@ -918,10 +908,10 @@ static void PBResultGlass(PBResultPanel *panel, const PBResultContent *content) 
     panel.sheen.colors = @[faint, (id)[ink colorWithAlphaComponent:0.16].CGColor, faint];
 
     BOOL problem = content->phase == PBResultProblem;
-    NSColor *tile = problem ? PBColor(night ? 0xC9812EFF : 0xE8A24AFF) : PBActFill(content);
+    NSColor *tile = problem ? PBColor(night ? 0xC9812EFF : 0xE8A24AFF) : PBColor(content->accent);
     panel.tileFill.colors = @[(id)[tile blendedColorWithFraction:0.22 ofColor:white].CGColor, (id)tile.CGColor];
     panel.tileFill.borderColor = [white colorWithAlphaComponent:night ? 0.22 : 0.5].CGColor;
-    panel.mark.contentTintColor = problem ? white : PBActInk(content);
+    panel.mark.contentTintColor = problem ? white : PBColor(content->accent_text);
     panel.heading.textColor = ink;
     panel.destination.textColor = [ink colorWithAlphaComponent:0.62];
     panel.note.textColor = [ink colorWithAlphaComponent:0.62];

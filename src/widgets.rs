@@ -51,7 +51,7 @@ pub fn switch(ui: &mut Ui, on: &mut bool, name: &str, pal: &Palette) -> Response
     let hover = resp.hovered() || resp.is_pointer_button_down_on();
     let pressed = resp.is_pointer_button_down_on();
 
-    let track_fill = mix(pal.switch_off, pal.accent, t);
+    let track_fill = mix(pal.switch_off, crate::theme::ORANGE, t);
     let track_fill = if hover {
         mix(
             track_fill,
@@ -64,9 +64,9 @@ pub fn switch(ui: &mut Ui, on: &mut bool, name: &str, pal: &Palette) -> Response
     ui.painter().rect_filled(track, radius, track_fill);
     if t < 0.99 || hover {
         let stroke_color = if hover && !*on {
-            mix(pal.control_stroke, pal.accent, 0.55)
+            mix(pal.control_stroke, crate::theme::ORANGE, 0.55)
         } else {
-            mix(pal.control_stroke, pal.accent, t * 0.65)
+            mix(pal.control_stroke, crate::theme::ORANGE, t * 0.65)
         };
         ui.painter().rect_stroke(
             track,

@@ -857,7 +857,7 @@ fn caption(text: &str) -> RichText {
 }
 
 fn note(ui: &mut Ui, text: &str, ok: bool, pal: &Palette) {
-    ui.label(caption(text).color(if ok { pal.accent } else { pal.warn }));
+    ui.label(caption(text).color(if ok { pal.good } else { pal.warn }));
 }
 
 const LABEL_WIDTH: f32 = 38.0;
