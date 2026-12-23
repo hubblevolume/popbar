@@ -1,11 +1,11 @@
 [package]
 name = "popbar"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 description = "A lightweight macOS selection toolbar, built with Rust and egui"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/hubblevolume/popbar"
+repository = "https://github.com/hubblevolume/shizi"
 keywords = ["macos", "clipboard", "selection", "selection-toolbar", "egui"]
 categories = ["gui"]
 

@@ -183,6 +183,12 @@ fn latest_release() -> Result<String, &'static str> {
             "--fail",
             "--proto",
             "=https",
+            // GitHub answers with a redirect once a repository has been renamed.
+            "--location",
+            "--proto-redir",
+            "=https",
+            "--max-redirs",
+            "3",
             "--connect-timeout",
             "4",
             "--max-time",

@@ -11,7 +11,7 @@ the menu-bar status item, Accessibility and clipboard APIs).
 
 [中文说明](#中文说明) · [Releases](../../releases) · [Contributing](CONTRIBUTING.md)
 
-![Shizi screenshot](docs/screenshot.png)
+![The Shizi bar above selected text: light running round its edge, an icon swelling under the pointer, and the text row with a preview](docs/screenshot.png)
 
 > **Disclaimer** — Shizi is an independent project. It is not affiliated with,
 > endorsed by, or connected to PopClip or Pilotmoon Software. "PopClip" is a
