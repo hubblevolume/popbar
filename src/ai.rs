@@ -403,7 +403,7 @@ fn headers(provider: &Provider, key: &str) -> Vec<(&'static str, String)> {
         ("Content-Type", "application/json".to_owned()),
         (
             "User-Agent",
-            concat!("PopBar/", env!("CARGO_PKG_VERSION")).to_owned(),
+            concat!("Shizi/", env!("CARGO_PKG_VERSION")).to_owned(),
         ),
     ];
     let key = if key.is_empty() && provider.is_magpie() {

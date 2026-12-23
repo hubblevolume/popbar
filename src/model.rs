@@ -144,6 +144,59 @@ impl ColorMode {
     }
 }
 
+/// Light that runs once round the edge of a bar as it appears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Glow {
+    Off,
+    #[default]
+    Orange,
+    Rainbow,
+    Aurora,
+    Neon,
+    Gold,
+}
+
+impl Glow {
+    pub const ALL: [Self; 6] = [
+        Self::Off,
+        Self::Orange,
+        Self::Rainbow,
+        Self::Aurora,
+        Self::Neon,
+        Self::Gold,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "关闭",
+            Self::Orange => "晚霞",
+            Self::Rainbow => "虹彩",
+            Self::Aurora => "极光",
+            Self::Neon => "霓虹",
+            Self::Gold => "鎏金",
+        }
+    }
+
+    /// From the tail to the head, at most six. They have to show on light and dark glass.
+    pub fn colors(self) -> &'static [[u8; 3]] {
+        match self {
+            Self::Off => &[],
+            Self::Orange => &[[193, 95, 60], [217, 119, 87], [255, 150, 105]],
+            Self::Rainbow => &[
+                [255, 77, 77],
+                [255, 159, 45],
+                [245, 208, 32],
+                [56, 200, 110],
+                [58, 134, 255],
+                [165, 90, 255],
+            ],
+            Self::Aurora => &[[62, 110, 255], [150, 90, 255], [40, 205, 200]],
+            Self::Neon => &[[255, 70, 160], [178, 77, 255], [60, 140, 255]],
+            Self::Gold => &[[150, 98, 20], [205, 148, 40], [255, 196, 50]],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SearchEngine {
     #[default]
@@ -248,6 +301,7 @@ pub struct Settings {
     pub show_labels: bool,
     /// Icons swell under the pointer, as in the Dock.
     pub magnify: bool,
+    pub glow: Glow,
     /// Keep the status item, but hide the Dock icon and start without a window.
     pub menu_bar_only: bool,
     #[serde(deserialize_with = "known_actions")]
@@ -283,6 +337,7 @@ impl Default for Settings {
             popup_under: false,
             show_labels: false,
             magnify: true,
+            glow: Glow::default(),
             menu_bar_only: false,
             actions: ActionId::ALL
                 .iter()
@@ -514,7 +569,7 @@ pub fn support_dir() -> Option<PathBuf> {
         PathBuf::from(home)
             .join("Library")
             .join("Application Support")
-            .join(crate::APP_TITLE),
+            .join(crate::DATA_DIR),
     )
 }
 
@@ -918,6 +973,7 @@ mod tests {
         std::fs::write(&path, newer).unwrap();
         let settings = Settings::load_from(&path);
         assert!(settings.show_labels && settings.magnify && settings.popup_size == 0.8);
+        assert_eq!(settings.glow, super::Glow::Orange);
         assert_eq!(settings.color_mode, super::ColorMode::Auto);
         let _ = std::fs::remove_dir_all(&dir);
     }

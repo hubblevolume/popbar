@@ -25,6 +25,13 @@ use std::sync::Arc;
 
 const PREVIEW_BUILD: bool = cfg!(feature = "preview-b");
 const APP_TITLE: &str = if PREVIEW_BUILD {
+    "拾字 Shizi 预览版"
+} else {
+    "拾字 Shizi"
+};
+/// The folder with the settings and extensions. It keeps the name the app had before 0.8, as
+/// do the bundle identifier and the keychain item, so that an update finds everything.
+const DATA_DIR: &str = if PREVIEW_BUILD {
     "PopBar Lens Preview"
 } else {
     "PopBar"

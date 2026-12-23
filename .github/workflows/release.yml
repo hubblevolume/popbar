@@ -38,14 +38,14 @@ jobs:
             target/x86_64-apple-darwin/release/popbar \
             -output target/universal/popbar
 
-      - name: Package PopBar.app
+      - name: Package Shizi.app
         run: POPBAR_BINARY=target/universal/popbar ./package.sh
 
       - name: Zip the bundle
-        run: ditto -c -k --keepParent dist/PopBar.app "PopBar-${GITHUB_REF_NAME}.zip"
+        run: ditto -c -k --keepParent dist/Shizi.app "Shizi-${GITHUB_REF_NAME}.zip"
 
       - name: Publish the release
         uses: softprops/action-gh-release@v2
         with:
-          files: PopBar-*.zip
+          files: Shizi-*.zip
           generate_release_notes: true

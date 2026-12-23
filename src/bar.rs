@@ -1,6 +1,6 @@
 use crate::anim::{self, SpringConfig};
 use crate::icons::{paint_moving_glyph, Glyph};
-use crate::model::{ColorMode, PopupConfig, Settings};
+use crate::model::{ColorMode, Glow, PopupConfig, Settings};
 use crate::theme::{fade, mix, Palette, RADIUS_CONTROL};
 use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, Id, Painter, Pos2, Rect, Role, Sense,
@@ -30,6 +30,12 @@ pub struct BarColors {
     pub material_mode: u32,
     pub opacity: f32,
 }
+
+/// As in popup_panel.m.
+const GLOW_SECONDS: f64 = 1.5;
+const CLAUDE_ORANGE: Color32 = Color32::from_rgb(217, 119, 87);
+/// White would be too faint for small words on it.
+const ON_ORANGE: Color32 = Color32::from_rgb(38, 18, 10);
 
 pub fn colors(settings: &Settings, system_dark: bool) -> BarColors {
     let rgb = |rgba: [u8; 4]| Color32::from_rgb(rgba[0], rgba[1], rgba[2]);
@@ -63,14 +69,14 @@ pub fn colors(settings: &Settings, system_dark: bool) -> BarColors {
         _ if dark => (
             Color32::from_rgb(28, 31, 36),
             Color32::from_rgb(243, 245, 247),
-            Color32::from_rgb(52, 120, 94),
-            Color32::WHITE,
+            CLAUDE_ORANGE,
+            ON_ORANGE,
         ),
         _ => (
             Color32::from_rgb(250, 251, 252),
             Color32::from_rgb(27, 30, 35),
-            Color32::from_rgb(212, 235, 225),
-            Color32::from_rgb(12, 84, 58),
+            CLAUDE_ORANGE,
+            ON_ORANGE,
         ),
     };
     BarColors {
@@ -163,6 +169,63 @@ impl RowLayout {
                     .x
             })
         })
+    }
+}
+
+/// The light that runs once round the edge, for the preview. AppKit draws the real one.
+fn paint_glow(painter: &Painter, rect: Rect, radius: f32, glow: Glow, progress: f32) {
+    const TAIL: f32 = 0.45;
+    const STEPS: usize = 180;
+    let colors = glow.colors();
+    if colors.is_empty() || !(0.0..1.0).contains(&progress) {
+        return;
+    }
+    let rect = rect.shrink(0.75);
+    let corner = radius.clamp(0.0, rect.size().min_elem() / 2.0);
+    let arc = std::f32::consts::FRAC_PI_2 * corner;
+    let (w, h) = (rect.width() - 2.0 * corner, rect.height() - 2.0 * corner);
+    let total = 2.0 * (w + h) + 4.0 * arc;
+    // Clockwise from the left end of the top edge.
+    let point = |at: f32| {
+        let mut left = at.rem_euclid(1.0) * total;
+        let (l, r) = (rect.left() + corner, rect.right() - corner);
+        let (t, b) = (rect.top() + corner, rect.bottom() - corner);
+        let sides = [
+            (Pos2::new(l, rect.top()), Vec2::RIGHT, w, Pos2::new(r, t)),
+            (Pos2::new(rect.right(), t), Vec2::DOWN, h, Pos2::new(r, b)),
+            (Pos2::new(r, rect.bottom()), Vec2::LEFT, w, Pos2::new(l, b)),
+            (Pos2::new(rect.left(), b), Vec2::UP, h, Pos2::new(l, t)),
+        ];
+        for (from, along, length, center) in sides {
+            if left <= length {
+                return from + along * left;
+            }
+            left -= length;
+            if left <= arc {
+                let turn = left / corner.max(0.01);
+                let out = Vec2::new(along.y, -along.x);
+                return center + (out * turn.cos() + along * turn.sin()) * corner;
+            }
+            left -= arc;
+        }
+        sides[0].0
+    };
+    let shown = (progress / 0.1).min((1.0 - progress) / 0.22).min(1.0);
+    let head = progress * 1.15;
+    for step in 0..STEPS {
+        let back = step as f32 / STEPS as f32;
+        if back >= TAIL {
+            break;
+        }
+        let along = 1.0 - back / TAIL;
+        let place = along * (colors.len() - 1) as f32;
+        let index = (place as usize).min(colors.len().saturating_sub(2));
+        let rgb = |i: usize| Color32::from_rgb(colors[i][0], colors[i][1], colors[i][2]);
+        let color = mix(rgb(index), rgb(index + 1), place - index as f32);
+        let strength = shown * (along * 1.6).min(1.0);
+        let line = [point(head - back), point(head - back - 1.0 / STEPS as f32)];
+        painter.line_segment(line, Stroke::new(4.5, fade(color, strength * 0.20)));
+        painter.line_segment(line, Stroke::new(1.5, fade(color, strength)));
     }
 }
 
@@ -947,6 +1010,33 @@ pub fn paint_preview_interactive(
             below: settings.popup_under,
         },
     );
+
+    // Run it when another kind is chosen and when the pointer comes to the bar.
+    if instant || settings.glow == Glow::Off {
+        return;
+    }
+    let now = ctx.input(|i| i.time);
+    let over = hover_index.is_some();
+    let start = ctx.data_mut(|data| {
+        let seen: &mut (Glow, bool, f64) =
+            data.get_temp_mut_or(id.with("glow"), (settings.glow, over, now));
+        if seen.0 != settings.glow || (over && !seen.1) {
+            seen.2 = now;
+        }
+        (seen.0, seen.1) = (settings.glow, over);
+        seen.2
+    });
+    let progress = ((now - start) / GLOW_SECONDS) as f32;
+    if progress < 1.0 {
+        paint_glow(
+            &ui.painter_at(area),
+            rect,
+            cfg.corner_radius,
+            settings.glow,
+            progress,
+        );
+        ctx.request_repaint();
+    }
 }
 
 #[allow(dead_code)]

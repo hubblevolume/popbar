@@ -39,7 +39,7 @@ pub enum SelectionError {
 pub fn recovery(error: SelectionError) -> String {
     match error {
         SelectionError::Denied => {
-            "请在「系统设置 › 隐私与安全性 › 自动化」允许 PopBar 控制 Microsoft Word".to_owned()
+            "请在「系统设置 › 隐私与安全性 › 自动化」允许「拾字」控制 Microsoft Word".to_owned()
         }
         SelectionError::Empty | SelectionError::NoSelection => {
             "先在 Word 里选中文字，或按 ⌘C 后再点一次".to_owned()

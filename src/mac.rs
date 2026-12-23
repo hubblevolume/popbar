@@ -1,5 +1,5 @@
 use crate::bar::{BarColors, BarItem, RowLayout};
-use crate::model::PopupConfig;
+use crate::model::{Glow, PopupConfig};
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::TCFType;
 use core_foundation::string::CFString;
@@ -38,6 +38,8 @@ struct Style {
     opacity: f64,
     magnify: u32,
     second_row: u32,
+    glow: [u32; 6],
+    glow_count: u32,
 }
 
 extern "C" {
@@ -473,6 +475,7 @@ pub struct Look {
     pub colors: BarColors,
     pub labels: bool,
     pub magnify: bool,
+    pub glow: Glow,
     /// The bar sits below the text and grows downwards.
     pub below: bool,
 }
@@ -492,6 +495,10 @@ impl PanelContent {
         let mut style = style(look);
         style.show_labels = u32::from(layout.labels);
         style.magnify = u32::from(look.magnify);
+        for (slot, [r, g, b]) in style.glow.iter_mut().zip(look.glow.colors()) {
+            *slot = u32::from_be_bytes([*r, *g, *b, 255]);
+            style.glow_count += 1;
+        }
         let cells = items
             .iter()
             .zip(titles)
@@ -698,6 +705,8 @@ fn style(look: &Look) -> Style {
         opacity: f64::from(colors.opacity),
         magnify: 0,
         second_row: 0,
+        glow: [0; 6],
+        glow_count: 0,
     }
 }
 

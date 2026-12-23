@@ -59,10 +59,16 @@ pub fn is_enabled() -> bool {
 /// spawned by that very LaunchAgent). Removing the plist file ensures the next login
 /// uses `SMAppService` cleanly.
 pub fn migrate_legacy_agent() {
-    if crate::PREVIEW_BUILD || !mac::login_item_supported() {
+    if crate::PREVIEW_BUILD {
         return;
     }
     let Some(path) = plist_path() else { return };
+    if !mac::login_item_supported() {
+        if let Ok(exe) = std::env::current_exe() {
+            follow_the_app(&path, &exe);
+        }
+        return;
+    }
     if !path.exists() {
         return;
     }
@@ -70,6 +76,37 @@ pub fn migrate_legacy_agent() {
         let _ = mac::login_item_set_enabled(true);
     }
     let _ = fs::remove_file(path);
+}
+
+/// The agent holds the path of the app. Point it at this copy when the one it names is gone,
+/// or is the app under the name it had before 0.8.
+fn follow_the_app(plist: &Path, exe: &Path) {
+    let (Some(bundle), Ok(saved)) = (bundle_root(exe), fs::read_to_string(plist)) else {
+        return;
+    };
+    let Some(target) = saved_bundle(&saved) else {
+        return;
+    };
+    let former = target.file_name().is_some_and(|name| name == "PopBar.app");
+    if target != bundle && (former || !target.exists()) {
+        let _ = fs::write(plist, plist_xml(exe));
+    }
+}
+
+/// The app bundle that an agent written by `plist_xml` opens.
+fn saved_bundle(xml: &str) -> Option<PathBuf> {
+    let text = xml
+        .split("<string>")
+        .skip(1)
+        .filter_map(|part| part.split("</string>").next())
+        .find(|text| text.starts_with('/') && text.ends_with(".app"))?;
+    let path = text
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    Some(PathBuf::from(path))
 }
 
 pub fn set_enabled(enabled: bool) -> Result<LoginStatus, String> {
@@ -200,6 +237,40 @@ mod tests {
         assert!(xml.contains("<string>/Applications/PopBar.app</string>"));
         assert!(xml.contains("<key>AssociatedBundleIdentifiers</key>"));
         assert!(xml.contains("<string>com.popbar.app</string>"));
+    }
+
+    #[test]
+    fn the_agent_follows_the_app_to_its_new_name() {
+        let dir = std::env::temp_dir().join(format!("popbar-agent-{}", crate::ai::new_id()));
+        fs::create_dir_all(dir.join("Other & Co.app")).unwrap();
+        let plist = dir.join("agent.plist");
+        let exe = |name: &str| dir.join(name).join("Contents/MacOS/x");
+        let new = exe("Shizi.app");
+        let target = || saved_bundle(&fs::read_to_string(&plist).unwrap()).unwrap();
+
+        // No agent: starting the app must not turn launch at login on.
+        follow_the_app(&plist, &new);
+        assert!(!plist.exists());
+
+        // The former name, even while that copy is still there.
+        fs::create_dir_all(dir.join("PopBar.app")).unwrap();
+        fs::write(&plist, plist_xml(&exe("PopBar.app"))).unwrap();
+        follow_the_app(&plist, &new);
+        assert_eq!(target(), dir.join("Shizi.app"));
+
+        // A copy that is gone, but not one that is still in use.
+        fs::write(&plist, plist_xml(&exe("Gone.app"))).unwrap();
+        follow_the_app(&plist, &new);
+        assert_eq!(target(), dir.join("Shizi.app"));
+        fs::write(&plist, plist_xml(&exe("Other & Co.app"))).unwrap();
+        follow_the_app(&plist, &new);
+        assert_eq!(target(), dir.join("Other & Co.app"));
+
+        // A bare binary leaves it alone.
+        fs::write(&plist, plist_xml(&exe("Gone.app"))).unwrap();
+        follow_the_app(&plist, &dir.join("popbar"));
+        assert_eq!(target(), dir.join("Gone.app"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,6 +1,6 @@
-# Contributing to PopBar
+# Contributing to Shizi
 
-Thanks for taking a look. PopBar is a small macOS app written in Rust with a
+Thanks for taking a look. Shizi is a small macOS app written in Rust with a
 few Objective-C shims, so the development loop is simple.
 
 ## Before you start
@@ -17,7 +17,7 @@ cargo run                       # run the app
 cargo test                      # unit tests
 cargo fmt --check               # formatting
 cargo clippy --all-targets -- -D warnings
-./package.sh                    # build dist/PopBar.app
+./package.sh                    # build dist/Shizi.app
 ```
 
 CI runs exactly these on macOS. Please make sure `fmt` and `clippy` are clean
@@ -42,7 +42,7 @@ Please include:
 - macOS version and Mac model (Apple Silicon / Intel),
 - whether you are in clipboard mode or Accessibility mode,
 - what you did, what you expected, and what happened,
-- any relevant Console output (`log stream --predicate 'process == "PopBar"'`).
+- any relevant Console output (`log stream --predicate 'process == "Shizi"'`).
 
 ## Code of conduct
 

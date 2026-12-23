@@ -10,7 +10,7 @@ use crate::bar::{self, BarItem};
 use crate::extensions::{Extension, ScriptKind};
 use crate::icons::{paint_glyph, Glyph};
 use crate::login::{self, LoginStatus};
-use crate::model::{ActionId, ActionKey, ColorMode, HotkeyPreset, SearchEngine, Settings};
+use crate::model::{ActionId, ActionKey, ColorMode, Glow, HotkeyPreset, SearchEngine, Settings};
 use crate::theme::{self, fade, Palette};
 use crate::widgets;
 use egui::{
@@ -190,7 +190,7 @@ fn latest_release() -> Result<String, &'static str> {
             "--max-filesize",
             "1048576",
             "--user-agent",
-            concat!("PopBar/", env!("CARGO_PKG_VERSION")),
+            concat!("Shizi/", env!("CARGO_PKG_VERSION")),
         ])
         .arg(format!(
             "https://api.github.com/repos/{repo}/releases/latest"
@@ -707,7 +707,7 @@ fn extension_list(
             |ui| {
                 add = widgets::button(ui, "添加扩展…", false, pal).clicked();
                 open_dir = widgets::button(ui, "目录", false, pal)
-                    .on_hover_text("在访达中打开 PopBar 扩展文件夹")
+                    .on_hover_text("在访达中打开扩展文件夹")
                     .clicked();
                 refresh = widgets::button(ui, "刷新", false, pal)
                     .on_hover_text("重新扫描已安装的扩展")
@@ -1188,6 +1188,17 @@ fn appearance(
                 settings.popup_under = location == 1;
                 changed = true;
             }
+            cols[0].add_space(6.0);
+            label(&mut cols[0], "流光", pal);
+            let mut glow = Glow::ALL
+                .iter()
+                .position(|glow| *glow == settings.glow)
+                .unwrap_or_default();
+            let names = Glow::ALL.map(Glow::label);
+            if widgets::segmented(&mut cols[0], "glow", &mut glow, &names, pal) {
+                settings.glow = Glow::ALL[glow];
+                changed = true;
+            }
             changed |= toggle(
                 &mut cols[1],
                 "显示操作名称",
@@ -1366,7 +1377,7 @@ fn software(
             let login_desc = if preview {
                 "预览版不修改登录项"
             } else if status == LoginStatus::RequiresApproval {
-                "请在系统设置 › 登录项中允许 PopBar"
+                "请在系统设置 › 登录项中允许「拾字」"
             } else {
                 "使用系统原生登录项启动"
             };
@@ -1382,7 +1393,7 @@ fn software(
         }
         if status == LoginStatus::RequiresApproval {
             ui.horizontal(|ui| {
-                minor(ui, "需要在系统登录项设置中确认允许 PopBar", pal);
+                minor(ui, "需要在系统登录项设置中确认允许「拾字」", pal);
                 if widgets::button(ui, "登录项设置…", false, pal).clicked() {
                     crate::mac::open_login_items_settings();
                 }
@@ -1429,7 +1440,7 @@ fn software(
                     let text = if restored {
                         "已恢复默认设置"
                     } else {
-                        "重置 PopBar 偏好，不移除扩展"
+                        "重置偏好，不移除扩展"
                     };
                     ui.horizontal(|ui| minor(ui, text, pal));
                 },

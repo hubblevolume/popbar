@@ -1,6 +1,6 @@
 #!/bin/sh
-# Build PopBar.app from the Cargo binary, with the drawn icon baked in.
-# Run with --install to also replace /Applications/PopBar.app.
+# Build Shizi.app from the Cargo binary, with the drawn icon baked in.
+# Run with --install to also replace /Applications/Shizi.app.
 set -eu
 cd "$(dirname "$0")"
 
@@ -19,10 +19,10 @@ else
     BIN="target/release/popbar"
 fi
 
-APP="dist/PopBar.app"
+APP="dist/Shizi.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN" "$APP/Contents/MacOS/PopBar"
+cp "$BIN" "$APP/Contents/MacOS/Shizi"
 
 ICONSET="dist/AppIcon.iconset"
 rm -rf "$ICONSET"
@@ -39,13 +39,20 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>PopBar</string>
+    <string>Shizi</string>
     <key>CFBundleDisplayName</key>
-    <string>PopBar</string>
+    <string>Shizi</string>
+    <!-- Finder and the Dock show the name from the .lproj folders below. -->
+    <key>LSHasLocalizedDisplayName</key>
+    <true/>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <!-- Unchanged from when the app was called PopBar: permissions, the login item and the
+         keychain go by it. -->
     <key>CFBundleIdentifier</key>
     <string>com.popbar.app</string>
     <key>CFBundleExecutable</key>
-    <string>PopBar</string>
+    <string>Shizi</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>
@@ -53,7 +60,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>22</string>
+    <string>23</string>
     <key>LSMinimumSystemVersion</key>
     <string>11.0</string>
     <key>LSApplicationCategoryType</key>
@@ -63,7 +70,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <!-- Word's Accessibility selection can stop at a page break, so the
          translate action asks Word for the complete current selection. -->
     <key>NSAppleEventsUsageDescription</key>
-    <string>PopBar 需要读取 Microsoft Word 中当前选中的文字，才能把完整选区交给翻译扩展。</string>
+    <string>拾字需要读取 Microsoft Word 中当前选中的文字，才能把完整选区交给翻译扩展。</string>
     <!-- Plain HTTP only reaches this Mac and its own network (Magpie, Ollama,
          LM Studio); net.rs refuses it for any other address. -->
     <key>NSAppTransportSecurity</key>
@@ -72,7 +79,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
         <true/>
     </dict>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>PopBar 只在你把 AI 接口设为局域网里的服务时连接它。</string>
+    <string>拾字只在你把 AI 接口设为局域网里的服务时连接它。</string>
     <!-- Keep the clipboard watcher responsive while the window is minimized:
          App Nap would otherwise coalesce its timer in the background. -->
     <key>NSAppSleepDisabled</key>
@@ -80,6 +87,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+
+for LANGUAGE in en:Shizi zh-Hans:拾字 zh-Hant:拾字; do
+    LPROJ="$APP/Contents/Resources/${LANGUAGE%%:*}.lproj"
+    mkdir -p "$LPROJ"
+    printf '"CFBundleDisplayName" = "%s";\n"CFBundleName" = "%s";\n' \
+        "${LANGUAGE#*:}" "${LANGUAGE#*:}" > "$LPROJ/InfoPlist.strings"
+done
 
 # Resolve code-signing identity:
 # 1. Explicit POPBAR_SIGN_IDENTITY ("-" forces ad-hoc)
@@ -115,41 +129,62 @@ codesign -dr - "$APP" 2>&1 || true
 echo "built $APP"
 
 if [ "${1:-}" = "--install" ]; then
-    DEST="/Applications/PopBar.app"
-    if [ -L "$DEST" ] || { [ -e "$DEST" ] && [ ! -d "$DEST" ]; }; then
-        echo "refusing to replace $DEST: it is not an app bundle" >&2
-        exit 1
-    fi
-    if [ -d "$DEST" ]; then
-        OLD_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
-            "$DEST/Contents/Info.plist" 2>/dev/null || true)
-        if [ "$OLD_ID" != "com.popbar.app" ]; then
-            echo "refusing to replace $DEST: it is not PopBar" >&2
+    DEST="/Applications/Shizi.app"
+    # The name before 0.8. Two copies with one identifier would confuse macOS, so it goes too.
+    FORMER="/Applications/PopBar.app"
+    for OLD in "$DEST" "$FORMER"; do
+        if [ -L "$OLD" ] || { [ -e "$OLD" ] && [ ! -d "$OLD" ]; }; then
+            echo "refusing to replace $OLD: it is not an app bundle" >&2
             exit 1
         fi
-    fi
+        if [ -d "$OLD" ]; then
+            OLD_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
+                "$OLD/Contents/Info.plist" 2>/dev/null || true)
+            if [ "$OLD_ID" != "com.popbar.app" ]; then
+                echo "refusing to replace $OLD: it is another app" >&2
+                exit 1
+            fi
+        fi
+    done
 
     STAGE=$(mktemp -d dist/.install.XXXXXX)
     trap 'rm -rf "$STAGE"' EXIT
-    NEXT="$STAGE/PopBar.app"
+    NEXT="$STAGE/Shizi.app"
     ditto "$APP" "$NEXT"
     codesign --verify --deep --strict "$NEXT"
 
     # Keep the old app intact (including any still-running instance) and
     # restore it on failure rather than deleting it before copying.
-    PREVIOUS=""
-    if [ -d "$DEST" ]; then
-        BACKUP=$(mktemp -d dist/previous.XXXXXX)
-        PREVIOUS="$BACKUP/PopBar.app.backup"
-        mv "$DEST" "$PREVIOUS"
-        printf 'Previous build kept at %s/%s\n' "$PWD" "$PREVIOUS"
-    fi
-    if [ -e "$DEST" ] || [ -L "$DEST" ] || ! mv "$NEXT" "$DEST"; then
-        if [ -n "$PREVIOUS" ] && [ ! -e "$DEST" ] && [ ! -L "$DEST" ]; then
-            mv "$PREVIOUS" "$DEST"
+    BACKUP=""
+    put_back() {
+        for OLD in "$DEST" "$FORMER"; do
+            KEPT="$BACKUP/$(basename "$OLD").backup"
+            if [ -d "$KEPT" ] && [ ! -e "$OLD" ] && [ ! -L "$OLD" ]; then
+                mv "$KEPT" "$OLD"
+            fi
+        done
+    }
+    for OLD in "$DEST" "$FORMER"; do
+        if [ -d "$OLD" ]; then
+            [ -n "$BACKUP" ] || BACKUP=$(mktemp -d dist/previous.XXXXXX)
+            KEPT="$BACKUP/$(basename "$OLD").backup"
+            if ! mv "$OLD" "$KEPT"; then
+                put_back
+                echo "could not move $OLD away" >&2
+                exit 1
+            fi
+            printf 'Previous build kept at %s/%s\n' "$PWD" "$KEPT"
         fi
+    done
+    if [ -e "$DEST" ] || [ -L "$DEST" ] || ! mv "$NEXT" "$DEST"; then
+        [ -z "$BACKUP" ] || put_back
         echo "could not install $DEST" >&2
         exit 1
+    fi
+    # On macOS 11 and 12 launch at login is a file that holds the path of the app.
+    AGENT="$HOME/Library/LaunchAgents/com.popbar.app.plist"
+    if [ -f "$AGENT" ] && grep -Fq "<string>$FORMER</string>" "$AGENT"; then
+        sed -i '' "s|<string>$FORMER</string>|<string>$DEST</string>|" "$AGENT"
     fi
     echo "installed $DEST"
 fi

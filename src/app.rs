@@ -1606,6 +1606,7 @@ impl PopBarApp {
             colors: bar::colors(&self.settings, matches!(ctx.theme(), egui::Theme::Dark)),
             labels: self.settings.show_labels,
             magnify: self.settings.magnify,
+            glow: self.settings.glow,
             below: self.settings.popup_under,
         }
     }

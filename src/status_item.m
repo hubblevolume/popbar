@@ -121,10 +121,10 @@ void *pb_status_create(void *ns_view, void (*wake)(void *), void *context) {
         controller.item = item;
         button.image = PBStatusImage();
         button.imagePosition = NSImageOnly;
-        button.toolTip = @"PopBar";
-        [button setAccessibilityLabel:@"PopBar"];
-        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"PopBar"];
-        [menu addItem:PBMenuItem(@"打开 PopBar", @"macwindow", PBStatusOpen, controller)];
+        button.toolTip = @"拾字";
+        [button setAccessibilityLabel:@"拾字"];
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"拾字"];
+        [menu addItem:PBMenuItem(@"打开拾字", @"macwindow", PBStatusOpen, controller)];
         NSMenuItem *settings = PBMenuItem(@"设置…", @"gearshape", PBStatusSettings, controller);
         settings.keyEquivalent = @",";
         [menu addItem:settings];
@@ -133,7 +133,7 @@ void *pb_status_create(void *ns_view, void (*wake)(void *), void *context) {
                                          PBStatusToggleMode, controller);
         [menu addItem:controller.modeItem];
         [menu addItem:NSMenuItem.separatorItem];
-        [menu addItem:PBMenuItem(@"退出 PopBar", @"power", PBStatusQuit, controller)];
+        [menu addItem:PBMenuItem(@"退出拾字", @"power", PBStatusQuit, controller)];
         menu.delegate = controller;
         item.menu = menu;
         // Let the system remember the item's place if the person ⌘-drags it.

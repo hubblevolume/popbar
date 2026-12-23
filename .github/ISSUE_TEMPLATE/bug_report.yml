@@ -42,7 +42,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: PopBar version
+      label: Shizi version
       placeholder: "e.g. 0.4.3 (see the title bar or the app bundle)"
   - type: input
     id: mac
@@ -54,6 +54,6 @@ body:
     attributes:
       label: Logs (optional)
       description: |
-        Run `log stream --predicate 'process == "PopBar"'` in Terminal while
+        Run `log stream --predicate 'process == "Shizi"'` in Terminal while
         reproducing, then paste the relevant lines here.
       render: shell

@@ -394,7 +394,7 @@ fn run_applescript(name: &str, source: &str, text: &str) -> (String, bool) {
     match osascript(&code) {
         Ok(out) if out.status.success() => (format!("已发送给 {name}"), true),
         Ok(out) if automation_denied(&out.stderr) => (
-            format!("请在「系统设置 › 隐私与安全性 › 自动化」允许 PopBar 控制 {name}"),
+            format!("请在「系统设置 › 隐私与安全性 › 自动化」允许「拾字」控制 {name}"),
             false,
         ),
         // AppleScript diagnostics may include an argument containing selected text.

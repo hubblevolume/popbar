@@ -656,7 +656,7 @@ void *pb_result_create(void (*wake)(void *), void *context) {
             NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
         panel.animationBehavior = NSWindowAnimationBehaviorNone;
         panel.movableByWindowBackground = YES;
-        [panel setAccessibilityLabel:@"PopBar AI 结果"];
+        [panel setAccessibilityLabel:@"拾字 AI 结果"];
         panel.height = panel.wanted = PBMinHeight;
         panel.fresh = [NSMutableArray array];
         panel.pills = [NSMutableArray array];

@@ -53,10 +53,14 @@ uint32_t pb_symbol_rgba(const char *symbol, uint8_t *rgba, size_t pixels) {
 
 // How long the pointer rests on an item before its second row opens.
 static const CFTimeInterval PBSettleTime = 0.13;
+// Once round the edge; the preview in bar.rs takes as long.
+static const CFTimeInterval PBGlowTime = 1.5;
+static const CGFloat PBGlowSide = 100;
 
 @interface PBPopupView : NSView
 @property(nonatomic, strong) PBBackdropView *backdropView;
 @property(nonatomic, strong) CALayer *tintLayer;
+@property(nonatomic, strong) CALayer *glow;
 @property(nonatomic, strong) CALayer *specularLayer;
 @property(nonatomic, strong) CALayer *hoverPillLayer;
 @property(nonatomic, strong) NSColor *fillColor;
@@ -381,6 +385,19 @@ static void PBTransition(CALayer *layer, NSString *property, NSString *key,
     if (_tintLayer) {
         _tintLayer.frame = self.layer.bounds;
     }
+    if (_glow) {
+        CGRect whole = self.layer.bounds;
+        _glow.frame = _glow.mask.frame = whole;
+        for (CAShapeLayer *stroke in _glow.mask.sublayers) {
+            stroke.frame = whole;
+            stroke.path = path;
+        }
+        // The light turns in a square that is stretched to the bar, so it also covers a long
+        // edge at an even pace.
+        CALayer *square = _glow.sublayers.firstObject;
+        square.position = CGPointMake(CGRectGetMidX(whole), CGRectGetMidY(whole));
+        square.transform = CATransform3DMakeScale(whole.size.width / PBGlowSide, whole.size.height / PBGlowSide, 1);
+    }
     if (_backdropView) {
         _backdropView.frame = self.bounds;
         if (!_backdropView.maskImage) _backdropView.maskImage = PBStretchingMaskImage(_radius);
@@ -392,6 +409,97 @@ static void PBTransition(CALayer *layer, NSString *property, NSString *key,
     }
     [CATransaction commit];
     if (path) CGPathRelease(path);
+}
+
+- (void)addGlow:(const uint32_t *)rgba count:(NSUInteger)count {
+    if (count < 2) return;
+    _glow = [CALayer layer];
+    _glow.name = @"popbar.glow";
+    _glow.opacity = 0;
+    _glow.zPosition = 2.5;
+    CALayer *mask = [CALayer layer];
+    // A crisp line that fades off into the glass.
+    const CGFloat widths[] = {1.75, 3, 4.5, 6, 7.5, 9}, strengths[] = {1, 0.09, 0.07, 0.05, 0.04, 0.03};
+    for (int i = 0; i < 6; ++i) {
+        CAShapeLayer *stroke = [CAShapeLayer layer];
+        stroke.fillColor = nil;
+        stroke.strokeColor = NSColor.blackColor.CGColor;
+        stroke.lineWidth = widths[i];
+        stroke.opacity = strengths[i];
+        [mask addSublayer:stroke];
+    }
+    _glow.mask = mask;
+    CALayer *square = [CALayer layer];
+    square.bounds = CGRectMake(0, 0, PBGlowSide, PBGlowSide);
+    CAGradientLayer *light = [CAGradientLayer layer];
+    light.name = @"popbar.glowLight";
+    light.type = kCAGradientLayerConic;
+    light.startPoint = CGPointMake(0.5, 0.5);
+    light.endPoint = CGPointMake(0.5, 0);
+    // Wide enough to reach the corners however far it has turned.
+    light.bounds = CGRectMake(0, 0, PBGlowSide * 1.5, PBGlowSide * 1.5);
+    light.position = CGPointMake(PBGlowSide / 2, PBGlowSide / 2);
+    NSMutableArray *colors = [NSMutableArray array], *stops = [NSMutableArray array];
+    const CGFloat tail = 0.45;
+    [colors addObject:(id)[PBColor(rgba[0]) colorWithAlphaComponent:0].CGColor];
+    [stops addObject:@0];
+    for (NSUInteger i = 0; i < count; ++i) {
+        [colors addObject:(id)PBColor(rgba[i]).CGColor];
+        [stops addObject:@(tail * (0.25 + 0.75 * i / (count - 1)))];
+    }
+    id clear = (id)[PBColor(rgba[count - 1]) colorWithAlphaComponent:0].CGColor;
+    [colors addObjectsFromArray:@[clear, clear]];
+    [stops addObjectsFromArray:@[@(tail + 0.02), @1]];
+    // The gradient runs against the clock and the light with it, so the head comes first.
+    NSMutableArray *backwards = [NSMutableArray array];
+    for (NSNumber *stop in stops.reverseObjectEnumerator) [backwards addObject:@(1 - stop.doubleValue)];
+    light.colors = colors.reverseObjectEnumerator.allObjects;
+    light.locations = backwards;
+    [square addSublayer:light];
+    [_glow addSublayer:square];
+    [self.layer addSublayer:_glow];
+}
+
+// Once round, and then nothing is left running.
+- (void)runGlow {
+    if (!_glow || PBReduceMotion()) return;
+    CGFloat w = MAX(1, NSWidth(self.bounds)), h = MAX(1, NSHeight(self.bounds));
+    enum { steps = 72 };
+    const double turns = 1.15;
+    // Between an even turn, which dawdles at the short ends, and an even pace along the edge,
+    // which flashes past them.
+    double spent[steps + 1], edge[steps + 1];
+    edge[0] = 0;
+    CGPoint last = CGPointZero;
+    for (int i = 0; i <= steps; ++i) {
+        double angle = 2 * M_PI * turns * i / steps, s = sin(angle), c = cos(angle), far = MAX(fabs(s), fabs(c));
+        CGPoint at = CGPointMake(w / 2 * s / far, h / 2 * c / far);
+        if (i) edge[i] = edge[i - 1] + hypot(at.x - last.x, at.y - last.y);
+        last = at;
+    }
+    NSMutableArray *angles = [NSMutableArray array], *times = [NSMutableArray array];
+    for (int i = 0; i <= steps; ++i) {
+        spent[i] = 0.5 * i / steps + 0.5 * edge[i] / edge[steps];
+        [angles addObject:@(-2 * M_PI * turns * i / steps)];
+        [times addObject:@(spent[i])];
+    }
+    CAKeyframeAnimation *turn = [CAKeyframeAnimation animationWithKeyPath:@"transform.rotation.z"];
+    turn.values = angles;
+    turn.keyTimes = times;
+    turn.duration = PBGlowTime;
+    [_glow.sublayers.firstObject.sublayers.firstObject addAnimation:turn forKey:@"popbar.glowTurn"];
+    CAKeyframeAnimation *show = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
+    show.values = @[@0, @1, @1, @0];
+    show.keyTimes = @[@0, @0.1, @0.78, @1];
+    show.duration = PBGlowTime;
+    [_glow addAnimation:show forKey:@"popbar.glowShow"];
+    // AppKit may keep a finished animation until something else moves. This leaves nothing.
+    __weak PBPopupView *weak = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((PBGlowTime + 0.1) * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weak.glow removeFromSuperlayer];
+        weak.glow = nil;
+    });
 }
 
 - (void)setFrameSize:(NSSize)size {
@@ -791,6 +899,7 @@ static PBPopupView *PBMakeBar(PBPopupPanel *panel, NSSize size, const PBStyle *s
     bar.rimLayer.strokeColor = PBColor(style->border).CGColor;
     bar.rimLayer.zPosition = 2;
     [bar.layer addSublayer:bar.rimLayer];
+    [bar addGlow:style->glow count:MIN(style->glow_count, sizeof style->glow / sizeof *style->glow)];
 
     NSColor *foreground = PBColor(style->foreground);
     NSColor *hoverFill = PBColor(style->highlight);
@@ -1135,6 +1244,7 @@ void pb_panel_show(void *handle, double x, double y, const PBStyle *style,
             fade.duration = 0.095;
             fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
             [layer addAnimation:fade forKey:@"popbar.panelEnterOpacity"];
+            [bar runGlow];
             // The icons rise into place just behind the glass.
             CFTimeInterval delay = 0.02;
             for (PBPopupButton *button in bar.actionButtons) {

@@ -1,4 +1,7 @@
 #define __STDC_WANT_LIB_EXT1__ 1
+#include <errno.h>
+#include <signal.h>
+#include <unistd.h>
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
@@ -248,7 +251,7 @@ uint32_t pb_login_item_set_enabled(uint32_t enabled, char *err_buf, size_t err_l
     @autoreleasepool {
         if (!PBIsAppBundle()) {
             if (err_buf && err_len > 0) {
-                snprintf(err_buf, err_len, "仅在 PopBar.app 应用包中支持系统登录项");
+                snprintf(err_buf, err_len, "仅在应用包中支持系统登录项");
             }
             return 0;
         }
@@ -277,6 +280,28 @@ void pb_open_login_items_settings(void) {
     }
 }
 
+/// Whether this running copy is an earlier version, or its bundle has already been thrown away.
+static BOOL PBIsFormerCopy(NSRunningApplication *app) {
+    NSURL *plist = [app.bundleURL URLByAppendingPathComponent:@"Contents/Info.plist"];
+    NSDictionary *info = plist ? [NSDictionary dictionaryWithContentsOfURL:plist error:nil] : nil;
+    NSString *theirs = info[@"CFBundleShortVersionString"];
+    NSString *ours = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    if (![theirs isKindOfClass:NSString.class]) return YES;
+    return [theirs compare:ours options:NSNumericSearch] == NSOrderedAscending;
+}
+
+/// Ask it to quit, as macOS does at logout; it saves on the way out. It may take ten seconds to
+/// store a key and the settings, so wait longer than that. Whether it has gone.
+static BOOL PBQuitFormerCopy(NSRunningApplication *app) {
+    pid_t pid = app.processIdentifier;
+    if (pid <= 0 || ![app terminate]) return NO;
+    for (int i = 0; i < 300; ++i) {
+        if (kill(pid, 0) != 0 && errno == ESRCH) return YES;
+        usleep(50000);
+    }
+    return NO;
+}
+
 uint32_t pb_activate_existing_instance(void) {
     @autoreleasepool {
         NSString *bundleID = NSBundle.mainBundle.bundleIdentifier;
@@ -286,6 +311,9 @@ uint32_t pb_activate_existing_instance(void) {
             [NSRunningApplication runningApplicationsWithBundleIdentifier:bundleID];
         for (NSRunningApplication *app in apps) {
             if (app.processIdentifier != current && !app.terminated) {
+                // The app was called PopBar before 0.8, so a new copy does not replace the old
+                // file. Opening the new one while the old one runs must not just show the old.
+                if (PBIsFormerCopy(app) && PBQuitFormerCopy(app)) continue;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
                 if (@available(macOS 14.0, *)) {

@@ -445,6 +445,31 @@ static void AssertSecondRow(void *panel, NSPanel *w, double x, double y, PBStyle
     assert(pb_panel_frame(panel, out) == 0);
 }
 
+static void AssertGlow(void *panel, NSPanel *w, double x, double y, PBStyle style, BOOL reduced) {
+    PBItem items[] = {{"搜索","magnifyingglass",60,1,NULL},{"拷贝","doc.on.doc",60,1,NULL},{"AI","sparkles",60,1,NULL}};
+    pb_panel_hide(panel);
+    pb_panel_show(panel, x + 60, y + 60, &style, items, 3);
+    assert([w.contentView valueForKey:@"glow"] == nil); // switched off
+    const uint32_t light[] = {0xc15f3cff, 0xd97757ff, 0xff9669ff};
+    memcpy(style.glow, light, sizeof light);
+    style.glow_count = 3;
+    pb_panel_hide(panel);
+    pb_panel_show(panel, x + 60, y + 60, &style, items, 3);
+    CALayer *glow = [w.contentView valueForKey:@"glow"];
+    CALayer *turning = glow.sublayers.firstObject.sublayers.firstObject;
+    assert(glow && glow.opacity == 0 && [turning.name isEqualToString:@"popbar.glowLight"]);
+    assert(CGRectEqualToRect(glow.frame, w.contentView.layer.bounds));
+    assert((glow.animationKeys.count == 1 && turning.animationKeys.count == 1) == !reduced);
+    // Once round, then it is over.
+    Drain(1.9);
+    assert(reduced || (glow.superlayer == nil && [w.contentView valueForKey:@"glow"] == nil));
+    // The same bar again is no arrival.
+    pb_panel_show(panel, x + 60, y + 60, &style, items, 3);
+    glow = [w.contentView valueForKey:@"glow"];
+    assert(glow.animationKeys.count == 0);
+    pb_panel_hide(panel);
+}
+
 static void AssertFolding(void *panel, NSPanel *w, double x, double y, PBStyle style, BOOL reduced) {
     PBItem items[] = {{"搜索","magnifyingglass",60,1,NULL},{"拷贝","doc.on.doc",60,1,NULL},{"AI","sparkles",60,1,NULL}};
     PBItem tick[] = {{"已拷贝","",38,0,NULL}};
@@ -572,7 +597,7 @@ int main(int argc, char **argv) {
         assert(panel);
         pb_panel_set_wake(panel, TestWake, NULL);
 
-        PBStyle style = {28, 7, 13.5, 14, 6, 6, 0xf6f6f8ff, 0x1c1c1eff, 0x007affff, 0xffffffff, 0xffffffff, 1, 0, 0, 0, 0.96, 0, 0};
+        PBStyle style = {28, 7, 13.5, 14, 6, 6, 0xf6f6f8ff, 0x1c1c1eff, 0x007affff, 0xffffffff, 0xffffffff, 1, 0, 0, 0, 0.96, 0, 0, {0}, 0};
         PBItem items[] = {{"Test", "magnifyingglass", 90, 1, NULL}, {"Unavailable", "scissors", 116, 0, NULL}};
         pb_panel_show(panel, x, y, &style, items, 2);
         NSPanel *window = (__bridge NSPanel *)panel;
@@ -628,6 +653,7 @@ int main(int argc, char **argv) {
         AssertSettling(panel, window, x, y, style);
         AssertSecondRow(panel, window, x, y, style, reduceMotion);
         AssertFolding(panel, window, x, y, style, reduceMotion);
+        AssertGlow(panel, window, x, y, style, reduceMotion);
         assert(!app.active);
         pb_panel_show(panel, x, y, &style, items, 2);
         AssertReentrantOrdering(panel, window, x, y, &style, items);
@@ -642,7 +668,7 @@ int main(int argc, char **argv) {
         assert(!app.active && workspace.frontmostApplication.processIdentifier == before);
         pb_panel_destroy(panel);
         if (originalGetter) method_setImplementation(reduceMotionGetter, originalGetter);
-        printf("native panel: vibrancy glass, sliding hover pill, wake, rim, press/release, placement, focus, passive, swelling icons, settling, second row, folding, dismiss+reopen and nested ordering OK (Reduce Motion: %s)\n",
+        printf("native panel: vibrancy glass, sliding hover pill, wake, rim, press/release, placement, focus, passive, swelling icons, settling, second row, folding, edge light, dismiss+reopen and nested ordering OK (Reduce Motion: %s)\n",
                forceReduceMotion ? "on, process-local override" : (reduceMotion ? "on" : "off"));
     }
     return 0;

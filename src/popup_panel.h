@@ -31,6 +31,8 @@ typedef struct {
     double opacity;
     uint32_t magnify;       // icons swell under the pointer
     uint32_t second_row;    // grows out of another bar
+    uint32_t glow[6];       // light that runs once round the edge on arrival, tail to head
+    uint32_t glow_count;    // 0 = none
 } PBStyle;
 
 void *pb_panel_create(void);
