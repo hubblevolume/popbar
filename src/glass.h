@@ -39,6 +39,20 @@ static inline NSImage *PBRoundedMaskImage(NSSize size, CGFloat radius) {
     return mask;
 }
 
+// The same shape for glass that changes its size: only the corners are drawn, once.
+static inline NSImage *PBStretchingMaskImage(CGFloat radius) {
+    CGFloat r = MAX(1, ceil(radius)), side = 2 * r + 1;
+    NSImage *mask = [NSImage imageWithSize:NSMakeSize(side, side) flipped:NO
+        drawingHandler:^BOOL(NSRect bounds) {
+            [NSColor.blackColor setFill];
+            [PBRoundedRect(bounds, radius) fill];
+            return YES;
+        }];
+    mask.capInsets = NSEdgeInsetsMake(r, r, r, r);
+    mask.resizingMode = NSImageResizingModeStretch;
+    return mask;
+}
+
 // Configure SF Symbols at their on-screen point size, not at the resolution of
 // an intermediate image. Broad, sparse symbols and dense stacked documents
 // need different optical sizes to look equally weighted in the same slot.

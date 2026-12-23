@@ -395,7 +395,7 @@ fn actions(ui: &mut Ui, prefs: &mut Prefs, settings: &mut Settings, pal: &Palett
     ui.horizontal(|ui| {
         minor(
             ui,
-            format!("拖动调整浮条命令的顺序 · 已启用 {enabled}/{n}"),
+            format!("拖动调整顺序 · 已启用 {enabled}/{n}，浮条只显示当前能用的"),
             pal,
         )
         .on_hover_text(
@@ -1196,13 +1196,22 @@ fn appearance(
                 true,
                 pal,
             );
+            cols[1].add_space(6.0);
+            changed |= toggle(
+                &mut cols[1],
+                "指向时放大",
+                "像 Dock 一样鼓起",
+                &mut settings.magnify,
+                true,
+                pal,
+            );
         });
         if prefs.spectrum.is_none() {
             rule(ui, pal);
             ui.horizontal(|ui| {
                 label(ui, "实时预览", pal);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    minor(ui, "悬停预览条可体验滑动高亮", pal);
+                    minor(ui, "选中普通文字时 · 把指针移上去试试", pal);
                 });
             });
             preview_well(ui, settings, extensions, pal);
@@ -1227,7 +1236,8 @@ fn preview_well(ui: &mut Ui, settings: &Settings, extensions: &[Extension], pal:
     let mut items: Vec<_> = settings
         .actions
         .iter()
-        .filter(|a| a.enabled)
+        // As for a few ordinary words, which is what gets selected most.
+        .filter(|a| a.enabled && crate::model::applies(a.id, "示例选区", false))
         .map(|a| BarItem {
             title: a.id.title().into(),
             glyph: Glyph::from(a.id),
@@ -1238,11 +1248,11 @@ fn preview_well(ui: &mut Ui, settings: &Settings, extensions: &[Extension], pal:
     items.extend(
         extensions
             .iter()
-            .filter(|ext| settings.extension_enabled(&ext.identifier))
+            .filter(|ext| settings.extension_enabled(&ext.identifier) && ext.runnable())
             .map(|ext| BarItem {
                 title: ext.name.clone(),
                 glyph: Glyph::extension(&ext.identifier),
-                enabled: ext.runnable(),
+                enabled: true,
                 shortcut: None,
             }),
     );
@@ -1250,7 +1260,7 @@ fn preview_well(ui: &mut Ui, settings: &Settings, extensions: &[Extension], pal:
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
-            "尚未启用任何操作",
+            "选中普通文字时没有可用的操作",
             FontId::proportional(theme::TEXT_LABEL),
             pal.weak,
         );

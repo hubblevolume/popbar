@@ -2,6 +2,7 @@
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
 #include "glass.h"
+#import "bar_lens.h"
 #include "popup_panel.h"
 
 uint32_t pb_symbol_rgba_at_size(const char *symbol, uint8_t *rgba, size_t pixels, double points) {
@@ -50,6 +51,9 @@ uint32_t pb_symbol_rgba(const char *symbol, uint8_t *rgba, size_t pixels) {
 
 @class PBPopupButton;
 
+// How long the pointer rests on an item before its second row opens.
+static const CFTimeInterval PBSettleTime = 0.13;
+
 @interface PBPopupView : NSView
 @property(nonatomic, strong) PBBackdropView *backdropView;
 @property(nonatomic, strong) CALayer *tintLayer;
@@ -62,6 +66,18 @@ uint32_t pb_symbol_rgba(const char *symbol, uint8_t *rgba, size_t pixels) {
 @property(nonatomic) BOOL pillVisible;
 @property(nonatomic) CGFloat radius;
 @property(nonatomic) uint32_t materialMode;
+@property(nonatomic, strong) PBLens *lens;
+@property(nonatomic) CGFloat pointerX;
+@property(nonatomic) CGFloat swell; // hover size of an icon that stays inside the glass
+@property(nonatomic, weak) PBPopupButton *heldButton;
+@property(nonatomic) BOOL down; // the bar grows downwards, away from the text above it
+@property(nonatomic, strong) CALayer *tick;
+@property(nonatomic) CGFloat tickHome;
+// The outer part of a second row, which shows what a command would do.
+@property(nonatomic) CGFloat rowHeight;
+@property(nonatomic, strong) NSTextField *detailView;
+@property(nonatomic, strong) CALayer *detailLine;
+- (void)showDetail:(NSString *)detail;
 - (BOOL)containsPoint:(NSPoint)point;
 - (void)updateRim;
 - (void)updateHoverForButton:(PBPopupButton *)button hovered:(BOOL)hovered pressed:(BOOL)pressed animated:(BOOL)animated;
@@ -163,9 +179,36 @@ static void PBTransition(CALayer *layer, NSString *property, NSString *key,
 @property(nonatomic, strong) NSTextField *labelView;
 @property(nonatomic, strong) NSColor *foreground;
 @property(nonatomic, strong) NSColor *hoverText;
+@property(nonatomic, copy) NSString *detail;
+- (void)setPointerHovered:(BOOL)hovered;
 - (void)prepareAtWindowPoint:(NSPoint)point;
 - (void)applyVisualHovered:(BOOL)hovered pressed:(BOOL)pressed duration:(CFTimeInterval)duration;
 - (void)setInkPressed:(BOOL)pressed;
+@end
+
+// Takes the clicks on the part of a swollen icon that has left the glass, and nothing else.
+@interface PBCatcher : NSPanel
+- (void)standOver:(PBPopupButton *)button rise:(CGFloat)rise;
+@end
+@interface PBCatcherView : NSView
+@property(nonatomic, weak) PBPopupButton *button;
+@end
+
+@interface PBPopupPanel : NSPanel
+@property(nonatomic) int32_t click;
+@property(nonatomic) int32_t settled;
+@property(nonatomic) NSUInteger generation;
+@property(nonatomic, copy) NSString *signature; // the commands or words on show
+@property(nonatomic) void (*wake)(void *);
+@property(nonatomic) void *wakeContext;
+@property(nonatomic, strong) PBCatcher *catcher;
+@property(nonatomic, readonly) NSRect restingFrame;
+- (void)recordClick:(NSButton *)sender;
+- (void)pointer:(NSPoint)at on:(PBPopupButton *)button entered:(BOOL)entered;
+- (void)pointerLeft:(PBPopupButton *)button;
+- (void)forgetPointer;
+- (void)glideTo:(NSRect)target seconds:(CFTimeInterval)seconds;
+- (void)clearMotion;
 @end
 
 @interface PBPopupButtonCell : NSButtonCell
@@ -214,7 +257,7 @@ static void PBTransition(CALayer *layer, NSString *property, NSString *key,
     CALayer *glyph = _glyphView.layer;
     if (!glyph) return;
     PBTransition(glyph, @"transform", @"popbar.glyphPose", nil,
-                 PBGlyphPose(glyph, lifted ? 1.0 : 0.0, lifted ? 1.05 : 1.0),
+                 PBGlyphPose(glyph, lifted ? 1.0 : 0.0, lifted ? ((PBPopupView *)self.superview).swell : 1.0),
                  duration, YES);
 }
 
@@ -279,9 +322,24 @@ static void PBTransition(CALayer *layer, NSString *property, NSString *key,
         [bar updateHoverForButton:nil hovered:NO pressed:NO animated:YES];
     }
 }
-- (void)mouseEntered:(NSEvent *)event { [self setPointerHovered:[self containsWindowPoint:event.locationInWindow]]; }
-- (void)mouseMoved:(NSEvent *)event { [self setPointerHovered:[self containsWindowPoint:event.locationInWindow]]; }
-- (void)mouseExited:(NSEvent *)event { (void)event; [self setPointerHovered:NO]; }
+- (void)pointerAt:(NSEvent *)event {
+    BOOL inside = [self containsWindowPoint:event.locationInWindow];
+    if (inside) ((PBPopupView *)self.superview).pointerX = event.locationInWindow.x;
+    BOOL entered = inside && !_hovered, left = !inside && _hovered;
+    [self setPointerHovered:inside];
+    PBPopupPanel *panel = (PBPopupPanel *)self.window;
+    if (![panel isKindOfClass:PBPopupPanel.class]) return;
+    if (inside) [panel pointer:event.locationInWindow on:self entered:entered];
+    else if (left) [panel pointerLeft:self];
+}
+- (void)mouseEntered:(NSEvent *)event { [self pointerAt:event]; }
+- (void)mouseMoved:(NSEvent *)event { [self pointerAt:event]; }
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    [self setPointerHovered:NO];
+    PBPopupPanel *panel = (PBPopupPanel *)self.window;
+    if ([panel isKindOfClass:PBPopupPanel.class]) [panel pointerLeft:self];
+}
 @end
 
 @implementation PBPopupView
@@ -325,16 +383,73 @@ static void PBTransition(CALayer *layer, NSString *property, NSString *key,
     }
     if (_backdropView) {
         _backdropView.frame = self.bounds;
-        _backdropView.maskImage = PBRoundedMaskImage(self.bounds.size, _radius);
+        if (!_backdropView.maskImage) _backdropView.maskImage = PBStretchingMaskImage(_radius);
+    }
+    if (_tick) _tick.position = CGPointMake(NSMidX(self.bounds) - _tickHome, 0);
+    if (_detailLine) {
+        CGFloat y = _down ? NSHeight(self.bounds) - _rowHeight : _rowHeight;
+        _detailLine.frame = CGRectMake(12, y - line / 2, MAX(0, NSWidth(self.bounds) - 24), line);
     }
     [CATransaction commit];
     if (path) CGPathRelease(path);
 }
 
+- (void)setFrameSize:(NSSize)size {
+    CGFloat grown = size.height - NSHeight(self.frame);
+    [super setFrameSize:size];
+    if (!_rimLayer) return;
+    // The row stays at the edge it grew from, and so does its highlight.
+    if (_down && grown != 0 && _hoverPillLayer) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        CGPoint at = _hoverPillLayer.position;
+        _hoverPillLayer.position = CGPointMake(at.x, at.y + grown);
+        [_hoverPillLayer removeAnimationForKey:@"popbar.pillPos"];
+        [CATransaction commit];
+    }
+    [self updateRim];
+}
+
+- (void)showDetail:(NSString *)detail {
+    PBPopupPanel *panel = (PBPopupPanel *)self.window;
+    if (!detail.length || !_detailView || ![panel isKindOfClass:PBPopupPanel.class] ||
+        [_detailView.stringValue isEqualToString:detail]) return;
+    if (_detailView.stringValue.length && !PBReduceMotion()) {
+        CATransition *fade = [CATransition animation];
+        fade.type = kCATransitionFade;
+        fade.duration = 0.12;
+        [_detailView.layer addAnimation:fade forKey:@"popbar.detail"];
+    }
+    _detailView.stringValue = detail;
+    _detailLine.opacity = 1;
+    CGFloat width = NSWidth(self.bounds) - 24;
+    CGFloat line = ceil([@"字" sizeWithAttributes:@{NSFontAttributeName: _detailView.font}].height);
+    CGFloat text = MIN(ceil([_detailView.cell cellSizeForBounds:NSMakeRect(0, 0, width, 1e4)].height), 3 * line + 2);
+    CGFloat height = _rowHeight + text + 14;
+    _detailView.frame = NSMakeRect(12, _down ? NSHeight(self.bounds) - _rowHeight - 7 - text : _rowHeight + 7, width, text);
+    NSRect frame = panel.restingFrame;
+    if (_down) frame.origin.y = NSMaxY(frame) - height;
+    frame.size.height = height;
+    [panel glideTo:frame seconds:0.16];
+}
+
 - (void)updateHoverForButton:(PBPopupButton *)button hovered:(BOOL)hovered pressed:(BOOL)pressed animated:(BOOL)animated {
+    // While a second row is open, the item it belongs to stays lit.
+    if (!button && _heldButton) { button = _heldButton; hovered = YES; }
     BOOL active = button != nil && button.enabled && (hovered || pressed);
     BOOL motion = animated && !PBReduceMotion();
     _hoveredButton = active ? button : nil;
+    if (active && hovered && animated) [self showDetail:button.detail];
+    if (_lens && !PBReduceMotion() && self.window) {
+        NSInteger index = active ? (NSInteger)[_actionButtons indexOfObject:button] : -1;
+        CGFloat x = active && button == _heldButton && !NSPointInRect(NSMakePoint(_pointerX, NSMidY(button.frame)), button.frame)
+            ? NSMidX(button.frame) : _pointerX;
+        [_lens pointAt:x index:index pressed:pressed quiet:button == _heldButton over:self.window];
+        PBPopupPanel *panel = (PBPopupPanel *)self.window;
+        if (active && [panel isKindOfClass:PBPopupPanel.class]) [panel.catcher standOver:button rise:_lens.rise];
+        for (PBPopupButton *each in _actionButtons) [each applyVisualHovered:NO pressed:NO duration:0];
+        return;
+    }
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -404,21 +519,172 @@ static void PBTransition(CALayer *layer, NSString *property, NSString *key,
 }
 @end
 
-@interface PBPopupPanel : NSPanel
-@property(nonatomic) int32_t click;
-@property(nonatomic) NSUInteger generation;
-@property(nonatomic, copy) NSString *signature; // the commands or words on show
-@property(nonatomic) void (*wake)(void *);
-@property(nonatomic) void *wakeContext;
-- (void)recordClick:(NSButton *)sender;
+@implementation PBCatcher
+- (instancetype)init {
+    if (!(self = [super initWithContentRect:NSMakeRect(0, 0, 1, 1)
+        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+          backing:NSBackingStoreBuffered defer:YES])) return nil;
+    self.releasedWhenClosed = NO;
+    self.opaque = NO;
+    // Not quite clear: a fully clear window lets clicks through.
+    self.backgroundColor = [NSColor colorWithWhite:0.5 alpha:0.004];
+    self.hasShadow = NO;
+    self.ignoresMouseEvents = NO;
+    self.hidesOnDeactivate = NO;
+    self.acceptsMouseMovedEvents = YES;
+    self.animationBehavior = NSWindowAnimationBehaviorNone;
+    [self setAccessibilityElement:NO];
+    PBCatcherView *view = [[PBCatcherView alloc] initWithFrame:NSMakeRect(0, 0, 1, 1)];
+    self.contentView = view;
+    return self;
+}
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeMainWindow { return NO; }
+- (NSRect)constrainFrameRect:(NSRect)frame toScreen:(NSScreen *)screen { (void)screen; return frame; }
+- (void)standOver:(PBPopupButton *)button rise:(CGFloat)rise {
+    PBPopupView *bar = (PBPopupView *)button.superview;
+    NSRect slot = [button.window convertRectToScreen:[button convertRect:button.bounds toView:nil]];
+    slot.origin.y = bar.down ? NSMinY(slot) - rise : NSMaxY(slot);
+    slot.size.height = rise;
+    ((PBCatcherView *)self.contentView).button = button;
+    self.level = button.window.level;
+    self.collectionBehavior = button.window.collectionBehavior;
+    if (!NSEqualRects(self.frame, slot)) [self setFrame:slot display:NO];
+    if (!self.visible) [self orderFrontRegardless];
+}
 @end
 
-@implementation PBPopupPanel
+@implementation PBCatcherView {
+    NSTrackingArea *_tracking;
+}
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_tracking) return;
+    _tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect
+        owner:self userInfo:nil];
+    [self addTrackingArea:_tracking];
+}
+- (void)follow:(NSEvent *)event {
+    PBPopupView *bar = (PBPopupView *)_button.superview;
+    if (!bar.window) return;
+    bar.pointerX = NSMinX(self.window.frame) + event.locationInWindow.x - NSMinX(bar.window.frame);
+    [_button setPointerHovered:YES];
+    [bar updateHoverForButton:_button hovered:YES pressed:NO animated:YES];
+}
+- (void)mouseEntered:(NSEvent *)event { [self follow:event]; }
+- (void)mouseMoved:(NSEvent *)event { [self follow:event]; }
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    [_button setPointerHovered:NO];
+}
+- (void)mouseDown:(NSEvent *)event {
+    if (event.clickCount == 1) [_button setInkPressed:YES];
+}
+- (void)mouseUp:(NSEvent *)event {
+    PBPopupButton *button = _button;
+    if (!button || event.clickCount > 1) return;
+    [button setInkPressed:NO];
+    NSPoint at = [self convertPoint:event.locationInWindow fromView:nil];
+    NSRect reach = self.bounds;
+    // Letting go on the button itself counts as well.
+    BOOL down = ((PBPopupView *)button.superview).down;
+    reach.size.height += NSHeight(button.frame);
+    if (!down) reach.origin.y -= NSHeight(button.frame);
+    if (NSPointInRect(at, reach)) [(PBPopupPanel *)button.window recordClick:button];
+}
+@end
+@implementation PBPopupPanel {
+    NSTimer *_settling, *_gliding;
+    NSRect _glideTarget;
+    NSPoint _lastPointer;
+}
 - (BOOL)canBecomeKeyWindow { return NO; }
 - (BOOL)canBecomeMainWindow { return NO; }
 - (NSRect)constrainFrameRect:(NSRect)frame toScreen:(NSScreen *)screen {
     (void)screen;
     return frame;
+}
+
+// Report the item the pointer rests on. Passing over an item on the way to another, or to an
+// open second row, is no visit: moving outwards starts the wait again.
+- (void)pointer:(NSPoint)at on:(PBPopupButton *)button entered:(BOOL)entered {
+    PBPopupView *bar = (PBPopupView *)button.superview;
+    CGFloat outward = (at.y - _lastPointer.y) * (bar.down ? -1 : 1);
+    BOOL leaving = bar.heldButton && bar.heldButton != button && outward > 0 &&
+        outward > 0.3 * fabs(at.x - _lastPointer.x);
+    _lastPointer = at;
+    if (!entered && !(leaving && _settling)) return;
+    [_settling invalidate];
+    __weak PBPopupPanel *weak = self;
+    __weak PBPopupButton *item = button;
+    _settling = [NSTimer timerWithTimeInterval:PBSettleTime repeats:NO block:^(NSTimer *timer) {
+        PBPopupPanel *panel = weak;
+        PBPopupButton *settled = item;
+        if (!panel || panel->_settling != timer) return;
+        panel->_settling = nil;
+        if (!panel.visible || !settled || settled.superview != panel.contentView) return;
+        panel.settled = (int32_t)settled.tag;
+        if (panel.wake) panel.wake(panel.wakeContext);
+    }];
+    [NSRunLoop.mainRunLoop addTimer:_settling forMode:NSRunLoopCommonModes];
+}
+
+- (void)pointerLeft:(PBPopupButton *)button {
+    // Another button may already have taken over.
+    PBPopupView *bar = (PBPopupView *)button.superview;
+    if (bar.hoveredButton && bar.hoveredButton != button && bar.hoveredButton != bar.heldButton) return;
+    [self forgetPointer];
+}
+
+- (void)forgetPointer {
+    [_settling invalidate];
+    _settling = nil;
+}
+
+- (NSRect)restingFrame { return _gliding ? _glideTarget : self.frame; }
+
+- (void)stopGliding {
+    [_gliding invalidate];
+    _gliding = nil;
+}
+
+- (void)clearMotion {
+    [self forgetPointer];
+    [self stopGliding];
+    PBPopupView *bar = (PBPopupView *)self.contentView;
+    if ([bar isKindOfClass:PBPopupView.class]) [bar.lens stop];
+    [_catcher orderOut:nil];
+}
+
+// Change the real size of the glass, not a scaled picture of it.
+- (void)glideTo:(NSRect)target seconds:(CFTimeInterval)seconds {
+    [self stopGliding];
+    if (NSEqualRects(self.frame, target)) return;
+    if (PBReduceMotion() || seconds <= 0) {
+        [self setFrame:target display:YES];
+        [self invalidateShadow];
+        return;
+    }
+    NSRect from = self.frame;
+    CFTimeInterval start = CACurrentMediaTime();
+    _glideTarget = target;
+    __weak PBPopupPanel *weak = self;
+    _gliding = [NSTimer timerWithTimeInterval:1.0 / 120 repeats:YES block:^(NSTimer *timer) {
+        PBPopupPanel *panel = weak;
+        if (!panel || panel->_gliding != timer) { [timer invalidate]; return; }
+        CGFloat t = MIN(1, (CACurrentMediaTime() - start) / seconds), left = 1 - t;
+        CGFloat k = 1 - left * left * left;
+        NSRect now = NSMakeRect(NSMinX(from) + (NSMinX(target) - NSMinX(from)) * k,
+                                NSMinY(from) + (NSMinY(target) - NSMinY(from)) * k,
+                                NSWidth(from) + (NSWidth(target) - NSWidth(from)) * k,
+                                NSHeight(from) + (NSHeight(target) - NSHeight(from)) * k);
+        if (t >= 1) { [panel stopGliding]; now = target; }
+        [panel setFrame:now display:YES];
+        [panel invalidateShadow];
+    }];
+    [NSRunLoop.mainRunLoop addTimer:_gliding forMode:NSRunLoopCommonModes];
 }
 
 - (void)recordClick:(NSButton *)sender {
@@ -457,8 +723,11 @@ static NSTextField *PBLabel(NSString *title, NSFont *font, CGFloat x, CGFloat wi
     [label setAccessibilityElement:NO];
     CGFloat height = ceil(label.fittingSize.height);
     NSEdgeInsets insets = label.alignmentRectInsets;
-    label.frame = NSMakeRect(x - insets.left, centerY - height / 2,
-                             width + insets.left + insets.right, height);
+    // The cell keeps this much free on either side. In a frame as wide as the words, they
+    // would start late and look off centre.
+    const CGFloat cell = 2;
+    label.frame = NSMakeRect(x - insets.left - cell, centerY - height / 2,
+                             width + insets.left + insets.right + 2 * cell, height);
     return label;
 }
 
@@ -485,7 +754,11 @@ static PBPopupView *PBMakeBar(PBPopupPanel *panel, NSSize size, const PBStyle *s
         backdrop.blendingMode = NSVisualEffectBlendingModeBehindWindow;
         backdrop.material = darkGlass ? NSVisualEffectMaterialHUDWindow : NSVisualEffectMaterialPopover;
         backdrop.appearance = [NSAppearance appearanceNamed:(darkGlass ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua)];
+        backdrop.wantsLayer = YES;
         [bar addSubview:backdrop];
+        // AppKit keeps the layers of subviews after ours. Without this the blur would cover
+        // the tint and the highlight.
+        backdrop.layer.zPosition = -1;
         bar.backdropView = backdrop;
 
         // Thinner towards the top, where light would enter the glass.
@@ -526,6 +799,20 @@ static PBPopupView *PBMakeBar(PBPopupPanel *panel, NSSize size, const PBStyle *s
         ? style->font_size : NSFont.smallSystemFontSize;
     CGFloat fontSize = MAX(1, MIN(requestedSize, size.height * 0.65));
     NSFont *font = [NSFont systemFontOfSize:fontSize weight:NSFontWeightMedium];
+    bar.down = style->popup_under != 0;
+    bar.rowHeight = size.height;
+    if (style->passive == 2) {
+        CGFloat side = round(size.height * 0.46);
+        bar.tick = PBCheck(CGRectMake((size.width - side) / 2, (size.height - side) / 2, side, side), NO,
+                           foreground, MAX(panel.backingScaleFactor, 1), 0.10);
+        bar.tick.zPosition = 3;
+        bar.tickHome = size.width / 2;
+        [bar.layer addSublayer:bar.tick];
+        [bar setAccessibilityElement:YES];
+        [bar setAccessibilityRole:NSAccessibilityStaticTextRole];
+        [bar setAccessibilityLabel:PBString(items[0].title)];
+        return bar;
+    }
     if (style->passive) {
         BOOL done = [PBString(items[0].symbol) isEqualToString:@"checkmark"] && size.width > 60;
         CGFloat inset = done ? 26 : 8;
@@ -552,10 +839,36 @@ static PBPopupView *PBMakeBar(PBPopupPanel *panel, NSSize size, const PBStyle *s
     [bar.layer addSublayer:hoverPill];
     bar.hoverPillLayer = hoverPill;
 
+    // The row keeps to the edge next to the text while the outer part grows.
+    NSAutoresizingMaskOptions stay = bar.down ? NSViewMinYMargin : NSViewMaxYMargin;
+    BOOL swells = style->magnify != 0;
+    bar.swell = swells ? 1.16 : 1.05;
+    BOOL lens = swells && !style->show_labels && !style->second_row && !PBReduceMotion();
+    BOOL detailed = NO;
+    NSMutableArray<PBLensIcon *> *icons = [NSMutableArray arrayWithCapacity:count];
+
     CGFloat left = 0;
     for (size_t i = 0; i < count; ++i) {
         CGFloat width = items[i].width;
         if (width == 0) continue;
+        if (items[i].enabled == 2) {
+            BOOL done = [PBString(items[i].symbol) isEqualToString:@"checkmark"];
+            CGFloat inset = done ? 27 : 6;
+            NSTextField *words = PBLabel(PBString(items[i].title), font, left + inset,
+                                         MAX(0, width - inset - (done ? 4 : 6)), size.height / 2);
+            words.textColor = done ? foreground : [foreground colorWithAlphaComponent:0.62 * foreground.alphaComponent];
+            words.autoresizingMask = stay;
+            [words setAccessibilityElement:YES];
+            [bar addSubview:words];
+            if (done) {
+                CAShapeLayer *tick = PBCheck(CGRectMake(left + 11, (size.height - 13) / 2, 13, 13), NO, foreground,
+                                             MAX(panel.backingScaleFactor, 1), 0.06);
+                tick.zPosition = 3;
+                [bar.layer addSublayer:tick];
+            }
+            left += width;
+            continue;
+        }
         NSString *title = PBString(items[i].title);
         CGFloat centerY = size.height / 2;
         CGFloat side = MAX(0, MIN(style->icon_side, width - 4));
@@ -571,6 +884,9 @@ static PBPopupView *PBMakeBar(PBPopupPanel *panel, NSSize size, const PBStyle *s
         PBPopupButton *button = [[PBPopupButton alloc] initWithFrame:NSMakeRect(left, 0, width, size.height)];
         [button setButtonType:NSButtonTypeMomentaryChange];
         button.wantsLayer = YES;
+        button.autoresizingMask = stay;
+        button.detail = PBString(items[i].detail);
+        detailed |= button.detail.length > 0;
         button.bordered = NO;
         button.title = @"";
         button.foreground = foreground;
@@ -600,7 +916,39 @@ static PBPopupView *PBMakeBar(PBPopupPanel *panel, NSSize size, const PBStyle *s
         }
         [bar addSubview:button];
         [bar.actionButtons addObject:button];
+        PBLensIcon *icon = [[PBLensIcon alloc] init];
+        icon.slot = button.frame;
+        icon.rest = NSMakeRect(left + x, centerY - side / 2, side, side);
+        icon.symbol = PBString(items[i].symbol);
+        icon.title = title;
+        [icons addObject:icon];
+        lens &= side > 0 && button.enabled;
         left += width;
+    }
+    if (lens && icons.count) {
+        bar.lens = [[PBLens alloc] initWithIcons:icons style:style barSize:size];
+        __weak PBPopupView *weak = bar;
+        bar.lens.onActive = ^(BOOL active) {
+            for (PBPopupButton *button in weak.actionButtons) button.glyphView.hidden = active;
+            if (!active) [((PBPopupPanel *)weak.window).catcher orderOut:nil];
+        };
+        for (PBPopupButton *button in bar.actionButtons) button.toolTip = nil;
+    }
+    if (detailed) {
+        NSTextField *detail = [NSTextField wrappingLabelWithString:@""];
+        detail.font = [NSFont systemFontOfSize:fontSize weight:NSFontWeightRegular];
+        detail.textColor = foreground;
+        detail.selectable = NO;
+        detail.maximumNumberOfLines = 3;
+        detail.cell.truncatesLastVisibleLine = YES;
+        detail.wantsLayer = YES;
+        detail.autoresizingMask = stay;
+        [bar addSubview:detail];
+        bar.detailView = detail;
+        bar.detailLine = [CALayer layer];
+        bar.detailLine.backgroundColor = [foreground colorWithAlphaComponent:0.14].CGColor;
+        bar.detailLine.opacity = 0;
+        [bar.layer addSublayer:bar.detailLine];
     }
     return bar;
 }
@@ -615,7 +963,8 @@ static void PBResetPanelAlpha(PBPopupPanel *panel) {
 
 static void PBHideNow(PBPopupPanel *panel) {
     NSUInteger generation = ++panel.generation;
-    panel.click = -1;
+    panel.click = panel.settled = -1;
+    [panel clearMotion];
     panel.ignoresMouseEvents = YES;
     [panel orderOut:nil];
     PBResetPanelAlpha(panel);
@@ -628,7 +977,8 @@ void *pb_panel_create(void) {
         PBPopupPanel *panel = [[PBPopupPanel alloc] initWithContentRect:NSMakeRect(0, 0, 1, 1)
             styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
               backing:NSBackingStoreBuffered defer:YES];
-        panel.click = -1;
+        panel.click = panel.settled = -1;
+        panel.catcher = [[PBCatcher alloc] init];
         panel.releasedWhenClosed = NO;
         panel.becomesKeyOnlyIfNeeded = YES;
         panel.hidesOnDeactivate = NO;
@@ -658,6 +1008,7 @@ void pb_panel_destroy(void *handle) {
         panel.wake = NULL;
         panel.wakeContext = NULL;
         PBHideNow(panel);
+        [panel.catcher close];
         [panel close];
     }
 }
@@ -675,7 +1026,8 @@ void pb_panel_dismiss(void *handle) {
             return;
         }
         NSUInteger generation = ++panel.generation;
-        panel.click = -1;
+        panel.click = panel.settled = -1;
+        [panel clearMotion];
         panel.ignoresMouseEvents = YES;
         CALayer *barLayer = panel.contentView.layer;
         if (barLayer) {
@@ -722,13 +1074,18 @@ void pb_panel_show(void *handle, double x, double y, const PBStyle *style,
         BOOL entering = !panel.visible || panel.alphaValue < 0.99 || moved;
         BOOL passive = style->passive != 0;
         BOOL swapping = !entering && changed;
-        CGFloat oldWidth = NSWidth(panel.frame);
+        // A finished command folds the bar into a tick.
+        BOOL folding = style->passive == 2 && panel.visible && panel.alphaValue > 0.99 && !PBReduceMotion();
+        if (folding) entering = swapping = NO;
+        NSRect oldFrame = panel.frame;
+        CGFloat oldWidth = NSWidth(oldFrame);
         panel.signature = signature;
         NSUInteger generation = ++panel.generation;
         PBResetPanelAlpha(panel);
+        [panel clearMotion];
         PBPopupView *bar = PBMakeBar(panel, frame.size, style, items, count);
         if (panel.generation != generation) return;
-        panel.click = -1;
+        panel.click = panel.settled = -1;
         panel.ignoresMouseEvents = YES;
         [panel setFrame:frame display:NO];
         if (panel.generation != generation) return;
@@ -749,7 +1106,11 @@ void pb_panel_show(void *handle, double x, double y, const PBStyle *style,
         if (panel.generation != generation) return;
         [panel displayIfNeeded];
         if (panel.generation != generation) return;
-        if (entering && !PBReduceMotion() && bar.layer) {
+        if (folding) {
+            [panel setFrame:oldFrame display:NO];
+            if (panel.generation != generation) return;
+            [panel glideTo:frame seconds:0.20];
+        } else if (entering && !PBReduceMotion() && bar.layer) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             CALayer *layer = bar.layer;
@@ -757,7 +1118,11 @@ void pb_panel_show(void *handle, double x, double y, const PBStyle *style,
             [layer setValue:rest forKey:@"transform"];
             layer.opacity = 1.0;
             CASpringAnimation *scale = [CASpringAnimation animationWithKeyPath:@"transform"];
-            scale.fromValue = [NSValue valueWithCATransform3D:PBCenteredScaleTransform(layer, 0, 0.95)];
+            // A second row comes out of the bar it belongs to.
+            CGFloat rise = style->second_row ? (bar.down ? 9 : -9) : 0;
+            CATransform3D small = PBCenteredScaleTransform(layer, 0, style->second_row ? 0.90 : 0.95);
+            small.m42 += rise;
+            scale.fromValue = [NSValue valueWithCATransform3D:small];
             scale.toValue = rest;
             scale.mass = 1.0;
             scale.stiffness = 460.0;
@@ -774,6 +1139,7 @@ void pb_panel_show(void *handle, double x, double y, const PBStyle *style,
             CFTimeInterval delay = 0.02;
             for (PBPopupButton *button in bar.actionButtons) {
                 PBArrive(button.glyphView.layer, 0, button.isFlipped ? 5 : -5, delay);
+                if (style->second_row) PBArrive(button.labelView.layer, 0, bar.down ? 4 : -4, delay);
                 delay += 0.014;
             }
             [CATransaction commit];
@@ -809,4 +1175,44 @@ int32_t pb_panel_take_click(void *handle) {
     int32_t click = panel.click;
     panel.click = -1;
     return click;
+}
+
+int32_t pb_panel_take_settled(void *handle) {
+    if (!handle) return -1;
+    PBPopupPanel *panel = (__bridge PBPopupPanel *)handle;
+    int32_t settled = panel.settled;
+    panel.settled = -1;
+    return settled;
+}
+
+void pb_panel_hold(void *handle, int32_t index) {
+    if (!handle) return;
+    @autoreleasepool {
+        PBPopupPanel *panel = (__bridge PBPopupPanel *)handle;
+        PBPopupView *bar = (PBPopupView *)panel.contentView;
+        if (!panel.visible || ![bar isKindOfClass:PBPopupView.class]) return;
+        PBPopupButton *held = nil;
+        for (PBPopupButton *button in bar.actionButtons) if (button.tag == index) held = button;
+        if (bar.heldButton == held) return;
+        PBPopupButton *before = bar.heldButton, *hovered = bar.hoveredButton;
+        bar.heldButton = held;
+        // Letting go puts out an item that only its second row kept lit.
+        BOOL under = NO;
+        if (hovered && NSPointInRect(panel.mouseLocationOutsideOfEventStream, hovered.frame)) under = YES;
+        PBPopupButton *lit = hovered && (hovered != before || under) ? hovered : nil;
+        [bar updateHoverForButton:lit hovered:lit != nil pressed:NO animated:YES];
+    }
+}
+
+uint32_t pb_panel_frame(void *handle, double *frame) {
+    if (!handle || !frame) return 0;
+    PBPopupPanel *panel = (__bridge PBPopupPanel *)handle;
+    NSScreen *primary = NSScreen.screens.firstObject;
+    if (!panel.visible || !primary) return 0;
+    NSRect at = panel.restingFrame;
+    frame[0] = NSMinX(at) - NSMinX(primary.frame);
+    frame[1] = NSMaxY(primary.frame) - NSMaxY(at);
+    frame[2] = NSWidth(at);
+    frame[3] = NSHeight(at);
+    return 1;
 }

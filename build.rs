@@ -16,6 +16,7 @@ fn main() {
         _ => panic!("PopBar needs a macOS target"),
     };
     for header in [
+        "src/bar_lens.h",
         "src/glass.h",
         "src/popup_panel.h",
         "src/result_panel.h",
@@ -25,6 +26,7 @@ fn main() {
     }
     let mut objects = Vec::new();
     for source in [
+        "src/bar_lens.m",
         "src/borrow.m",
         "src/mac.m",
         "src/net.m",

@@ -15,6 +15,7 @@ struct Item {
     symbol: *const c_char,
     width: f64,
     enabled: u32,
+    detail: *const c_char,
 }
 
 #[repr(C)]
@@ -35,6 +36,8 @@ struct Style {
     material_mode: u32,
     popup_under: u32,
     opacity: f64,
+    magnify: u32,
+    second_row: u32,
 }
 
 extern "C" {
@@ -98,6 +101,10 @@ extern "C" {
         count: usize,
     );
     fn pb_panel_take_click(handle: *mut c_void) -> i32;
+    fn pb_panel_take_settled(handle: *mut c_void) -> i32;
+    fn pb_panel_hold(handle: *mut c_void, index: i32);
+    fn pb_panel_frame(handle: *mut c_void, frame: *mut f64) -> u32;
+    fn pb_lens_weight(slots: f64) -> f64;
 }
 
 pub extern "C" fn wake_egui(context: *mut c_void) {
@@ -415,89 +422,174 @@ pub struct Panel {
     _main_thread: PhantomData<Rc<()>>,
 }
 
+/// One item of a bar as AppKit gets it. `state` is 0 for unavailable, 1 for a button and 2
+/// for words that are not a button.
+struct Cell {
+    title: CString,
+    symbol: &'static CStr,
+    width: f32,
+    state: u32,
+    detail: CString,
+}
+
+impl Cell {
+    fn words(title: &str, state: u32, font_size: f32) -> Self {
+        let title = cstring(title);
+        let width = (label_width(&title, font_size) + 28.0).clamp(48.0, 540.0);
+        Self {
+            title,
+            symbol: c"",
+            width,
+            state,
+            detail: CString::default(),
+        }
+    }
+}
+
+/// An item of a second row.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Word {
+    pub title: String,
+    /// Plain words, such as a count, are not a button.
+    pub button: bool,
+    /// What choosing it would give, shown while the pointer is on it.
+    pub detail: String,
+}
+
+impl Word {
+    pub fn button(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            button: true,
+            detail: String::new(),
+        }
+    }
+}
+
+/// How a bar looks, apart from what is in it.
+#[derive(Clone, Copy)]
+pub struct Look {
+    pub cfg: PopupConfig,
+    pub colors: BarColors,
+    pub labels: bool,
+    pub magnify: bool,
+    /// The bar sits below the text and grows downwards.
+    pub below: bool,
+}
+
 pub struct PanelContent {
-    items: Vec<(CString, &'static std::ffi::CStr, f32, bool)>,
+    cells: Vec<Cell>,
     style: Style,
     pub size: Vec2,
 }
 
 impl PanelContent {
-    pub fn actions(
-        items: &[BarItem],
-        cfg: &PopupConfig,
-        colors: BarColors,
-        labels: bool,
-        max_width: f32,
-        popup_under: bool,
-    ) -> Self {
+    pub fn actions(items: &[BarItem], look: &Look, max_width: f32) -> Self {
         let titles: Vec<_> = items.iter().map(|item| cstring(&item.title)).collect();
-        let layout = RowLayout::new(cfg, items.len(), labels, max_width, |i| {
-            label_width(&titles[i], cfg.font_size)
+        let layout = RowLayout::new(&look.cfg, items.len(), look.labels, max_width, |i| {
+            label_width(&titles[i], look.cfg.font_size)
         });
-        let style = style(cfg, colors, layout.labels, false, popup_under);
-        let items = items
+        let mut style = style(look);
+        style.show_labels = u32::from(layout.labels);
+        style.magnify = u32::from(look.magnify);
+        let cells = items
             .iter()
             .zip(titles)
             .zip(layout.widths)
-            .map(|((item, title), width)| (title, item.glyph.symbol(), width, item.enabled))
+            .map(|((item, title), width)| Cell {
+                title,
+                symbol: item.glyph.symbol(),
+                width,
+                state: u32::from(item.enabled),
+                detail: CString::default(),
+            })
             .collect();
         Self {
-            items,
+            cells,
             style,
             size: layout.size,
         }
     }
 
-    pub fn words(
-        words: impl Iterator<Item = (String, bool)>,
-        cfg: &PopupConfig,
-        colors: BarColors,
-        max_width: f32,
-        passive: bool,
-        popup_under: bool,
-    ) -> Self {
-        let style = style(cfg, colors, true, passive, popup_under);
-        let items = words
-            .map(|(word, enabled)| {
-                let title = cstring(&word);
-                let width = (label_width(&title, cfg.font_size) + 28.0).clamp(48.0, 540.0);
-                (title, c"", width, enabled)
+    /// Worded choices that open beside the bar.
+    pub fn second_row(words: &[Word], look: &Look, max_width: f32) -> Self {
+        const PREVIEW_WIDTH: f32 = 250.0;
+        let mut style = style(look);
+        style.second_row = 1;
+        let mut cells: Vec<_> = words
+            .iter()
+            .map(|word| Cell {
+                detail: CString::new(word.detail.replace('\0', "")).unwrap_or_default(),
+                ..Cell::words(&word.title, 2 - u32::from(word.button), look.cfg.font_size)
             })
             .collect();
-        Self::fit(items, style, max_width)
-    }
-
-    /// A passing message; a finished one starts with a tick that draws itself.
-    pub fn notice(
-        message: String,
-        done: bool,
-        cfg: &PopupConfig,
-        colors: BarColors,
-        max_width: f32,
-        popup_under: bool,
-    ) -> Self {
-        let words = std::iter::once((message, false));
-        let mut content = Self::words(words, cfg, colors, f32::INFINITY, true, popup_under);
-        if done {
-            content.items[0].1 = c"checkmark";
-            content.items[0].2 += 14.0;
+        // Two short words would leave no room to read a result.
+        let width: f32 = cells.iter().map(|cell| cell.width).sum();
+        if words.iter().any(|word| !word.detail.is_empty()) && width < PREVIEW_WIDTH {
+            let extra = (PREVIEW_WIDTH - width) / cells.len() as f32;
+            cells.iter_mut().for_each(|cell| cell.width += extra);
         }
-        Self::fit(content.items, content.style, max_width)
+        Self::fit(cells, style, max_width)
     }
 
-    fn fit(
-        mut items: Vec<(CString, &'static std::ffi::CStr, f32, bool)>,
-        style: Style,
-        max_width: f32,
-    ) -> Self {
-        let width: f32 = items.iter().map(|item| item.2).sum();
+    /// A passing message.
+    pub fn notice(message: &str, look: &Look, max_width: f32) -> Self {
+        let mut style = style(look);
+        style.passive = 1;
+        let cells = vec![Cell::words(message, 0, look.cfg.font_size)];
+        Self::fit(cells, style, max_width)
+    }
+
+    /// A passing message about something done; it starts with a tick that draws itself.
+    pub fn done(message: &str, look: &Look, max_width: f32) -> Self {
+        let mut content = Self::notice(message, look, f32::INFINITY);
+        content.cells[0].symbol = c"checkmark";
+        content.cells[0].width += 14.0;
+        Self::fit(content.cells, content.style, max_width)
+    }
+
+    /// Only the tick; the message is for VoiceOver.
+    pub fn tick(message: &str, look: &Look) -> Self {
+        let mut style = style(look);
+        style.passive = 2;
+        let mut cell = Cell::words(message, 0, look.cfg.font_size);
+        cell.width = (look.cfg.button_height * 1.35).round();
+        Self::fit(vec![cell], style, f32::INFINITY)
+    }
+
+    /// Something done that one button takes back.
+    pub fn undo(message: &str, look: &Look, max_width: f32) -> Self {
+        let mut done = Cell::words(message, 2, look.cfg.font_size);
+        done.symbol = c"checkmark";
+        done.width += 6.0;
+        let cells = vec![done, Cell::words("撤销", 1, look.cfg.font_size)];
+        Self::fit(cells, style(look), max_width)
+    }
+
+    /// Where the middle of each item is, from the left edge.
+    pub fn centers(&self) -> Vec<f32> {
+        let mut left = 0.0;
+        let center = |cell: &Cell| {
+            left += cell.width;
+            left - cell.width / 2.0
+        };
+        self.cells.iter().map(center).collect()
+    }
+
+    /// Which side of the text the bar ended up on, and so which way it grows.
+    pub fn set_below(&mut self, below: bool) {
+        self.style.popup_under = u32::from(below);
+    }
+
+    fn fit(mut cells: Vec<Cell>, style: Style, max_width: f32) -> Self {
+        let width: f32 = cells.iter().map(|cell| cell.width).sum();
         if width > max_width {
-            for item in &mut items {
-                item.2 *= max_width / width;
+            for cell in &mut cells {
+                cell.width *= max_width / width;
             }
         }
         Self {
-            items,
+            cells,
             size: Vec2::new(width.min(max_width), style.height as f32),
             style,
         }
@@ -519,13 +611,14 @@ impl Panel {
 
     pub fn show(&mut self, at: Pos2, content: &PanelContent) {
         let items: Vec<_> = content
-            .items
+            .cells
             .iter()
-            .map(|(title, symbol, width, enabled)| Item {
-                title: title.as_ptr(),
-                symbol: symbol.as_ptr(),
-                width: f64::from(*width),
-                enabled: u32::from(*enabled),
+            .map(|cell| Item {
+                title: cell.title.as_ptr(),
+                symbol: cell.symbol.as_ptr(),
+                width: f64::from(cell.width),
+                enabled: cell.state,
+                detail: cell.detail.as_ptr(),
             })
             .collect();
         // The native view copies all labels and style values during this call.
@@ -552,6 +645,27 @@ impl Panel {
     pub fn take_click(&mut self) -> Option<usize> {
         usize::try_from(unsafe { pb_panel_take_click(self.handle.as_ptr()) }).ok()
     }
+
+    /// The item the pointer has just come to rest on.
+    pub fn take_settled(&mut self) -> Option<usize> {
+        usize::try_from(unsafe { pb_panel_take_settled(self.handle.as_ptr()) }).ok()
+    }
+
+    /// Keep an item lit while its second row is open.
+    pub fn hold(&mut self, index: Option<usize>) {
+        let index = index.map_or(-1, |index| index as i32);
+        unsafe { pb_panel_hold(self.handle.as_ptr(), index) }
+    }
+
+    /// Where the panel is now, on the same scale as the pointer.
+    pub fn frame(&self) -> Option<Rect> {
+        let mut frame = [0.0; 4];
+        if unsafe { pb_panel_frame(self.handle.as_ptr(), frame.as_mut_ptr()) } == 0 {
+            return None;
+        }
+        let [x, y, w, h] = frame.map(|n| n as f32);
+        Some(Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h)))
+    }
 }
 
 impl Drop for Panel {
@@ -563,13 +677,8 @@ impl Drop for Panel {
     }
 }
 
-fn style(
-    cfg: &PopupConfig,
-    colors: BarColors,
-    labels: bool,
-    passive: bool,
-    popup_under: bool,
-) -> Style {
+fn style(look: &Look) -> Style {
+    let Look { cfg, colors, .. } = look;
     Style {
         height: f64::from(cfg.button_height),
         radius: f64::from(cfg.corner_radius),
@@ -582,12 +691,19 @@ fn style(
         foreground: rgba(colors.fg),
         highlight: rgba(colors.accent),
         highlight_text: rgba(colors.hover_fg),
-        show_labels: u32::from(labels),
-        passive: u32::from(passive),
+        show_labels: 1,
+        passive: 0,
         material_mode: colors.material_mode,
-        popup_under: u32::from(popup_under),
+        popup_under: u32::from(look.below),
         opacity: f64::from(colors.opacity),
+        magnify: 0,
+        second_row: 0,
     }
+}
+
+/// How much an icon swells when the pointer is this many slots away, from 0 to 1.
+pub fn lens_weight(slots: f32) -> f32 {
+    unsafe { pb_lens_weight(f64::from(slots)) as f32 }
 }
 
 fn label_width(label: &CString, points: f32) -> f32 {

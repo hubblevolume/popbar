@@ -8,12 +8,12 @@ use crate::extensions::{self, Extension};
 use crate::icons::Glyph;
 use crate::lens::{self, Kind, Sample};
 use crate::mac::{
-    self, GlobalHotkey, Guess, Hotkey, Panel, PanelContent, StatusCommand, StatusItem,
+    self, GlobalHotkey, Guess, Hotkey, Look, Panel, PanelContent, StatusCommand, StatusItem, Word,
 };
-use crate::model::{self, ActionId, ActionKey, HotkeyPreset, Settings};
+use crate::model::{self, applies, ActionId, ActionKey, HotkeyPreset, Settings};
 use crate::prefs::{self, Prefs, Section};
 use crate::selectionwatch::{self, Change as SelectionChange, EditAction, Source};
-use crate::textops::{Count, TextOp};
+use crate::textops::{self, Count, TextOp};
 use crate::theme::{self, fade, Palette};
 use crate::widgets;
 use crate::word;
@@ -92,6 +92,24 @@ enum FloatChoice {
     Suggestion(Guess),
     TextOp(TextOp),
     AiCommand(ai::Command),
+    Undo,
+}
+
+/// What AI, Text or Spelling has to offer for a selection.
+enum SecondRow {
+    Open(Vec<Word>, Vec<Option<FloatChoice>>),
+    /// There is only one thing to choose, so a click does it.
+    Run(ai::Command),
+    /// No interface has been added yet.
+    Settings,
+    Say(&'static str),
+}
+
+/// A second row that is open beside the bar.
+struct Flyout {
+    /// The item of the bar it belongs to.
+    parent: usize,
+    choices: Vec<Option<FloatChoice>>,
 }
 
 /// How a changed text reached the person.
@@ -147,6 +165,15 @@ struct FloatBar {
     bounds: Rect,
     expires: Instant,
     choices: Vec<Option<FloatChoice>>,
+    /// The middle of each item on screen.
+    centers: Vec<f32>,
+    /// The bar sits below the text and grows downwards.
+    below: bool,
+    flyout: Option<Flyout>,
+    /// The item that was chosen, where a tick gathers the bar.
+    clicked: Option<usize>,
+    /// It offers to take a replacement back.
+    undo: bool,
     pending_edit: bool,
     /// The replacement on its way, to copy instead if the source app cannot take it.
     replacement: Option<String>,
@@ -164,19 +191,64 @@ impl FloatBar {
     /// The first moment covers a key that came down just before the bar did.
     fn still_copying(&self, copy_keys_down: bool, now: Instant) -> bool {
         self.source.is_none()
-            && self.first_row()
+            && self.flyout.is_none()
             && (copy_keys_down || now < self.shown + Duration::from_millis(250))
     }
 
-    /// How long the pointer may stay away from the bar.
-    fn patience(&self) -> Duration {
-        Duration::from_millis(if self.first_row() { 500 } else { 1400 })
+    fn new(
+        text: String,
+        pid: u32,
+        source: Option<Source>,
+        anchor: Pos2,
+        screen: Option<Rect>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            text,
+            pid,
+            source,
+            anchor,
+            screen,
+            bounds: Rect::NOTHING,
+            expires: now + Duration::from_secs(8),
+            choices: Vec::new(),
+            centers: Vec::new(),
+            below: false,
+            flyout: None,
+            clicked: None,
+            undo: false,
+            pending_edit: false,
+            replacement: None,
+            action_status: None,
+            pressed: clipwatch::mouse_presses(),
+            key_presses: clipwatch::key_presses(),
+            outside_since: None,
+            starting_pointer: clipwatch::pointer().map(pointer_pos),
+            shown: now,
+        }
     }
 
-    fn first_row(&self) -> bool {
-        let action =
-            |choice: &Option<FloatChoice>| matches!(choice, None | Some(FloatChoice::Action(_)));
-        self.choices.iter().all(action)
+    /// Whether a click here belongs to the bar, its second row or a swollen icon.
+    fn takes_click(&self, at: Pos2, row: Option<Rect>) -> bool {
+        let mut bar = self.bounds;
+        if self.below {
+            bar.max.y += rise(bar.height());
+        } else {
+            bar.min.y -= rise(bar.height());
+        }
+        bar.contains(at) || row.is_some_and(|row| row.contains(at))
+    }
+
+    /// Whether the pointer is still about the bar: near it, its second row, the way between
+    /// them, or the text.
+    fn keeps(&self, at: Pos2, row: Option<Rect>) -> bool {
+        let mut reach = self.bounds;
+        reach.extend_with(self.anchor);
+        if let Some(row) = row {
+            reach = reach.union(row);
+        }
+        reach.expand(40.0).contains(at)
+            || self.starting_pointer.is_some_and(|p| p.distance(at) < 16.0)
     }
 }
 
@@ -221,6 +293,7 @@ pub struct PopBarApp {
     clip_watch: Option<clipwatch::Watcher>,
     own_clipboard: Option<i64>,
     panel: Option<Panel>,
+    row_panel: Option<Panel>,
     float: Option<FloatBar>,
     assist: Assist,
     selection_watch: Option<selectionwatch::Watcher>,
@@ -353,6 +426,7 @@ impl PopBarApp {
             clip_watch: None,
             own_clipboard: None,
             panel: None,
+            row_panel: None,
             float: None,
             assist: Assist::default(),
             selection_watch: None,
@@ -1193,31 +1267,30 @@ impl PopBarApp {
         let mut keys = Vec::new();
         let mut items = Vec::new();
         for (id, enabled) in self.settings.ordered_actions() {
-            if !enabled {
+            // Only what suits the selection, in the order chosen in the settings: Open Link
+            // appears for a link and stays out of the way otherwise.
+            if !enabled || !applies(id, text, editable) {
                 continue;
             }
-            // Every enabled action keeps its place in the bar; when the
-            // selection doesn't suit it (Open Link without a link, Reveal in
-            // Finder without a path) it is drawn disabled instead of being
-            // dropped, so the bar always matches the settings preview.
             keys.push(ActionKey::Builtin(id));
             items.push(bar::BarItem {
                 title: id.title().to_owned(),
                 glyph: Glyph::from(id),
-                enabled: applies(id, text, editable),
+                enabled: true,
                 shortcut: id.shortcut(),
             });
         }
         if !text.trim().is_empty() {
             for extension in &self.extensions {
-                if !self.settings.extension_enabled(&extension.identifier) {
+                if !self.settings.extension_enabled(&extension.identifier) || !extension.runnable()
+                {
                     continue;
                 }
                 keys.push(ActionKey::Extension(extension.identifier.clone()));
                 items.push(bar::BarItem {
                     title: extension.name.clone(),
                     glyph: Glyph::extension(&extension.identifier),
-                    enabled: extension.runnable(),
+                    enabled: true,
                     shortcut: None,
                 });
             }
@@ -1318,18 +1391,26 @@ impl PopBarApp {
 
         // Consume the click from the exact button list displayed by the panel
         // before processing a new selection. Edits still revalidate on the worker.
+        let settled = self.panel.as_mut().and_then(Panel::take_settled);
         let click = self.panel.as_mut().and_then(Panel::take_click);
-        let choice = self
-            .float
-            .as_ref()
-            .and_then(|float| float.choices.get(click?))
-            .cloned()
-            .flatten();
+        let row_click = self.row_panel.as_mut().and_then(Panel::take_click);
+        let choice = self.float.as_mut().and_then(|float| {
+            if let Some(index) = click {
+                float.clicked = Some(index);
+                return float.choices.get(index).cloned().flatten();
+            }
+            let row = float.flyout.as_ref()?;
+            let choice = row.choices.get(row_click?).cloned().flatten();
+            float.clicked = Some(row.parent);
+            choice
+        });
         if let Some(choice) = choice {
             self.perform_external(ctx, choice, now);
+        } else if let Some(index) = settled {
+            self.pointer_settled(ctx, index, now);
         }
-        if let Some((token, message, ok)) = update.reply {
-            self.edit_replied(ctx, token, message, ok, now);
+        if let Some(reply) = update.reply {
+            self.edit_replied(ctx, &reply, now);
         }
         if let Some((token, outcome)) = update.checked {
             self.selection_checked(ctx, token, outcome, now);
@@ -1381,10 +1462,9 @@ impl PopBarApp {
                 return;
             }
             Some(SelectionChange::Cleared)
-                if self
-                    .float
-                    .as_ref()
-                    .is_some_and(|float| float.source.is_some() && !float.choices.is_empty()) =>
+                if self.float.as_ref().is_some_and(|float| {
+                    float.source.is_some() && !float.choices.is_empty() && !float.undo
+                }) =>
             {
                 self.close_float()
             }
@@ -1431,10 +1511,7 @@ impl PopBarApp {
                 return;
             }
             if self.float.as_ref().is_some_and(|f| !f.choices.is_empty()) {
-                self.float = None;
-                if let Some(panel) = &mut self.panel {
-                    panel.dismiss();
-                }
+                self.close_float();
                 return;
             }
             if let Some(anchor) = clipwatch::pointer() {
@@ -1462,51 +1539,24 @@ impl PopBarApp {
                         )
                     })
                 });
-                let cfg = model::PopupConfig::update(self.settings.popup_size);
-                let mut colors =
-                    bar::colors(&self.settings, matches!(ctx.theme(), egui::Theme::Dark));
-                colors.material_mode = 2;
-                let content = PanelContent::words(
-                    std::iter::once(("先复制或选中一段文字".to_owned(), false)),
-                    &cfg,
-                    colors,
-                    max_width(screen),
-                    true,
-                    self.settings.popup_under,
-                );
-                let pos = float_window_pos(
-                    anchor_pos,
-                    content.size,
-                    screen,
-                    self.settings.popup_under,
-                    cfg.pointer_distance,
-                );
-                let panel = self
-                    .panel
-                    .get_or_insert_with(|| Panel::new(ctx.clone()).expect("panel"));
-                panel.show(pos, &content);
-                self.float = Some(FloatBar {
-                    text: String::new(),
-                    pid: foreground.unwrap_or(0),
-                    source: None,
-                    anchor: anchor_pos,
-                    screen,
-                    bounds: Rect::from_min_size(pos, content.size),
-                    expires: now + Duration::from_millis(1600),
-                    choices: Vec::new(),
-                    pending_edit: false,
-                    replacement: None,
-                    action_status: None,
-                    pressed: clipwatch::mouse_presses(),
-                    key_presses: clipwatch::key_presses(),
-                    outside_since: None,
-                    starting_pointer: Some(anchor_pos),
-                    shown: now,
-                });
+                let pid = foreground.unwrap_or(0);
+                let float = FloatBar::new(String::new(), pid, None, anchor_pos, screen, now);
+                self.replace_float(float);
+                let mut look = self.look(ctx);
+                look.colors.material_mode = 2;
+                let content =
+                    PanelContent::notice("先复制或选中一段文字", &look, max_width(screen));
+                self.present_float(ctx, content, &look, now + Duration::from_millis(1600));
                 return;
             }
         }
 
+        let open = self.float.as_ref().is_some_and(|f| f.flyout.is_some());
+        let row = self
+            .row_panel
+            .as_ref()
+            .filter(|_| open)
+            .and_then(Panel::frame);
         let dismiss = self.float.as_mut().is_some_and(|float| {
             if float.choices.is_empty() {
                 return false;
@@ -1523,29 +1573,40 @@ impl PopBarApp {
                 return false;
             };
             let presses = clipwatch::mouse_presses();
-            let clicked_away = presses != float.pressed && !float.bounds.contains(pointer);
+            let on_bar = float.takes_click(pointer, row);
+            let clicked_away = presses != float.pressed && !on_bar;
             float.pressed = presses;
             if clicked_away {
                 return true;
             }
-            let mut reach = float.bounds;
-            reach.extend_with(float.anchor);
-            if reach.expand(40.0).contains(pointer)
-                || float
-                    .starting_pointer
-                    .is_some_and(|p| p.distance(pointer) < 16.0)
-            {
+            if on_bar {
+                // It never goes away under the pointer.
+                let stay = now + Duration::from_secs(2);
+                // Except when what it offers is about to run out.
+                let last = float.shown + Duration::from_secs(10);
+                let stay = if float.undo { stay.min(last) } else { stay };
+                float.expires = float.expires.max(stay);
+            }
+            if float.undo || float.keeps(pointer, row) {
                 float.outside_since = None;
                 false
             } else {
-                now.duration_since(*float.outside_since.get_or_insert(now)) >= float.patience()
+                now.duration_since(*float.outside_since.get_or_insert(now))
+                    >= Duration::from_millis(500)
             }
         });
         if dismiss {
-            self.float = None;
-            if let Some(panel) = &mut self.panel {
-                panel.dismiss();
-            }
+            self.close_float();
+        }
+    }
+
+    fn look(&self, ctx: &Context) -> Look {
+        Look {
+            cfg: model::PopupConfig::update(self.settings.popup_size),
+            colors: bar::colors(&self.settings, matches!(ctx.theme(), egui::Theme::Dark)),
+            labels: self.settings.show_labels,
+            magnify: self.settings.magnify,
+            below: self.settings.popup_under,
         }
     }
 
@@ -1569,65 +1630,215 @@ impl PopBarApp {
                 Rect::from_min_size(Pos2::new(x as f32, y as f32), Vec2::new(w as f32, h as f32))
             })
         });
-        let cfg = model::PopupConfig::update(self.settings.popup_size);
-        let colors = bar::colors(&self.settings, matches!(ctx.theme(), egui::Theme::Dark));
-        let content = PanelContent::actions(
-            &items,
-            &cfg,
-            colors,
-            self.settings.show_labels,
-            max_width(screen),
-            self.settings.popup_under,
-        );
-        self.float = Some(FloatBar {
-            text,
-            pid,
-            source,
-            anchor,
-            screen,
-            bounds: Rect::NOTHING,
-            expires: now + Duration::from_secs(8),
-            choices: keys
-                .into_iter()
-                .zip(items)
-                .map(|(key, item)| item.enabled.then_some(FloatChoice::Action(key)))
-                .collect(),
-            pending_edit: false,
-            replacement: None,
-            action_status: None,
-            pressed: clipwatch::mouse_presses(),
-            key_presses: clipwatch::key_presses(),
-            outside_since: None,
-            starting_pointer: clipwatch::pointer().map(pointer_pos),
-            shown: now,
-        });
-        self.present_float(ctx, &content, cfg.pointer_distance);
+        let look = self.look(ctx);
+        let content = PanelContent::actions(&items, &look, max_width(screen));
+        let mut float = FloatBar::new(text, pid, source, anchor, screen, now);
+        float.choices = keys
+            .into_iter()
+            .map(|key| Some(FloatChoice::Action(key)))
+            .collect();
+        self.replace_float(float);
+        self.present_float(ctx, content, &look, now + Duration::from_secs(8));
     }
 
-    fn present_float(&mut self, ctx: &Context, content: &PanelContent, gap: f32) {
+    fn present_float(
+        &mut self,
+        ctx: &Context,
+        mut content: PanelContent,
+        look: &Look,
+        expires: Instant,
+    ) {
+        self.close_second_row();
         let Some(float) = &mut self.float else { return };
         let pos = float_window_pos(
             float.anchor,
             content.size,
             float.screen,
-            self.settings.popup_under,
-            gap,
+            look.below,
+            look.cfg.pointer_distance,
         );
+        float.expires = expires;
         float.bounds = Rect::from_min_size(pos, content.size);
+        float.below = float.bounds.center().y > float.anchor.y;
+        float.centers = content.centers().iter().map(|x| pos.x + x).collect();
+        content.set_below(float.below);
         if self.panel.is_none() {
             self.panel = Panel::new(ctx.clone());
         }
         if let Some(panel) = &mut self.panel {
-            panel.show(pos, content);
+            panel.show(pos, &content);
         } else {
             self.float = None;
         }
     }
 
+    /// Start another bar. The second row of the last one goes with it: nothing else would
+    /// close it, and it would go on taking clicks.
+    fn replace_float(&mut self, float: FloatBar) {
+        self.close_second_row();
+        self.float = Some(float);
+    }
+
     fn close_float(&mut self) {
+        self.close_second_row();
         self.float = None;
         if let Some(panel) = &mut self.panel {
             panel.dismiss();
+        }
+    }
+
+    /// Fold the bar into a tick where the chosen item was. Whatever it did speaks for itself.
+    fn show_tick(&mut self, ctx: &Context, message: &str, now: Instant) {
+        self.close_second_row();
+        let look = self.look(ctx);
+        let Some(float) = &mut self.float else { return };
+        let mut content = PanelContent::tick(message, &look);
+        let middle = float
+            .clicked
+            .and_then(|index| float.centers.get(index).copied())
+            .unwrap_or(float.bounds.center().x);
+        // The frame stays within the bar, so it only ever gets smaller.
+        let left = float.bounds.left();
+        let right = (float.bounds.right() - content.size.x).max(left);
+        let x = (middle - content.size.x / 2.0).clamp(left, right);
+        let pos = Pos2::new(x, float.bounds.top());
+        float.choices.clear();
+        float.expires = now + Duration::from_millis(900);
+        float.bounds = Rect::from_min_size(pos, content.size);
+        content.set_below(float.below);
+        if let Some(panel) = &mut self.panel {
+            panel.show(pos, &content);
+        }
+    }
+
+    /// The pointer has come to rest on an item: open its second row, or close another's.
+    fn pointer_settled(&mut self, ctx: &Context, index: usize, now: Instant) {
+        let Some(float) = &self.float else { return };
+        if float.pending_edit || float.flyout.as_ref().is_some_and(|row| row.parent == index) {
+            return;
+        }
+        let row = match float.choices.get(index) {
+            Some(Some(FloatChoice::Action(ActionKey::Builtin(action)))) => self.second_row(*action),
+            _ => None,
+        };
+        // Resting never sends anything, opens a window or complains.
+        match row {
+            Some(SecondRow::Open(words, choices)) => {
+                self.open_second_row(ctx, index, &words, choices, now)
+            }
+            _ => self.close_second_row(),
+        }
+    }
+
+    /// What a command that has a second row offers for the current text.
+    fn second_row(&self, action: ActionId) -> Option<SecondRow> {
+        let float = self.float.as_ref()?;
+        Some(match action {
+            ActionId::Text => {
+                let mut words = Vec::new();
+                let mut choices = Vec::new();
+                for op in TextOp::ALL {
+                    let result = op.apply(&float.text);
+                    if result != float.text {
+                        words.push(Word {
+                            detail: textops::preview(&float.text, &result),
+                            ..Word::button(op.label())
+                        });
+                        choices.push(Some(FloatChoice::TextOp(op)));
+                    }
+                }
+                words.push(Word {
+                    button: false,
+                    ..Word::button(Count::of(&float.text).label())
+                });
+                choices.push(None);
+                SecondRow::Open(words, choices)
+            }
+            ActionId::Ai => {
+                if !self.settings.ai.active().is_some_and(ai::Provider::ready) {
+                    return Some(SecondRow::Settings);
+                }
+                match self.settings.ai.commands.as_slice() {
+                    [] => SecondRow::Say("请先在设置里添加一条 AI 命令"),
+                    [only] => SecondRow::Run(only.clone()),
+                    commands => SecondRow::Open(
+                        commands.iter().map(|c| Word::button(&c.name)).collect(),
+                        commands
+                            .iter()
+                            .map(|c| Some(FloatChoice::AiCommand(c.clone())))
+                            .collect(),
+                    ),
+                }
+            }
+            ActionId::Spelling => {
+                let guesses = mac::spelling_guesses(&float.text);
+                if guesses.is_empty() {
+                    return Some(SecondRow::Say("没有拼写建议"));
+                }
+                let replace = float.source.is_some_and(can_replace);
+                let verb = if replace { "替换为" } else { "拷贝" };
+                let word = |guess: &Guess| Word::button(format!("{verb} {}", guess.word));
+                SecondRow::Open(
+                    guesses.iter().map(word).collect(),
+                    guesses
+                        .into_iter()
+                        .map(|guess| Some(FloatChoice::Suggestion(guess)))
+                        .collect(),
+                )
+            }
+            _ => return None,
+        })
+    }
+
+    fn open_second_row(
+        &mut self,
+        ctx: &Context,
+        parent: usize,
+        words: &[Word],
+        choices: Vec<Option<FloatChoice>>,
+        now: Instant,
+    ) {
+        let look = self.look(ctx);
+        let Some(float) = &mut self.float else { return };
+        let Some(center) = float.centers.get(parent).copied() else {
+            return;
+        };
+        let mut content = PanelContent::second_row(words, &look, max_width(float.screen));
+        let (pos, below) = second_row_pos(
+            float.bounds,
+            center,
+            content.size,
+            float.screen,
+            float.below,
+        );
+        content.set_below(below);
+        float.flyout = Some(Flyout { parent, choices });
+        float.expires = now + Duration::from_secs(12);
+        float.outside_since = None;
+        if self.row_panel.is_none() {
+            self.row_panel = Panel::new(ctx.clone());
+        }
+        if let Some(panel) = &mut self.row_panel {
+            panel.show(pos, &content);
+        } else {
+            float.flyout = None;
+            return;
+        }
+        if let Some(panel) = &mut self.panel {
+            panel.hold(Some(parent));
+        }
+    }
+
+    fn close_second_row(&mut self) {
+        let row = self.float.as_mut().and_then(|float| float.flyout.take());
+        if row.is_none() {
+            return;
+        }
+        if let Some(panel) = &mut self.row_panel {
+            panel.dismiss();
+        }
+        if let Some(panel) = &mut self.panel {
+            panel.hold(None);
         }
     }
 
@@ -1639,27 +1850,55 @@ impl PopBarApp {
         now: Instant,
         duration: Duration,
     ) {
+        let mut look = self.look(ctx);
         let Some(float) = &mut self.float else { return };
         float.choices.clear();
-        float.expires = now + duration;
-        let cfg = model::PopupConfig::update(self.settings.popup_size);
-        let mut colors = bar::colors(&self.settings, matches!(ctx.theme(), egui::Theme::Dark));
+        float.undo = false;
         if !ok {
-            colors.fill = theme::palette(ctx).danger;
-            colors.fg = Color32::WHITE;
-            colors.material_mode = 2;
+            look.colors.fill = theme::palette(ctx).danger;
+            look.colors.fg = Color32::WHITE;
+            look.colors.material_mode = 2;
         }
         // “正在…” is still under way; only what has happened gets the tick.
-        let done = ok && message.starts_with('已');
-        let content = PanelContent::notice(
-            message,
-            done,
-            &cfg,
-            colors,
-            max_width(float.screen),
-            self.settings.popup_under,
-        );
-        self.present_float(ctx, &content, cfg.pointer_distance);
+        let make = if ok && message.starts_with('已') {
+            PanelContent::done
+        } else {
+            PanelContent::notice
+        };
+        let content = make(&message, &look, max_width(float.screen));
+        self.present_float(ctx, content, &look, now + duration);
+    }
+
+    /// Say that a text was replaced, with a button that takes it back.
+    fn offer_undo(&mut self, ctx: &Context, message: &str, now: Instant) {
+        let look = self.look(ctx);
+        let Some(float) = &mut self.float else { return };
+        float.choices = vec![None, Some(FloatChoice::Undo)];
+        float.undo = true;
+        float.shown = now;
+        float.pending_edit = false;
+        // Whatever was pressed to get here is not a reason to go away.
+        float.pressed = clipwatch::mouse_presses();
+        float.key_presses = clipwatch::key_presses();
+        let content = PanelContent::undo(message, &look, max_width(float.screen));
+        self.present_float(ctx, content, &look, now + Duration::from_secs(5));
+    }
+
+    fn take_back(&mut self, ctx: &Context, now: Instant) {
+        let source = self.float.as_ref().and_then(|float| float.source);
+        let queued = source
+            .zip(self.selection_watch.as_ref())
+            .is_some_and(|(source, watcher)| watcher.edit(source, String::new(), EditAction::Undo));
+        let (message, wait) = if queued {
+            ("正在撤销…", 3000)
+        } else {
+            ("没有准备好，可按 ⌘Z 撤销", 2400)
+        };
+        let wait = Duration::from_millis(wait);
+        self.show_float_notice(ctx, message.into(), queued, now, wait);
+        if let Some(float) = &mut self.float {
+            float.pending_edit = queued;
+        }
     }
 
     fn start_external_edit(&mut self, ctx: &Context, action: EditAction, now: Instant) {
@@ -1689,35 +1928,6 @@ impl PopBarApp {
                 Duration::from_millis(2400),
             );
         }
-    }
-
-    /// Swap the bar for a second row of worded choices.
-    fn show_float_choices(
-        &mut self,
-        ctx: &Context,
-        words: Vec<(String, bool)>,
-        choices: Vec<Option<FloatChoice>>,
-        now: Instant,
-    ) {
-        let Some(float) = &mut self.float else { return };
-        let cfg = model::PopupConfig::update(self.settings.popup_size);
-        let colors = bar::colors(&self.settings, matches!(ctx.theme(), egui::Theme::Dark));
-        let content = PanelContent::words(
-            words.into_iter(),
-            &cfg,
-            colors,
-            max_width(float.screen),
-            false,
-            self.settings.popup_under,
-        );
-        float.choices = choices;
-        float.expires = now + Duration::from_secs(12);
-        // The second row is often narrower. Bring it to the pointer, and forget the click
-        // that opened it: judged against the new row, it would look like a click elsewhere.
-        if let Some(pointer) = clipwatch::pointer().map(pointer_pos) {
-            follow_click(float, pointer, clipwatch::mouse_presses());
-        }
-        self.present_float(ctx, &content, cfg.pointer_distance);
     }
 
     /// Put a changed text where the original was, or on the clipboard if that cannot work and
@@ -1792,7 +2002,13 @@ impl PopBarApp {
                 if let Err(message) =
                     outcome.and_then(|()| self.paste_over(source, expected, &text))
                 {
-                    self.edit_replied(ctx, token, message, false, now);
+                    let reply = selectionwatch::Reply {
+                        token,
+                        message,
+                        ok: false,
+                        undo: false,
+                    };
+                    self.edit_replied(ctx, &reply, now);
                 }
             }
         }
@@ -1818,8 +2034,30 @@ impl PopBarApp {
             .ok_or("没有准备好，请重试")
     }
 
-    fn edit_replied(&mut self, ctx: &Context, token: u64, message: &str, ok: bool, now: Instant) {
+    fn edit_replied(&mut self, ctx: &Context, reply: &selectionwatch::Reply, now: Instant) {
+        let (token, message, ok) = (reply.token, reply.message, reply.ok);
         if self.assist.expects(token) {
+            if reply.undo {
+                // The answer is in the text now. Its window makes way for a small bar at the
+                // pointer that can still take it back.
+                let source = self.assist.source();
+                self.assist.close();
+                if let (Some(source), Some(pointer)) = (source, clipwatch::pointer()) {
+                    let anchor = pointer_pos(pointer);
+                    let screen = mac::work_area(anchor);
+                    let text = String::new();
+                    self.replace_float(FloatBar::new(
+                        text,
+                        source.pid,
+                        Some(source),
+                        anchor,
+                        screen,
+                        now,
+                    ));
+                    self.offer_undo(ctx, message, now);
+                }
+                return;
+            }
             // The result stays in its window, so nothing needs to go to the clipboard.
             let (message, report) = if ok {
                 (message.to_owned(), assist::Report::Replaced)
@@ -1834,6 +2072,10 @@ impl PopBarApp {
             float.pending_edit && float.source.is_some_and(|source| source.token == token)
         }) {
             let replacement = self.float.as_mut().and_then(|f| f.replacement.take());
+            if reply.undo {
+                self.offer_undo(ctx, message, now);
+                return;
+            }
             let message = self.settle_edit(message, ok, replacement);
             self.show_float_notice(ctx, message, ok, now, Duration::from_millis(2400));
             if let Some(float) = &mut self.float {
@@ -1948,24 +2190,10 @@ impl PopBarApp {
         let screen = mac::work_area(anchor);
         let missing = picked.is_none();
         let (text, source) = picked.unwrap_or_default();
-        self.float = Some(FloatBar {
-            text,
-            pid: foreground.or(source.map(|s| s.pid)).unwrap_or(0),
-            source,
-            anchor,
-            screen,
-            bounds: Rect::NOTHING,
-            expires: now + Duration::from_secs(2),
-            choices: Vec::new(),
-            pending_edit: false,
-            replacement: None,
-            action_status: None,
-            pressed: clipwatch::mouse_presses(),
-            key_presses: clipwatch::key_presses(),
-            outside_since: None,
-            starting_pointer: Some(anchor),
-            shown: now,
-        });
+        let pid = foreground.or(source.map(|s| s.pid)).unwrap_or(0);
+        let mut float = FloatBar::new(text, pid, source, anchor, screen, now);
+        float.expires = now + Duration::from_secs(2);
+        self.replace_float(float);
         if missing {
             self.show_float_notice(
                 ctx,
@@ -2020,6 +2248,7 @@ impl PopBarApp {
 
     fn perform_external(&mut self, ctx: &Context, choice: FloatChoice, now: Instant) {
         use ActionId::{Ai, Cut, Paste, Spelling, Text};
+        let wait = Duration::from_millis(2400);
         match choice {
             FloatChoice::Action(ActionKey::Builtin(Cut)) => {
                 self.start_external_edit(ctx, EditAction::Cut, now)
@@ -2036,71 +2265,30 @@ impl PopBarApp {
                 self.finish_float(ctx, result, "已处理并拷贝，可直接粘贴", now);
             }
             FloatChoice::AiCommand(command) => self.ask_ai(ctx, command, false, now),
-            FloatChoice::Action(ActionKey::Builtin(Text)) => {
+            FloatChoice::Undo => self.take_back(ctx, now),
+            FloatChoice::Action(ActionKey::Builtin(action @ (Text | Ai | Spelling))) => {
                 let Some(float) = &self.float else { return };
-                let mut words = Vec::new();
-                let mut choices = Vec::new();
-                for op in TextOp::ALL {
-                    let useful = op.apply(&float.text) != float.text;
-                    words.push((op.label().to_owned(), useful));
-                    choices.push(useful.then_some(FloatChoice::TextOp(op)));
-                }
-                words.push((Count::of(&float.text).label(), false));
-                choices.push(None);
-                self.show_float_choices(ctx, words, choices, now);
-            }
-            FloatChoice::Action(ActionKey::Builtin(Ai)) => {
-                if !self.settings.ai.active().is_some_and(ai::Provider::ready) {
-                    // Nothing to ask yet: go straight to where an interface is added.
-                    self.close_float();
-                    self.go(Page::Settings(Section::Ai));
-                    self.open_window(ctx);
+                let Some(index) = float.clicked else { return };
+                if float.flyout.as_ref().is_some_and(|row| row.parent == index) {
                     return;
                 }
-                let commands = self.settings.ai.commands.clone();
-                match commands.as_slice() {
-                    [] => self.show_float_notice(
-                        ctx,
-                        "请先在设置里添加一条 AI 命令".into(),
-                        false,
-                        now,
-                        Duration::from_millis(2400),
-                    ),
-                    [only] => self.ask_ai(ctx, only.clone(), false, now),
-                    _ => {
-                        let words = commands.iter().map(|c| (c.name.clone(), true)).collect();
-                        let choices = commands
-                            .into_iter()
-                            .map(|c| Some(FloatChoice::AiCommand(c)))
-                            .collect();
-                        self.show_float_choices(ctx, words, choices, now);
+                match self.second_row(action) {
+                    Some(SecondRow::Open(words, choices)) => {
+                        self.open_second_row(ctx, index, &words, choices, now)
                     }
+                    Some(SecondRow::Run(command)) => self.ask_ai(ctx, command, false, now),
+                    Some(SecondRow::Settings) => {
+                        // Nothing to ask yet: go straight to where an interface is added.
+                        self.close_float();
+                        self.go(Page::Settings(Section::Ai));
+                        self.open_window(ctx);
+                    }
+                    Some(SecondRow::Say(message)) => {
+                        let ok = action == Spelling;
+                        self.show_float_notice(ctx, message.into(), ok, now, wait)
+                    }
+                    None => {}
                 }
-            }
-            FloatChoice::Action(ActionKey::Builtin(Spelling)) => {
-                let Some(float) = &self.float else { return };
-                let guesses = mac::spelling_guesses(&float.text);
-                if guesses.is_empty() {
-                    self.show_float_notice(
-                        ctx,
-                        "没有拼写建议".into(),
-                        true,
-                        now,
-                        Duration::from_millis(2400),
-                    );
-                    return;
-                }
-                let replace = float.source.is_some_and(can_replace);
-                let verb = if replace { "替换为" } else { "拷贝" };
-                let words = guesses
-                    .iter()
-                    .map(|guess| (format!("{verb} {}", guess.word), true))
-                    .collect();
-                let choices = guesses
-                    .into_iter()
-                    .map(|guess| Some(FloatChoice::Suggestion(guess)))
-                    .collect();
-                self.show_float_choices(ctx, words, choices, now);
             }
             FloatChoice::Action(key) => {
                 let Some(float) = &mut self.float else { return };
@@ -2127,7 +2315,11 @@ impl PopBarApp {
                         // Bob shows successful translations; PopBar only needs
                         // to surface an error if reading or translation fails.
                         float.choices.clear();
+                        float.flyout = None;
                         float.expires = now + Duration::from_secs(6);
+                        if let Some(panel) = &mut self.row_panel {
+                            panel.hide();
+                        }
                         if let Some(panel) = &mut self.panel {
                             panel.hide();
                         }
@@ -2146,6 +2338,10 @@ impl PopBarApp {
                     }
                 }
                 if let Some((message, ok)) = self.perform_on(key, text, None, status, ctx) {
+                    if ok && !is_extension {
+                        self.show_tick(ctx, &message, now);
+                        return;
+                    }
                     let duration = if is_extension && ok {
                         Duration::from_secs(8)
                     } else {
@@ -2621,13 +2817,50 @@ fn max_width(screen: Option<Rect>) -> f32 {
     screen.map_or(960.0, |screen| (screen.width() - 12.0).max(20.0))
 }
 
-fn follow_click(float: &mut FloatBar, pointer: Pos2, presses: u32) {
-    if float.bounds.expand(4.0).contains(pointer) {
-        float.anchor.x = pointer.x;
-    }
-    float.starting_pointer = Some(pointer);
-    float.pressed = presses;
-    float.outside_since = None;
+/// How far a swollen icon leaves the glass; as in bar_lens.m.
+fn rise(height: f32) -> f32 {
+    (height * 0.25).round()
+}
+
+/// Where the second row of a bar goes: over its item and on the side away from the text,
+/// with room for a preview, or on the other side at the edge of the screen.
+fn second_row_pos(
+    bar: Rect,
+    center: f32,
+    size: Vec2,
+    screen: Option<Rect>,
+    below: bool,
+) -> (Pos2, bool) {
+    const PREVIEW: f32 = 74.0;
+    let gap = rise(bar.height()) + 5.0;
+    let top = |below: bool| {
+        if below {
+            bar.bottom() + gap
+        } else {
+            bar.top() - gap - size.y
+        }
+    };
+    let left = center - size.x / 2.0;
+    let Some(screen) = screen.map(|screen| screen.shrink(6.0)) else {
+        return (Pos2::new(left, top(below)), below);
+    };
+    let fits = |below: bool| {
+        if below {
+            top(true) + size.y + PREVIEW <= screen.bottom()
+        } else {
+            top(false) - PREVIEW >= screen.top()
+        }
+    };
+    let below = if fits(below) || !fits(!below) {
+        below
+    } else {
+        !below
+    };
+    let right = (screen.right() - size.x).max(screen.left());
+    (
+        Pos2::new(left.clamp(screen.left(), right), top(below)),
+        below,
+    )
 }
 
 fn float_window_pos(at: Pos2, win: Vec2, screen: Option<Rect>, below: bool, gap: f32) -> Pos2 {
@@ -2654,27 +2887,6 @@ fn float_window_pos(at: Pos2, win: Vec2, screen: Option<Rect>, below: bool, gap:
 
 fn can_replace(source: Source) -> bool {
     source.replaceable || source.editable
-}
-
-fn applies(action: ActionId, text: &str, editable: bool) -> bool {
-    let trimmed = text.trim();
-    match action {
-        ActionId::Search => !trimmed.is_empty(),
-        ActionId::OpenLink => model::looks_like_url(trimmed) && !model::looks_like_email(trimmed),
-        ActionId::Cut | ActionId::Paste => editable,
-        ActionId::Copy => true,
-        ActionId::RevealFile => model::looks_like_path(trimmed),
-        ActionId::Lookup => !trimmed.is_empty() && trimmed.chars().count() <= 120,
-        ActionId::Text | ActionId::Ai => !trimmed.is_empty(),
-        ActionId::Mail => model::looks_like_email(trimmed),
-        ActionId::Spelling => {
-            trimmed.chars().count() <= 120
-                && trimmed.chars().any(char::is_alphabetic)
-                && !model::looks_like_url(trimmed)
-                && !model::looks_like_email(trimmed)
-                && !model::looks_like_path(trimmed)
-        }
-    }
 }
 
 fn same_selection(a: Option<&Selection>, b: Option<&Selection>) -> bool {
@@ -2760,50 +2972,80 @@ fn open_argv(args: &[&str]) -> Result<(), String> {
 }
 #[cfg(test)]
 mod tests {
-    use super::{applies, float_window_pos, ActionId};
+    use super::{float_window_pos, ActionId};
+    use crate::model::applies;
     use egui::{pos2, vec2, Pos2, Rect};
 
     fn wide_bar(now: std::time::Instant, source: Option<super::Source>) -> super::FloatBar {
-        super::FloatBar {
-            text: "text".into(),
-            pid: 1,
-            source,
-            anchor: pos2(500.0, 400.0),
-            screen: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))),
-            bounds: Rect::from_min_size(pos2(300.0, 350.0), vec2(400.0, 36.0)),
-            expires: now,
-            choices: vec![None],
-            pending_edit: false,
-            replacement: None,
-            action_status: None,
-            pressed: 3,
-            key_presses: 0,
-            outside_since: Some(now),
-            starting_pointer: None,
-            shown: now,
-        }
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0)));
+        let anchor = pos2(500.0, 400.0);
+        let mut float = super::FloatBar::new("text".into(), 1, source, anchor, screen, now);
+        float.bounds = Rect::from_min_size(pos2(300.0, 350.0), vec2(400.0, 32.0));
+        float.starting_pointer = None;
+        float.choices = vec![None];
+        float
     }
 
     #[test]
-    fn a_second_row_opens_under_the_pointer_and_outlives_the_click_that_opened_it() {
-        let now = std::time::Instant::now();
-        // The AI button is the last one of a wide row; four short words are much narrower.
-        let click = pos2(690.0, 368.0);
-        let mut float = wide_bar(now, None);
-        let size = vec2(180.0, 36.0);
-        let place = |float: &super::FloatBar| {
-            let pos = float_window_pos(float.anchor, size, float.screen, false, 14.0);
-            Rect::from_min_size(pos, size)
+    fn a_second_row_opens_over_its_item_and_away_from_the_text() {
+        use super::second_row_pos;
+        let float = wide_bar(std::time::Instant::now(), None);
+        let size = vec2(180.0, 32.0);
+        let place = |center, below| {
+            let (pos, side) = second_row_pos(float.bounds, center, size, float.screen, below);
+            (Rect::from_min_size(pos, size), side)
         };
-        assert!(!place(&float).x_range().contains(click.x));
-        super::follow_click(&mut float, click, 4);
-        let row = place(&float);
-        assert!(row.contains(click), "{row:?}");
-        assert_eq!((float.pressed, float.outside_since), (4, None));
-        // Opened with a key, the row stays where the text is.
-        let mut float = wide_bar(now, None);
-        super::follow_click(&mut float, pos2(20.0, 20.0), 4);
-        assert_eq!(float.anchor.x, 500.0);
+        // Clear of the bar and of an icon that has swollen past its edge.
+        let (row, below) = place(690.0, false);
+        assert!(!below && row.bottom() <= float.bounds.top() - super::rise(32.0));
+        assert_eq!(row.center().x, 690.0);
+        let (row, below) = place(310.0, true);
+        assert!(below && row.top() >= float.bounds.bottom() + super::rise(32.0));
+        // At the edges it stays on screen, and keeps room for a preview.
+        assert_eq!(place(20.0, false).0.left(), 6.0);
+        assert_eq!(place(1430.0, false).0.right(), 1434.0);
+        let high = Rect::from_min_size(pos2(300.0, 40.0), vec2(400.0, 32.0));
+        let (pos, below) = second_row_pos(high, 500.0, size, float.screen, false);
+        assert!(below && pos.y > high.bottom());
+    }
+
+    #[test]
+    fn the_way_to_a_second_row_belongs_to_the_bar() {
+        let float = wide_bar(std::time::Instant::now(), None);
+        let row = Some(Rect::from_min_size(pos2(600.0, 230.0), vec2(300.0, 100.0)));
+        // Between the two rows a click is a click elsewhere, but the pointer may pass.
+        let between = pos2(700.0, 335.0);
+        assert!(!float.takes_click(between, row) && float.keeps(between, row));
+        assert!(float.takes_click(pos2(850.0, 240.0), row));
+        assert!(!float.takes_click(pos2(850.0, 240.0), None));
+        assert!(!float.keeps(pos2(850.0, 240.0), None));
+        // The part of a swollen icon outside the glass counts, on that side only.
+        assert!(float.takes_click(pos2(400.0, 343.0), None));
+        assert!(!float.takes_click(pos2(400.0, 389.0), None));
+    }
+
+    #[test]
+    fn the_bar_holds_only_what_suits_the_selection() {
+        let shown = |text: &str, editable: bool| -> Vec<ActionId> {
+            ActionId::ALL
+                .into_iter()
+                .filter(|action| applies(*action, text, editable))
+                .collect()
+        };
+        use ActionId::*;
+        assert_eq!(
+            shown("周末看海", false),
+            [Search, Copy, Lookup, Spelling, Text, Ai]
+        );
+        assert_eq!(
+            shown("周末看海", true),
+            [Search, Cut, Copy, Paste, Lookup, Spelling, Text, Ai]
+        );
+        assert!(shown("https://example.com/a", false).contains(&OpenLink));
+        assert!(!shown("https://example.com/a", false).contains(&Mail));
+        assert!(shown("me@example.com", false).contains(&Mail));
+        assert!(!shown("me@example.com", false).contains(&OpenLink));
+        assert!(shown("~/Desktop/a.txt", false).contains(&RevealFile));
     }
 
     #[test]
@@ -2878,11 +3120,11 @@ mod tests {
         let (_, url_items) = app.build_demo_actions("https://example.com");
         assert!(url_items[link].enabled && url_items[0].enabled);
         let (external_keys, external_items) = app.build_bar(super::SAMPLE_SELECTION, false);
-        let external_link = external_keys
-            .iter()
-            .position(|key| *key == super::ActionKey::Builtin(ActionId::OpenLink))
-            .unwrap();
-        assert!(!external_items[external_link].enabled);
+        let open_link = super::ActionKey::Builtin(ActionId::OpenLink);
+        assert!(!external_keys.contains(&open_link));
+        assert!(external_items.iter().all(|item| item.enabled));
+        let (external_keys, _) = app.build_bar("https://example.com", false);
+        assert!(external_keys.contains(&open_link));
         // The customization list belongs to the cross-app popup, not this grid.
         let copy = super::ActionKey::Builtin(ActionId::Copy);
         let home_order = app.bar_keys.clone();

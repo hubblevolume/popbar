@@ -5,6 +5,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #include "../src/popup_panel.h"
+#import "../src/bar_lens.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -135,7 +136,7 @@ static NSPoint TestPointer(id self, SEL cmd) { (void)self; (void)cmd; return ini
 static void Move(NSButton *b, NSPoint pt) { [b mouseMoved:LocalMouse(b.window, NSEventTypeMouseMoved, pt)]; }
 
 static void AssertMotion(void *panel, NSPanel *w, double x, double y, PBStyle style, BOOL reduced) {
-    PBItem items[] = {{"搜索","magnifyingglass",72,1},{"拷贝","doc.on.doc",72,1},{"不可用","scissors",80,0}};
+    PBItem items[] = {{"搜索","magnifyingglass",72,1, NULL},{"拷贝","doc.on.doc",72,1, NULL},{"不可用","scissors",80,0, NULL}};
     Class orig = object_getClass(w), proxy = objc_allocateClassPair(orig, "PBMotionPointerWindow", 0);
     SEL s = @selector(mouseLocationOutsideOfEventStream);
     assert(proxy && class_addMethod(proxy, s, (IMP)TestPointer, method_getTypeEncoding(class_getInstanceMethod(orig, s))));
@@ -269,6 +270,201 @@ static void AssertMotion(void *panel, NSPanel *w, double x, double y, PBStyle st
     object_setClass(w, orig);
 }
 
+// The blur is a subview, and AppKit draws those over the layers added by hand.
+static void AssertBlurIsBehind(NSView *bar) {
+    CALayer *blur = ((NSView *)[bar valueForKey:@"backdropView"]).layer;
+    assert(!blur || blur.zPosition < HoverPill(bar).zPosition);
+}
+
+static NSPoint Middle(NSButton *b) { return NSMakePoint(NSMidX(b.frame), NSMidY(b.frame)); }
+static void Leave(NSButton *b) { Move(b, NSMakePoint(-60, -60)); }
+
+// Icons swell past the glass while everything that takes a click stays where it is.
+static void AssertSwelling(void *panel, NSPanel *w, double x, double y, PBStyle style, BOOL reduced) {
+    PBItem items[] = {{"搜索","magnifyingglass",31,1,NULL},{"拷贝","doc.on.doc",31,1,NULL},
+                      {"词典","book",31,1,NULL},{"文本","textformat",31,1,NULL},{"AI","sparkles",31,1,NULL}};
+    style.height = 32; style.radius = 10; style.icon_side = 17; style.show_labels = 0; style.magnify = 1;
+    for (int down = 0; down < 2; ++down) {
+        style.popup_under = (uint32_t)down;
+        pb_panel_hide(panel);
+        pb_panel_show(panel, x + 120, y + 120, &style, items, 5);
+        NSView *bar = w.contentView;
+        NSArray<NSButton *> *b = ActionButtons(bar);
+        PBLens *lens = [bar valueForKey:@"lens"];
+        NSRect frame = w.frame, slot = b[1].frame;
+        if (reduced) {
+            assert(lens == nil && b[1].toolTip.length);
+            Move(b[1], Middle(b[1]));
+            assert(CATransform3DIsIdentity(Glyph(b[1]).transform));
+            Leave(b[1]);
+            continue;
+        }
+        assert(lens && !lens.active && !Glyph(b[1]).hidden);
+        Move(b[1], Middle(b[1]));
+        assert(lens.active && lens.moving && ((NSView *)[b[1] valueForKey:@"glyphView"]).hidden);
+        Drain(0.7);
+        assert(!lens.moving); // nothing runs while the pointer rests
+        CGFloat own = [lens scaleOfIcon:1], near = [lens scaleOfIcon:2], far = [lens scaleOfIcon:4];
+        assert(own > 1.45 && own <= 1.5 && near > 1.1 && near < own - 0.1 && far == 1);
+        assert(fabs([lens scaleOfIcon:0] - near) < 0.01);
+        assert(NSEqualRects(b[1].frame, slot) && NSEqualRects(w.frame, frame));
+        assert(lens.window.visible && lens.window.ignoresMouseEvents && !lens.window.keyWindow);
+
+        // The part outside the glass takes clicks for its icon, and only there.
+        NSPanel *catcher = [w valueForKey:@"catcher"];
+        assert(catcher.visible && !catcher.ignoresMouseEvents);
+        assert(NSWidth(catcher.frame) == 31 && NSHeight(catcher.frame) == lens.rise);
+        assert(down ? NSMaxY(catcher.frame) == NSMinY(frame) : NSMinY(catcher.frame) == NSMaxY(frame));
+        assert(NSMinX(catcher.frame) == NSMinX(frame) + 31);
+        Leave(b[1]);
+        NSPoint at = NSMakePoint(15, 3);
+        [catcher.contentView mouseEntered:LocalMouse(catcher, NSEventTypeMouseMoved, at)];
+        Drain(0.2);
+        assert(lens.active && [lens scaleOfIcon:1] > 1.4);
+        assert(pb_panel_take_click(panel) == -1);
+        [catcher.contentView mouseDown:LocalMouse(catcher, NSEventTypeLeftMouseDown, at)];
+        [catcher.contentView mouseUp:LocalMouse(catcher, NSEventTypeLeftMouseUp, at)];
+        assert(pb_panel_take_click(panel) == 1);
+        [catcher.contentView mouseDown:LocalMouse(catcher, NSEventTypeLeftMouseDown, at)];
+        [catcher.contentView mouseUp:LocalMouse(catcher, NSEventTypeLeftMouseUp, NSMakePoint(300, 3))];
+        assert(pb_panel_take_click(panel) == -1);
+
+        [catcher.contentView mouseExited:LocalMouse(catcher, NSEventTypeMouseMoved, at)];
+        Drain(0.8);
+        assert(!lens.active && !lens.moving && lens.window == nil && !catcher.visible);
+        assert(!((NSView *)[b[1] valueForKey:@"glyphView"]).hidden);
+        // Closing the bar takes the icons with it at once.
+        Move(b[2], Middle(b[2]));
+        NSPanel *icons = lens.window;
+        assert(icons.visible);
+        pb_panel_hide(panel);
+        assert(!icons.visible && !catcher.visible && !lens.active);
+    }
+    // With names the icon grows a little and stays inside the glass.
+    style.show_labels = 1; style.popup_under = 0;
+    pb_panel_show(panel, x, y, &style, items, 5);
+    assert([w.contentView valueForKey:@"lens"] == nil);
+    // Right below the edge of the screen there is no room for a name.
+    if (!reduced) {
+        style.show_labels = 0;
+        pb_panel_show(panel, x, 2, &style, items, 5);
+        NSButton *first = ActionButtons(w.contentView)[0];
+        Move(first, Middle(first));
+        assert(![[[w.contentView valueForKey:@"lens"] valueForKey:@"nameFits"] boolValue]);
+        pb_panel_show(panel, x, 200, &style, items, 5);
+        first = ActionButtons(w.contentView)[0];
+        Move(first, Middle(first));
+        assert([[[w.contentView valueForKey:@"lens"] valueForKey:@"nameFits"] boolValue]);
+    }
+    pb_panel_hide(panel);
+}
+
+static void AssertSettling(void *panel, NSPanel *w, double x, double y, PBStyle style) {
+    PBItem items[] = {{"搜索","magnifyingglass",60,1,NULL},{"文本","textformat",60,1,NULL},{"AI","sparkles",60,1,NULL}};
+    pb_panel_hide(panel);
+    pb_panel_show(panel, x + 80, y + 80, &style, items, 3);
+    NSArray<NSButton *> *b = ActionButtons(w.contentView);
+    // Passing over an item is no visit.
+    Move(b[0], Middle(b[0]));
+    Drain(0.05);
+    Move(b[1], Middle(b[1])); Move(b[0], Middle(b[1]));
+    Drain(0.05);
+    Move(b[2], Middle(b[2])); Move(b[1], Middle(b[2]));
+    assert(pb_panel_take_settled(panel) == -1);
+    Drain(0.2);
+    assert(pb_panel_take_settled(panel) == 2 && pb_panel_take_settled(panel) == -1);
+    // Its second row is open: it stays lit when the pointer goes over there.
+    pb_panel_hold(panel, 2);
+    Leave(b[2]);
+    assert([w.contentView valueForKey:@"hoveredButton"] == b[2]);
+    // On the way out it crosses a neighbour, moving away from the text all the time.
+    NSPoint at = NSMakePoint(NSMidX(b[1].frame), 4);
+    Move(b[1], at);
+    for (int i = 0; i < 6; ++i) { Drain(0.05); at.y += 3; at.x += 2; Move(b[1], at); }
+    assert(pb_panel_take_settled(panel) == -1);
+    // Resting there is a choice.
+    Drain(0.2);
+    assert(pb_panel_take_settled(panel) == 1);
+    Leave(b[1]);
+    pb_panel_hold(panel, -1);
+    assert([w.contentView valueForKey:@"hoveredButton"] == nil);
+    // A visit that ends before the wait is over reports nothing.
+    Move(b[0], Middle(b[0]));
+    Leave(b[0]);
+    Drain(0.2);
+    assert(pb_panel_take_settled(panel) == -1);
+    pb_panel_hide(panel);
+}
+
+static void AssertSecondRow(void *panel, NSPanel *w, double x, double y, PBStyle style, BOOL reduced) {
+    PBItem items[] = {{"合并换行","",90,1,"周末去看海，顺路逛书店。"},
+        {"大写","",60,1,"一段很长的文字，用来确认预览最多只有三行。一段很长的文字，用来确认预览最多只有三行。一段很长的文字，用来确认预览最多只有三行。一段很长的文字，用来确认预览最多只有三行。"},
+        {"128 字","",60,2,NULL}};
+    style.second_row = 1; style.magnify = 1;
+    for (int down = 0; down < 2; ++down) {
+        style.popup_under = (uint32_t)down;
+        pb_panel_hide(panel);
+        pb_panel_show(panel, x + 80, y + 160, &style, items, 3);
+        NSArray<NSButton *> *b = ActionButtons(w.contentView);
+        assert(b.count == 2 && [w.contentView valueForKey:@"lens"] == nil); // a count is no button
+        NSRect before = w.frame, home = [w convertRectToScreen:b[0].frame];
+        double out[4];
+        assert(pb_panel_frame(panel, out) == 1 && out[3] == style.height);
+        Move(b[0], Middle(b[0]));
+        // The place it is growing into counts at once.
+        assert(pb_panel_frame(panel, out) == 1 && out[3] > style.height + 14);
+        Drain(0.3);
+        CGFloat one = NSHeight(w.frame);
+        assert(fabs(one - out[3]) < 0.01 && fabs((NSMaxY(NSScreen.screens.firstObject.frame) - NSMaxY(w.frame)) - out[1]) < 0.01);
+        assert(down ? NSMaxY(w.frame) == NSMaxY(before) : NSMinY(w.frame) == NSMinY(before));
+        assert(NSEqualRects([w convertRectToScreen:b[0].frame], home)); // the commands stay put
+        CALayer *pill = HoverPill(w.contentView);
+        assert(pill.opacity == 1 && fabs(pill.position.y - NSMidY(b[0].frame)) < 0.01);
+        Move(b[1], Middle(b[1]));
+        Leave(b[0]);
+        Drain(0.3);
+        assert(NSHeight(w.frame) > one && NSHeight(w.frame) < style.height + 14 + 3 * 20 + 3);
+        assert(NSEqualRects([w convertRectToScreen:b[0].frame], home));
+        ClickLocally(NSApp, b[1], Middle(b[1]));
+        assert(pb_panel_take_click(panel) == 1);
+        AssertRim(w.contentView);
+    }
+    (void)reduced;
+    pb_panel_hide(panel);
+    double out[4];
+    assert(pb_panel_frame(panel, out) == 0);
+}
+
+static void AssertFolding(void *panel, NSPanel *w, double x, double y, PBStyle style, BOOL reduced) {
+    PBItem items[] = {{"搜索","magnifyingglass",60,1,NULL},{"拷贝","doc.on.doc",60,1,NULL},{"AI","sparkles",60,1,NULL}};
+    PBItem tick[] = {{"已拷贝","",38,0,NULL}};
+    pb_panel_hide(panel);
+    pb_panel_show(panel, x + 40, y + 40, &style, items, 3);
+    NSRect wide = w.frame;
+    PBStyle done = style;
+    done.passive = 2;
+    pb_panel_show(panel, x + 40 + 71, y + 40, &done, tick, 1);
+    assert(w.visible && w.ignoresMouseEvents);
+    if (!reduced) assert(NSEqualRects(w.frame, wide)); // it starts from the bar that was there
+    Drain(0.35);
+    assert(NSWidth(w.frame) == 38 && NSMinX(w.frame) == NSMinX(wide) + 71 && NSMinY(w.frame) == NSMinY(wide));
+    assert([w.contentView.accessibilityLabel isEqualToString:@"已拷贝"]);
+    // A new bar in the middle of folding wins.
+    pb_panel_show(panel, x + 40, y + 40, &style, items, 3);
+    pb_panel_show(panel, x + 40 + 71, y + 40, &done, tick, 1);
+    pb_panel_show(panel, x + 40, y + 40, &style, items, 3);
+    Drain(0.35);
+    assert(NSEqualRects(w.frame, wide) && !w.ignoresMouseEvents);
+    // Words with a tick beside a button that takes it back.
+    PBItem undo[] = {{"已替换","checkmark",76,2,NULL},{"撤销","",56,1,NULL}};
+    pb_panel_show(panel, x + 40, y + 40, &style, undo, 2);
+    NSArray<NSButton *> *b = ActionButtons(w.contentView);
+    assert(b.count == 1 && b[0].tag == 1);
+    ClickLocally(NSApp, b[0], Middle(b[0]));
+    assert(pb_panel_take_click(panel) == 1);
+    pb_panel_hide(panel);
+}
+
 static void (^afterSetFrame)(void);
 static void (^afterOrderOut)(void);
 
@@ -366,8 +562,8 @@ int main(int argc, char **argv) {
         assert(panel);
         pb_panel_set_wake(panel, TestWake, NULL);
 
-        PBStyle style = {28, 7, 13.5, 14, 6, 6, 0xf6f6f8ff, 0x1c1c1eff, 0x007affff, 0xffffffff, 0xffffffff, 1, 0, 0, 0, 0.96};
-        PBItem items[] = {{"Test", "magnifyingglass", 90, 1}, {"Unavailable", "scissors", 116, 0}};
+        PBStyle style = {28, 7, 13.5, 14, 6, 6, 0xf6f6f8ff, 0x1c1c1eff, 0x007affff, 0xffffffff, 0xffffffff, 1, 0, 0, 0, 0.96, 0, 0};
+        PBItem items[] = {{"Test", "magnifyingglass", 90, 1, NULL}, {"Unavailable", "scissors", 116, 0, NULL}};
         pb_panel_show(panel, x, y, &style, items, 2);
         NSPanel *window = (__bridge NSPanel *)panel;
         assert(!app.active);
@@ -417,6 +613,13 @@ int main(int argc, char **argv) {
         assert(!app.active);
         AssertMotion(panel, window, x, y, style, reduceMotion);
         assert(!app.active);
+        AssertBlurIsBehind(window.contentView);
+        AssertSwelling(panel, window, x, y, style, reduceMotion);
+        AssertSettling(panel, window, x, y, style);
+        AssertSecondRow(panel, window, x, y, style, reduceMotion);
+        AssertFolding(panel, window, x, y, style, reduceMotion);
+        assert(!app.active);
+        pb_panel_show(panel, x, y, &style, items, 2);
         AssertReentrantOrdering(panel, window, x, y, &style, items);
         assert(!app.active);
         pb_panel_hide(panel);
@@ -429,7 +632,7 @@ int main(int argc, char **argv) {
         assert(!app.active && workspace.frontmostApplication.processIdentifier == before);
         pb_panel_destroy(panel);
         if (originalGetter) method_setImplementation(reduceMotionGetter, originalGetter);
-        printf("native panel: vibrancy glass, sliding hover pill, wake, rim, press/release, placement, focus, passive, dismiss+reopen and nested ordering OK (Reduce Motion: %s)\n",
+        printf("native panel: vibrancy glass, sliding hover pill, wake, rim, press/release, placement, focus, passive, swelling icons, settling, second row, folding, dismiss+reopen and nested ordering OK (Reduce Motion: %s)\n",
                forceReduceMotion ? "on, process-local override" : (reduceMotion ? "on" : "off"));
     }
     return 0;

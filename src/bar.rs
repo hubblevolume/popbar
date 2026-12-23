@@ -166,6 +166,14 @@ impl RowLayout {
     }
 }
 
+/// How icons answer the pointer in a preview: as in the real bar, which AppKit draws.
+#[derive(Clone, Copy)]
+struct Lens {
+    magnify: bool,
+    /// The bar sits below the text, so icons rise downwards.
+    below: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_contents(
     painter: &Painter,
@@ -177,6 +185,7 @@ fn paint_contents(
     alpha: f32,
     hover_index: Option<usize>,
     preview_id: Option<Id>,
+    lens: Lens,
 ) {
     let radius = CornerRadius::same(cfg.corner_radius.round() as u8);
     let shadow = egui::epaint::Shadow {
@@ -209,6 +218,42 @@ fn paint_contents(
                 r
             })
             .collect()
+    };
+
+    // Without names, icons swell with the distance to the pointer and rise past the glass.
+    let magnify = lens.magnify && !reduce_motion;
+    let slot = bar_rect.width() / items.len().max(1) as f32;
+    let swollen = |center: f32| -> f32 {
+        let Some(id) = preview_id.filter(|_| magnify && !layout.labels) else {
+            return 0.0;
+        };
+        let ctx = painter.ctx();
+        let over = hover_index.is_some();
+        let presence = anim::spring_value(
+            ctx,
+            id.with("lens"),
+            f32::from(over),
+            SpringConfig::SNAPPY,
+            false,
+        );
+        let now = ctx.input(|i| i.pointer.hover_pos()).filter(|_| over);
+        let x = ctx.data_mut(|data| {
+            let last = data.get_temp_mut_or(id.with("lens-x"), center);
+            *last = now.map_or(*last, |pos| pos.x);
+            *last
+        });
+        presence.clamp(0.0, 1.0) * crate::mac::lens_weight((x - center) / slot.max(1.0))
+    };
+    let peak = (slot * 0.92 / cfg.icon_side.max(1.0)).clamp(1.0, 1.5);
+    let outward = if lens.below { 1.0 } else { -1.0 };
+    let rise = (bar_rect.height() * 0.25).round();
+    let grow = |mut rect: Rect, by: f32| {
+        if lens.below {
+            rect.max.y += by;
+        } else {
+            rect.min.y -= by;
+        }
+        rect
     };
 
     // Shared sliding highlight pill across buttons when previewing interactively.
@@ -248,6 +293,7 @@ fn paint_contents(
                 Pos2::new(bar_rect.left() + x, pill_rect.center().y),
                 Vec2::new(w.max(2.0), pill_rect.height()),
             );
+            let pill = grow(pill, rise * swollen(target_rect.center().x));
             painter.rect_filled(
                 pill,
                 CornerRadius::same((cfg.corner_radius - 3.0).round().max(2.0) as u8),
@@ -327,8 +373,17 @@ fn paint_contents(
         );
         let icon = Rect::from_center_size(
             rest.center() - Vec2::new(0.0, hover),
-            Vec2::splat(side * (1.0 + 0.05 * hover)),
+            Vec2::splat(side * (1.0 + if magnify { 0.16 } else { 0.05 } * hover)),
         );
+        let icon = if magnify && !layout.labels && preview_id.is_some() {
+            let weight = swollen(button.center().x);
+            Rect::from_center_size(
+                rest.center() + Vec2::new(0.0, outward * rise * 0.5 * weight),
+                Vec2::splat(side * (1.0 + (peak - 1.0) * weight)),
+            )
+        } else {
+            icon
+        };
         paint_moving_glyph(painter, rest, icon, item.glyph, ink);
         if let Some(galley) = label {
             // The label holds still while its icon lifts.
@@ -887,6 +942,10 @@ pub fn paint_preview_interactive(
         1.0,
         hover_index,
         Some(id),
+        Lens {
+            magnify: settings.magnify,
+            below: settings.popup_under,
+        },
     );
 }
 
@@ -923,6 +982,10 @@ fn paint_preview_with_hover(
         1.0,
         hover_index,
         preview_id,
+        Lens {
+            magnify: settings.magnify,
+            below: settings.popup_under,
+        },
     );
 }
 

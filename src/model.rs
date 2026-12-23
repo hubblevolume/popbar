@@ -246,6 +246,8 @@ pub struct Settings {
     pub popup_opacity: f32,
     pub popup_under: bool,
     pub show_labels: bool,
+    /// Icons swell under the pointer, as in the Dock.
+    pub magnify: bool,
     /// Keep the status item, but hide the Dock icon and start without a window.
     pub menu_bar_only: bool,
     #[serde(deserialize_with = "known_actions")]
@@ -280,6 +282,7 @@ impl Default for Settings {
             popup_opacity: 0.97,
             popup_under: false,
             show_labels: false,
+            magnify: true,
             menu_bar_only: false,
             actions: ActionId::ALL
                 .iter()
@@ -693,6 +696,28 @@ impl PopupConfig {
 // Tiny text helpers used by the actions
 // ---------------------------------------------------------------------------
 
+/// Whether a command has something to do with this text.
+pub fn applies(action: ActionId, text: &str, editable: bool) -> bool {
+    let trimmed = text.trim();
+    match action {
+        ActionId::Search => !trimmed.is_empty(),
+        ActionId::OpenLink => looks_like_url(trimmed) && !looks_like_email(trimmed),
+        ActionId::Cut | ActionId::Paste => editable,
+        ActionId::Copy => true,
+        ActionId::RevealFile => looks_like_path(trimmed),
+        ActionId::Lookup => !trimmed.is_empty() && trimmed.chars().count() <= 120,
+        ActionId::Text | ActionId::Ai => !trimmed.is_empty(),
+        ActionId::Mail => looks_like_email(trimmed),
+        ActionId::Spelling => {
+            trimmed.chars().count() <= 120
+                && trimmed.chars().any(char::is_alphabetic)
+                && !looks_like_url(trimmed)
+                && !looks_like_email(trimmed)
+                && !looks_like_path(trimmed)
+        }
+    }
+}
+
 pub fn looks_like_url(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() || t.chars().any(char::is_whitespace) {
@@ -892,7 +917,7 @@ mod tests {
         let newer = r#"{"popup_size":0.8,"color_mode":"Sepia","show_labels":true}"#;
         std::fs::write(&path, newer).unwrap();
         let settings = Settings::load_from(&path);
-        assert!(settings.show_labels && settings.popup_size == 0.8);
+        assert!(settings.show_labels && settings.magnify && settings.popup_size == 0.8);
         assert_eq!(settings.color_mode, super::ColorMode::Auto);
         let _ = std::fs::remove_dir_all(&dir);
     }

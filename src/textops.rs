@@ -45,6 +45,37 @@ impl TextOp {
     }
 }
 
+/// The part of a result worth showing before it is used: from just before the first change.
+pub fn preview(original: &str, result: &str) -> String {
+    const BEFORE: usize = 14;
+    const LENGTH: usize = 160;
+    // Marks that belong to the character in front of them.
+    let joins = |c: char| {
+        matches!(u32::from(c),
+            0x0300..=0x036F | 0x200D | 0x20E3 | 0xFE00..=0xFE0F | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F)
+    };
+    let chars: Vec<char> = result.chars().collect();
+    let same = original
+        .chars()
+        .zip(&chars)
+        .take_while(|(a, b)| a == *b)
+        .count();
+    let mut start = same.saturating_sub(BEFORE);
+    while start > 0 && (joins(chars[start.min(chars.len() - 1)]) || chars[start - 1] == '\u{200D}')
+    {
+        start -= 1;
+    }
+    let mut text = String::new();
+    if start > 0 {
+        text.push('…');
+    }
+    text.extend(chars.iter().skip(start).take(LENGTH));
+    if chars.len() > start + LENGTH {
+        text.push('…');
+    }
+    text.trim().to_owned()
+}
+
 /// Han and kana: scripts written without spaces between words.
 fn is_cjk(c: char) -> bool {
     matches!(u32::from(c),
@@ -312,6 +343,26 @@ impl Count {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_starts_near_the_first_change() {
+        assert_eq!(preview("hello", "HELLO"), "HELLO");
+        assert_eq!(preview("第一行\n第二行", "第一行第二行"), "第一行第二行");
+        let long = "字".repeat(300);
+        let result = preview(&format!("{long}a b"), &format!("{long}A b"));
+        assert_eq!(result, format!("…{}A b", "字".repeat(14)));
+        let result = preview(&"a".repeat(400), &"A".repeat(400));
+        assert_eq!(result.chars().count(), 161);
+        assert!(result.ends_with('…'));
+        // A family or a skin tone is never cut in half.
+        let family = "👨\u{200D}👩\u{200D}👧";
+        let text = format!("{}{family}{}", "字".repeat(9), "字".repeat(12));
+        let result = preview(&format!("{text}x"), &format!("{text}X"));
+        assert!(result.starts_with(&format!("…{family}")), "{result}");
+        // Only spaces at the end went away.
+        assert_eq!(preview("好的  ", "好的"), "好的");
+        assert_eq!(preview("x", ""), "");
+    }
 
     fn check(op: TextOp, cases: &[(&str, &str)]) {
         for (input, expected) in cases {

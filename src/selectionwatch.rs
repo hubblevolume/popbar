@@ -8,7 +8,9 @@ use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{Boolean, CFRange, CFType, CFTypeID, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::number::CFNumber;
-use core_foundation::string::{kCFStringEncodingUTF8, CFString, CFStringGetBytes, CFStringRef};
+use core_foundation::string::{
+    kCFStringEncodingUTF8, CFString, CFStringGetBytes, CFStringGetCharacters, CFStringRef,
+};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +23,14 @@ const IDLE_MEDIUM_INTERVAL: Duration = Duration::from_millis(320);
 const IDLE_DEEP_INTERVAL: Duration = Duration::from_millis(800);
 const PERMISSION_INTERVAL: Duration = Duration::from_millis(650);
 const MAX_UTF16: isize = 51_200;
+/// A released button is given this long before the selection is read, in seconds.
+const SETTLE: f64 = 0.040;
+/// The second look that confirms the first.
+const RECHECK: Duration = Duration::from_millis(35);
+/// How long a replacement can be taken back.
+const UNDO_FOR: Duration = Duration::from_secs(20);
+/// How much text on either side of a replacement has to be the same to take it back.
+const BESIDE: isize = 64;
 const AX_VALUE_RECT: u32 = 3;
 const AX_VALUE_RANGE: u32 = 4;
 
@@ -74,6 +84,7 @@ extern "C" {
     ) -> i32;
     fn AXUIElementPerformAction(element: CFTypeRef, action: CFStringRef) -> i32;
     fn AXValueGetTypeID() -> CFTypeID;
+    fn AXValueCreate(kind: u32, value: *const std::ffi::c_void) -> CFTypeRef;
     fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut std::ffi::c_void) -> Boolean;
 }
 
@@ -106,6 +117,8 @@ pub enum EditAction {
     /// Paste a result that PopBar has just put on the clipboard.
     PasteResult,
     Replace(String),
+    /// Take back the replacement that was just made.
+    Undo,
     /// Change nothing; only confirm that this is still exactly what is selected.
     Check,
 }
@@ -115,7 +128,7 @@ impl EditAction {
         match self {
             Self::Cut => Some(0),
             Self::Paste | Self::PasteResult => Some(2),
-            Self::Replace(_) | Self::Check => None,
+            Self::Replace(_) | Self::Undo | Self::Check => None,
         }
     }
 
@@ -124,6 +137,7 @@ impl EditAction {
             Self::Cut => "已剪切",
             Self::Paste => "已粘贴",
             Self::Replace(_) => "已替换",
+            Self::Undo => "已撤销",
             Self::PasteResult => "已替换，结果也在剪贴板",
             Self::Check => "",
         }
@@ -136,14 +150,52 @@ struct Request {
     action: EditAction,
     deadline: Instant,
     mouse_presses: u32,
+    key_presses: u32,
     clipboard_count: Option<i64>,
+}
+
+/// How an edit went.
+pub struct Reply {
+    pub token: u64,
+    pub message: &'static str,
+    pub ok: bool,
+    /// It can be taken back with `EditAction::Undo`.
+    pub undo: bool,
+}
+
+/// What a replacement changed. It stays on the worker thread and in memory only.
+struct Undo {
+    token: u64,
+    pid: u32,
+    element: Element,
+    old: String,
+    new: String,
+    place: Place,
+    made: Instant,
+}
+
+/// Where a replacement stands: its offset, how long the whole text is with it, and what is on
+/// either side.
+#[derive(Debug, PartialEq)]
+struct Place {
+    at: isize,
+    total: isize,
+    before: Vec<u16>,
+    after: Vec<u16>,
+}
+
+/// The texts of an edit that has just been made. An app may leave them selected, which is
+/// not the person selecting something.
+struct Echo {
+    texts: [String; 2],
+    until: Instant,
 }
 
 #[derive(Default)]
 pub struct Update {
     pub authorized: bool,
     pub change: Option<Change>,
-    pub reply: Option<(u64, &'static str, bool)>,
+    pub reply: Option<Reply>,
     /// The answer to a `Check`. Apart from edits, whose success says nothing about what is
     /// selected now.
     pub checked: Option<(u64, Result<(), &'static str>)>,
@@ -211,6 +263,7 @@ impl Watcher {
                 action,
                 deadline: Instant::now() + Duration::from_millis(1500),
                 mouse_presses: clipwatch::mouse_presses(),
+                key_presses: clipwatch::key_presses(),
                 clipboard_count,
             })
             .is_ok()
@@ -246,7 +299,11 @@ fn watch(
     // Keep the location where a gesture finished, not wherever the pointer
     // happens to move while the user reaches for a button or reads the page.
     let mut hit_point = None;
+    let mut undo: Option<Undo> = None;
+    let mut echo: Option<Echo> = None;
     loop {
+        undo = undo.filter(|undo| undo.made.elapsed() < UNDO_FOR);
+        echo = echo.filter(|echo| Instant::now() < echo.until);
         let allowed = authorized();
         let next_pid = mac::foreground_pid().filter(|pid| *pid != std::process::id());
         let interactive = allowed && next_pid.is_some() && !secure_input();
@@ -262,6 +319,8 @@ fn watch(
             borrow_at = None;
             borrowed = None;
             rules = next_pid.map(borrow::rules).unwrap_or_default();
+            undo = None;
+            echo = None;
         }
         if !allowed {
             system = None;
@@ -277,6 +336,7 @@ fn watch(
                 gesture = Gesture::default();
             } else {
                 hit_point = pointer;
+                echo = None;
                 tracker.interrupt();
                 if borrowed.take().is_some() && tracker.clear() {
                     source = None;
@@ -298,7 +358,7 @@ fn watch(
             }
         }
         releases = now_releases;
-        if interactive && !clipwatch::is_selecting() && clipwatch::left_release_age() >= 0.075 {
+        if interactive && !clipwatch::is_selecting() && clipwatch::left_release_age() >= SETTLE {
             let foreground = next_pid.expect("interactive means a known PID");
             if system.is_none() {
                 system = Element::system_wide();
@@ -353,7 +413,11 @@ fn watch(
             } else if tracker.observe(sample.as_ref().map(Sample::key)) {
                 source = None;
                 change = Some(Change::Cleared);
-                if let Some(sample) = sample {
+                let own = |sample: &Sample| {
+                    let texts = echo.as_ref().map(|echo| &echo.texts);
+                    texts.is_some_and(|texts| texts.contains(&sample.text))
+                };
+                if let Some(sample) = sample.filter(|sample| !own(sample)) {
                     if let Some(anchor) = sample.anchor(clipwatch::pointer(), hit_point) {
                         token = token.wrapping_add(1);
                         let single_range = sample.focused
@@ -400,14 +464,12 @@ fn watch(
         let interval = if !interactive {
             PERMISSION_INTERVAL
         } else {
-            let idle = clipwatch::idle_seconds();
-            if idle < 3.0 {
-                SAMPLE_INTERVAL
-            } else if idle < 15.0 {
-                IDLE_MEDIUM_INTERVAL
-            } else {
-                IDLE_DEEP_INTERVAL
-            }
+            let waiting = tracker.candidate.is_some();
+            pace(
+                clipwatch::left_release_age(),
+                waiting,
+                clipwatch::idle_seconds(),
+            )
         };
         match wait_for_request(&requests, interval, releases) {
             Ok(request) => {
@@ -440,8 +502,23 @@ fn watch(
                             Err("选区已变化，请重新选择文字")
                         }
                     }
+                    (Some(app), Some(system), _) if matches!(request.action, EditAction::Undo) => {
+                        undo.take()
+                            .filter(|undo| undo.token == request.source.token)
+                            .ok_or(NOT_UNDONE)
+                            .and_then(|undo| {
+                                take_back(app, system, &undo, &request)?;
+                                echo = Some(Echo::new(undo.old, undo.new));
+                                Ok(())
+                            })
+                    }
                     (Some(app), Some(system), Some(last)) if source == Some(request.source) => {
-                        apply_edit(app, system, last, &request)
+                        apply_edit(app, system, last, &request).map(|made| {
+                            undo = made;
+                            echo = undo
+                                .as_ref()
+                                .map(|undo| Echo::new(undo.old.clone(), undo.new.clone()));
+                        })
                     }
                     _ => Err("选区已变化，请重新选择文字"),
                 };
@@ -454,7 +531,12 @@ fn watch(
                             Ok(()) => (request.action.success(), true),
                             Err(message) => (message, false),
                         };
-                        state.reply = Some((token, message, success));
+                        state.reply = Some(Reply {
+                            token,
+                            message,
+                            ok: success,
+                            undo: success && undo.as_ref().is_some_and(|undo| undo.token == token),
+                        });
                     }
                 }
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -462,6 +544,25 @@ fn watch(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
+    }
+}
+
+/// The wait before the next look. The first moments after the button comes up are quick, so
+/// the bar appears while the gesture is still fresh; otherwise the idle time sets the pace.
+fn pace(release_age: f64, waiting: bool, idle: f64) -> Duration {
+    let since = |limit: f64| (0.0..limit).contains(&release_age);
+    if since(SETTLE) {
+        Duration::from_secs_f64(SETTLE - release_age + 0.002)
+    } else if waiting && since(1.0) {
+        RECHECK
+    } else if since(0.3) {
+        Duration::from_millis(50)
+    } else if idle < 3.0 {
+        SAMPLE_INTERVAL
+    } else if idle < 15.0 {
+        IDLE_MEDIUM_INTERVAL
+    } else {
+        IDLE_DEEP_INTERVAL
     }
 }
 
@@ -663,6 +764,17 @@ impl Element {
             AXUIElementIsAttributeSettable(self.raw(), name.as_concrete_TypeRef(), &mut settable)
         };
         status == 0 && settable != 0
+    }
+
+    fn set(&self, name: &str, value: &CFType) -> i32 {
+        let name = CFString::new(name);
+        unsafe {
+            AXUIElementSetAttributeValue(
+                self.raw(),
+                name.as_concrete_TypeRef(),
+                value.as_CFTypeRef(),
+            )
+        }
     }
 
     fn hit_test(&self, point: PointerInfo) -> Option<Self> {
@@ -1057,7 +1169,7 @@ fn apply_edit(
     system: &Element,
     last: &SelectionKey,
     request: &Request,
-) -> Result<(), &'static str> {
+) -> Result<Option<Undo>, &'static str> {
     const STALE: &str = "选区已变化，请重新选择文字";
     const UNAVAILABLE: &str = "原应用未提供可用的编辑操作";
     if !request.source.editable || last.range.is_none() || !still_active(system, request) {
@@ -1073,6 +1185,19 @@ fn apply_edit(
         ),
         None if request.source.replaceable && focused.settable("AXSelectedText") => None,
         None => return Err(UNAVAILABLE),
+    };
+    // Everything that taking it back needs is read before the last check, so that nothing slow
+    // stands between that check and the edit.
+    let place = match (&request.action, last.range) {
+        (EditAction::Replace(new), Some(range))
+            if !new.is_empty() && focused.settable("AXSelectedTextRange") =>
+        {
+            Place::read(&focused, range.location, range.length).map(|place| Place {
+                total: place.total - range.length + utf16_len(new),
+                ..place
+            })
+        }
+        _ => None,
     };
     // The menu lookup can block. Verify exact text, nonempty range, focus and
     // process again immediately before doing anything to the source app.
@@ -1097,21 +1222,198 @@ fn apply_edit(
         let press = CFString::new("AXPress");
         unsafe { AXUIElementPerformAction(item.raw(), press.as_concrete_TypeRef()) }
     } else if let EditAction::Replace(text) = &request.action {
-        let selected_text = CFString::new("AXSelectedText");
-        let text = CFString::new(text);
-        unsafe {
-            AXUIElementSetAttributeValue(
-                focused.raw(),
-                selected_text.as_concrete_TypeRef(),
-                text.as_CFTypeRef(),
-            )
-        }
+        focused.set("AXSelectedText", &CFString::new(text).into_CFType())
     } else {
         return Err(UNAVAILABLE);
     };
-    (result == 0)
+    if result != 0 {
+        return Err("原应用未完成操作，请在原应用里重试");
+    }
+    let EditAction::Replace(new) = &request.action else {
+        return Ok(None);
+    };
+    // Without knowing the place, or in an app that does not allow selecting it again, it
+    // cannot be taken back.
+    Ok(place.map(|place| Undo {
+        token: request.source.token,
+        pid: request.source.pid,
+        element: focused,
+        old: current.text,
+        new: new.clone(),
+        place,
+        made: Instant::now(),
+    }))
+}
+
+const NOT_UNDONE: &str = "文字已改动，未撤销";
+
+impl Echo {
+    fn new(old: String, new: String) -> Self {
+        Self {
+            texts: [old, new],
+            until: Instant::now() + Duration::from_millis(1500),
+        }
+    }
+}
+
+impl Place {
+    fn read(field: &impl Field, at: isize, length: isize) -> Option<Self> {
+        let total = field.length()?;
+        let end = at.checked_add(length)?;
+        let start = (at - BESIDE).max(0);
+        let stop = (end + BESIDE).min(total);
+        (end <= total).then_some(())?;
+        Some(Self {
+            at,
+            total,
+            before: field.units(start, at - start)?,
+            after: field.units(end, stop - end)?,
+        })
+    }
+}
+
+/// The input box a replacement went into, as far as taking it back needs it.
+trait Field {
+    /// The UTF-16 units at this place, if the box can tell without selecting it.
+    fn units(&self, at: isize, length: isize) -> Option<Vec<u16>>;
+    fn selection(&self) -> Option<(CFRange, String)>;
+    fn caret(&self) -> Option<CFRange>;
+    /// The length of the whole text.
+    fn length(&self) -> Option<isize>;
+    fn select(&self, range: CFRange) -> bool;
+    fn overwrite(&self, text: &str) -> bool;
+}
+
+impl Field for Element {
+    fn units(&self, at: isize, length: isize) -> Option<Vec<u16>> {
+        if length == 0 {
+            return Some(Vec::new());
+        }
+        let range = range_value(CFRange {
+            location: at,
+            length,
+        })?;
+        let text = self
+            .parameterized("AXStringForRange", &range)?
+            .downcast_into::<CFString>()?;
+        // The edges may cut a character in half, so this is not read as a `String`.
+        if text.char_len() != length {
+            return None;
+        }
+        let mut units = vec![0; usize::try_from(length).ok()?];
+        let whole = CFRange {
+            location: 0,
+            length,
+        };
+        unsafe { CFStringGetCharacters(text.as_concrete_TypeRef(), whole, units.as_mut_ptr()) };
+        Some(units)
+    }
+
+    fn selection(&self) -> Option<(CFRange, String)> {
+        let [text, range] = self.attrs(["AXSelectedText", "AXSelectedTextRange"]);
+        Some((read_range(&range?)?, read_text(text?)?))
+    }
+
+    fn caret(&self) -> Option<CFRange> {
+        read_range(&self.attr("AXSelectedTextRange")?)
+    }
+
+    fn length(&self) -> Option<isize> {
+        let count = self.attr("AXNumberOfCharacters")?;
+        isize::try_from(count.downcast_into::<CFNumber>()?.to_i64()?).ok()
+    }
+
+    fn select(&self, range: CFRange) -> bool {
+        range_value(range).is_some_and(|range| self.set("AXSelectedTextRange", &range) == 0)
+    }
+
+    fn overwrite(&self, text: &str) -> bool {
+        self.set("AXSelectedText", &CFString::new(text).into_CFType()) == 0
+    }
+}
+
+fn take_back(
+    app: &Element,
+    system: &Element,
+    undo: &Undo,
+    request: &Request,
+) -> Result<(), &'static str> {
+    let still_there = || {
+        undo.pid == request.source.pid
+            && still_active(system, request)
+            && focused_el(app, Some(system), undo.pid).is_some_and(|e| e == undo.element)
+    };
+    if !still_there() || safe_role(&undo.element).is_none() {
+        return Err(NOT_UNDONE);
+    }
+    let untouched = || {
+        clipwatch::key_presses() == request.key_presses
+            && clipwatch::mouse_presses() == request.mouse_presses
+    };
+    put_back(&undo.element, undo, still_there, untouched)
+}
+
+fn utf16_len(text: &str) -> isize {
+    text.encode_utf16().count() as isize
+}
+
+/// Write `old` over `new`, but only if `new` is still exactly where it was put, with the same
+/// text beside it and the same length altogether. Otherwise the selection returns to where it was and no text
+/// changes.
+fn put_back(
+    field: &impl Field,
+    Undo {
+        old, new, place, ..
+    }: &Undo,
+    still_there: impl Fn() -> bool,
+    untouched: impl Fn() -> bool,
+) -> Result<(), &'static str> {
+    let range = CFRange {
+        location: place.at,
+        length: utf16_len(new),
+    };
+    let stands = || {
+        Place::read(field, range.location, range.length).as_ref() == Some(place)
+            && field
+                .units(range.location, range.length)
+                .is_some_and(|units| units.iter().copied().eq(new.encode_utf16()))
+    };
+    if !stands() {
+        return Err(NOT_UNDONE);
+    }
+    let before = field.caret();
+    if !field.select(range) {
+        return Err("原应用不支持撤销，可按 ⌘Z");
+    }
+    let exact = || {
+        field
+            .selection()
+            .is_some_and(|(there, text)| there == range && text == *new)
+    };
+    // Some apps move the selection a moment later.
+    let arrived = (0..12).any(|look| {
+        if look > 0 {
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        exact()
+    });
+    // Asking who is in front takes a while, in which the person may select something else. So
+    // the selection is looked at once more, last of all.
+    let safe = arrived && still_there() && stands() && exact() && untouched();
+    if !safe {
+        if let Some(before) = before {
+            field.select(before);
+        }
+        return Err(NOT_UNDONE);
+    }
+    field
+        .overwrite(old)
         .then_some(())
-        .ok_or("原应用未完成操作，请在原应用里重试")
+        .ok_or("原应用未完成撤销，可按 ⌘Z")
+}
+
+fn range_value(range: CFRange) -> Option<CFType> {
+    retained(unsafe { AXValueCreate(AX_VALUE_RANGE, (&range as *const CFRange).cast()) })
 }
 
 fn menu_key(value: &CFString, modifiers: i32) -> Option<usize> {
@@ -1219,6 +1521,163 @@ mod tests {
         assert!(!tracker.observe(Some(2)));
         assert!(!tracker.clear());
         assert!(!tracker.observe(Some(2)));
+    }
+
+    #[test]
+    fn looks_are_quick_only_right_after_the_button_comes_up() {
+        let ms = |age, waiting, idle| pace(age, waiting, idle).as_millis();
+        assert!((39..=42).contains(&ms(0.0, false, 0.0)));
+        assert_eq!(ms(0.041, true, 0.0), 35);
+        assert_eq!(ms(0.2, false, 0.2), 50);
+        assert_eq!(ms(0.5, false, 0.5), 95);
+        assert_eq!(ms(5.0, true, 5.0), 320);
+        assert_eq!(ms(60.0, false, 60.0), 800);
+        assert_eq!(ms(f64::INFINITY, false, 60.0), 800);
+    }
+
+    /// An input box that keeps its text here instead of in another app.
+    struct Page {
+        text: std::cell::RefCell<Vec<u16>>,
+        selected: std::cell::Cell<(usize, usize)>,
+        tells: bool,
+    }
+
+    impl Page {
+        fn new(text: &str, caret: usize, tells: bool) -> Self {
+            Self {
+                text: std::cell::RefCell::new(text.encode_utf16().collect()),
+                selected: std::cell::Cell::new((caret, 0)),
+                tells,
+            }
+        }
+
+        fn part(&self, at: usize, length: usize) -> Option<String> {
+            String::from_utf16(self.text.borrow().get(at..at + length)?).ok()
+        }
+
+        fn text(&self) -> String {
+            String::from_utf16(&self.text.borrow()).unwrap()
+        }
+    }
+
+    impl Field for Page {
+        fn units(&self, at: isize, length: isize) -> Option<Vec<u16>> {
+            let (at, length) = (at as usize, length as usize);
+            let units = self.text.borrow().get(at..at + length)?.to_vec();
+            self.tells.then_some(units)
+        }
+
+        fn selection(&self) -> Option<(CFRange, String)> {
+            let (at, length) = self.selected.get();
+            Some((self.caret()?, self.part(at, length)?))
+        }
+
+        fn caret(&self) -> Option<CFRange> {
+            let (at, length) = self.selected.get();
+            Some(CFRange {
+                location: at as isize,
+                length: length as isize,
+            })
+        }
+
+        fn length(&self) -> Option<isize> {
+            Some(self.text.borrow().len() as isize)
+        }
+
+        fn select(&self, range: CFRange) -> bool {
+            self.selected
+                .set((range.location as usize, range.length as usize));
+            true
+        }
+
+        fn overwrite(&self, text: &str) -> bool {
+            let (at, length) = self.selected.get();
+            let text: Vec<u16> = text.encode_utf16().collect();
+            self.text.borrow_mut().splice(at..at + length, text);
+            true
+        }
+    }
+
+    /// What is kept after a "hello" at `at` became "HELLO" in this text.
+    fn made(text: &str, at: isize) -> Undo {
+        Undo {
+            token: 1,
+            pid: 1,
+            element: Element(CFString::new("").into_CFType()),
+            old: "hello".into(),
+            new: "HELLO".into(),
+            place: Place::read(&Page::new(text, 0, true), at, 5).unwrap(),
+            made: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn a_replacement_is_taken_back_only_where_it_still_stands() {
+        const TEXT: &str = "前🍎 HELLO 后";
+        let undo = made(TEXT, 4);
+        let yes = || true;
+        let page = Page::new(TEXT, 0, true);
+        assert_eq!(put_back(&page, &undo, yes, yes), Ok(()));
+        assert_eq!(page.text(), "前🍎 hello 后");
+
+        // Edited since, moved by text typed before it, shortened past its end, or changed
+        // beside it.
+        for changed in [
+            "前🍎 HELPO 后",
+            "再前🍎 HELLO 后",
+            "前🍎 HE",
+            "前🍎 HELLO 右",
+        ] {
+            let page = Page::new(changed, 1, true);
+            assert_eq!(put_back(&page, &undo, yes, yes), Err(NOT_UNDONE));
+            let after = (page.text(), page.selected.get());
+            assert_eq!(after, (changed.to_owned(), (1, 0)));
+        }
+
+        // The app or the input box changed, or a key was pressed, while looking.
+        for (there, untouched) in [(false, true), (true, false)] {
+            let page = Page::new(TEXT, 2, true);
+            assert_eq!(
+                put_back(&page, &undo, || there, || untouched),
+                Err(NOT_UNDONE)
+            );
+            let after = (page.text(), page.selected.get());
+            assert_eq!(after, (TEXT.to_owned(), (2, 0)));
+        }
+
+        // Everything was selected while looking.
+        let page = Page::new(TEXT, 2, true);
+        let select_all = || {
+            page.selected.set((0, 11));
+            true
+        };
+        assert_eq!(put_back(&page, &undo, select_all, yes), Err(NOT_UNDONE));
+        assert_eq!(page.text(), TEXT);
+    }
+
+    #[test]
+    fn the_same_word_from_elsewhere_is_not_taken_for_the_replacement() {
+        let yes = || true;
+        let undo = made("ab HELLO HELLO", 3);
+        // The first one is gone. The second has moved into its place, once in a shorter text
+        // and once in one that was filled up to the same length.
+        for moved in ["ab HELLO", "ab HELLO tail!"] {
+            let page = Page::new(moved, 0, true);
+            assert_eq!(put_back(&page, &undo, yes, yes), Err(NOT_UNDONE));
+            assert_eq!(page.text(), moved);
+        }
+        // Without a look at the text beside it there is nothing to go by.
+        assert_eq!(Place::read(&Page::new("ab HELLO", 0, false), 3, 5), None);
+        // The text beside it may begin or end inside a character.
+        let long = format!(
+            "{}HELLO{}",
+            "🍎".repeat(40) + "a",
+            "b".to_owned() + &"🍎".repeat(40)
+        );
+        let undo = made(&long, 81);
+        let page = Page::new(&long, 0, true);
+        assert_eq!(put_back(&page, &undo, yes, yes), Ok(()));
+        assert_eq!(page.text(), long.replace("HELLO", "hello"));
     }
 
     #[test]

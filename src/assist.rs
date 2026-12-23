@@ -291,6 +291,11 @@ impl Assist {
         })
     }
 
+    /// Where the text of the open answer came from.
+    pub fn source(&self) -> Option<Source> {
+        self.session.as_ref()?.job.source
+    }
+
     /// Say how a copy or replacement went. A replaced original closes the panel shortly after.
     pub fn report(&mut self, note: &str, report: Report, now: Instant) {
         if let (Some(session), Some(panel)) = (&mut self.session, &self.panel) {
