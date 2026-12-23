@@ -639,7 +639,8 @@ const ART_LARGE: IconArt = IconArt {
 };
 
 fn icon_sample(x: f32, y: f32, cell: f32, art: &IconArt) -> [u8; 4] {
-    const MINT: Rgb = [111.0, 224.0, 175.0];
+    // Claude's orange, a little lighter than in the window: the smallest icons need the light.
+    const ORANGE: Rgb = [226.0, 126.0, 92.0];
     const WHITE: Rgb = [255.0; 3];
     let cover = |d: f32| (0.5 - d / cell).clamp(0.0, 1.0);
     let tile = |offset: f32| Pill((0.5, 0.483 + offset), (0.424, 0.424), 0.199).distance((x, y));
@@ -651,34 +652,34 @@ fn icon_sample(x: f32, y: f32, cell: f32, art: &IconArt) -> [u8; 4] {
         return [0; 4];
     }
 
-    // Graphite glass, lit from above.
+    // Warm graphite glass, lit from above.
     let fall = ((y - 0.06) / 0.85).clamp(0.0, 1.0);
-    let mut rgb = mix_rgb([66.0, 73.0, 86.0], [21.0, 23.0, 28.0], fall);
-    let mut mint = MINT;
+    let mut rgb = mix_rgb([80.0, 77.0, 71.0], [29.0, 28.0, 26.0], fall);
+    let mut orange = ORANGE;
     if let Some(tray) = art.tray {
         let rim = (1.0 + face / 0.007).clamp(0.0, 1.0) * (0.36 - 0.26 * fall);
         rgb = mix_rgb(rgb, WHITE, rim);
         // The lit action warms the glass around it.
         let glow = 1.0 - ((x - art.lit.0 .0).hypot(y - art.lit.0 .1) / 0.42).clamp(0.0, 1.0);
-        rgb = mix_rgb(rgb, MINT, 0.18 * glow * glow);
+        rgb = mix_rgb(rgb, ORANGE, 0.18 * glow * glow);
         rgb = mix_rgb(
             rgb,
-            [8.0, 9.0, 12.0],
+            [11.0, 10.0, 9.0],
             0.44 * shadow(tray.distance((x, y - 0.024)), 0.08),
         );
         let bar = tray.distance(point);
         let across = ((y - tray.0 .1) / tray.1 .1).clamp(-1.0, 1.0);
         let edge = (1.0 + bar / 0.006).clamp(0.0, 1.0) * (0.17 - 0.11 * across);
         rgb = mix_rgb(rgb, WHITE, (0.19 - 0.05 * across + edge) * cover(bar));
-        mint = mix_rgb(
-            [150.0, 242.0, 201.0],
-            [82.0, 202.0, 150.0],
+        orange = mix_rgb(
+            [243.0, 158.0, 124.0],
+            [208.0, 104.0, 70.0],
             (across + 1.0) / 2.0,
         );
     }
 
     let lit = cover(art.lit.distance(point));
-    rgb = mix_rgb(rgb, mint, lit);
+    rgb = mix_rgb(rgb, orange, lit);
     for other in art.others {
         rgb = mix_rgb(rgb, WHITE, art.frost * cover(other.distance(point)));
     }
@@ -698,15 +699,15 @@ fn icon_sample(x: f32, y: f32, cell: f32, art: &IconArt) -> [u8; 4] {
             } else {
                 dx.hypot(dy) - 0.034
             };
-            let ink = if lit > 0.5 { [12.0, 46.0, 33.0] } else { WHITE };
+            let ink = if lit > 0.5 { [46.0, 20.0, 10.0] } else { WHITE };
             rgb = mix_rgb(rgb, ink, 0.95 * cover(distance));
         }
     }
     rgb = mix_rgb(rgb, WHITE, 0.94 * cover(art.text.distance(point)));
-    rgb = mix_rgb(rgb, MINT, cover(art.caret.distance(point)));
+    rgb = mix_rgb(rgb, ORANGE, cover(art.caret.distance(point)));
 
     let alpha = a + drop;
-    let rgb = mix_rgb([7.0, 9.0, 12.0], rgb, a / alpha);
+    let rgb = mix_rgb([10.0, 9.0, 8.0], rgb, a / alpha);
     [
         rgb[0].round() as u8,
         rgb[1].round() as u8,
@@ -860,10 +861,10 @@ mod tests {
             let caret = at(if size > 32 { 0.612 } else { 0.65 }, 0.69);
             assert_eq!(glass[3], 255);
             assert!(sum(glass) < 210, "{size}px graphite: {glass:?}");
-            for mint in [lit, caret] {
+            for orange in [lit, caret] {
                 assert!(
-                    mint[1] > 180 && mint[1] > mint[0] + 45,
-                    "{size}px mint: {mint:?}"
+                    orange[0] > 180 && orange[0] > orange[2] + 80,
+                    "{size}px orange: {orange:?}"
                 );
             }
             assert!(
