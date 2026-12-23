@@ -279,6 +279,15 @@ static void AssertBlurIsBehind(NSView *bar) {
 static NSPoint Middle(NSButton *b) { return NSMakePoint(NSMidX(b.frame), NSMidY(b.frame)); }
 static void Leave(NSButton *b) { Move(b, NSMakePoint(-60, -60)); }
 
+// A real click makes the window server bring the clicked window to the front of its level.
+static void AssertIconsStayInFront(NSPanel *bar, NSWindow *icons) {
+    [bar orderFrontRegardless];
+    Drain(0.05);
+    NSArray<NSNumber *> *order = [NSWindow windowNumbersWithOptions:0]; // front to back
+    NSUInteger front = [order indexOfObject:@(icons.windowNumber)], back = [order indexOfObject:@(bar.windowNumber)];
+    assert(front != NSNotFound && back != NSNotFound && front < back);
+}
+
 // Icons swell past the glass while everything that takes a click stays where it is.
 static void AssertSwelling(void *panel, NSPanel *w, double x, double y, PBStyle style, BOOL reduced) {
     PBItem items[] = {{"搜索","magnifyingglass",31,1,NULL},{"拷贝","doc.on.doc",31,1,NULL},
@@ -309,6 +318,7 @@ static void AssertSwelling(void *panel, NSPanel *w, double x, double y, PBStyle 
         assert(fabs([lens scaleOfIcon:0] - near) < 0.01);
         assert(NSEqualRects(b[1].frame, slot) && NSEqualRects(w.frame, frame));
         assert(lens.window.visible && lens.window.ignoresMouseEvents && !lens.window.keyWindow);
+        AssertIconsStayInFront(w, lens.window);
 
         // The part outside the glass takes clicks for its icon, and only there.
         NSPanel *catcher = [w valueForKey:@"catcher"];

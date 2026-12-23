@@ -74,7 +74,9 @@ static NSColor *PBOpaque(NSColor *color, NSColor *over) {
     _window.hasShadow = NO;
     _window.ignoresMouseEvents = YES;
     _window.hidesOnDeactivate = NO;
-    _window.level = bar.level;
+    // One level up: a click brings the bar to the front of its own level, and it would cover
+    // the icons.
+    _window.level = bar.level + 1;
     _window.collectionBehavior = bar.collectionBehavior;
     _window.animationBehavior = NSWindowAnimationBehaviorNone;
     [_window setAccessibilityElement:NO];
