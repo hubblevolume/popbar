@@ -1,3 +1,4 @@
+mod access;
 mod ai;
 mod anim;
 mod app;
@@ -49,9 +50,14 @@ fn main() -> eframe::Result<()> {
     let mut shot_ai = None;
     let mut shot_provider = false;
     let mut spectrum = false;
+    let mut restarted = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--screenshot" {
+        if arg == access::STATUS_ARG {
+            access::answer_and_exit();
+        } else if let Some(how) = access::restarted(&arg) {
+            restarted = Some(how);
+        } else if arg == "--screenshot" {
             screenshot = args.next().map(PathBuf::from);
         } else if let Some(rest) = arg.strip_prefix("--screenshot=") {
             screenshot = Some(PathBuf::from(rest));
@@ -196,7 +202,9 @@ fn main() -> eframe::Result<()> {
                     cc.egui_ctx.set_theme(theme);
                 }
             }
-            Ok(Box::new(app::PopBarApp::new(cc, settings, screenshot)))
+            Ok(Box::new(app::PopBarApp::new(
+                cc, settings, screenshot, restarted,
+            )))
         }),
     )
 }

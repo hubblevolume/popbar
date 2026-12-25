@@ -1,3 +1,4 @@
+use crate::access::{Access, Restarted};
 use crate::ai;
 use crate::anim::{self, SpringConfig};
 use crate::assist::{self, Assist};
@@ -298,6 +299,9 @@ pub struct PopBarApp {
     assist: Assist,
     selection_watch: Option<selectionwatch::Watcher>,
     selection_authorized: bool,
+    access: Access,
+    /// Restarted after a press of the permission button, so return to that page.
+    show_permission: bool,
     hotkey: Option<GlobalHotkey>,
     hotkey_applied: Option<(bool, HotkeyPreset)>,
     command_keys: usize,
@@ -326,6 +330,7 @@ impl PopBarApp {
         cc: &eframe::CreationContext<'_>,
         mut settings: Settings,
         screenshot: Option<Screenshot>,
+        restarted: Option<Restarted>,
     ) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         configure_style(&cc.egui_ctx);
@@ -431,6 +436,8 @@ impl PopBarApp {
             assist: Assist::default(),
             selection_watch: None,
             selection_authorized: false,
+            access: Access::new(restarted.is_some()),
+            show_permission: restarted == Some(Restarted::FromSettings),
             hotkey,
             hotkey_applied: None,
             command_keys: 0,
@@ -511,6 +518,58 @@ impl PopBarApp {
         self.page = page;
         self.page_since = None;
         self.editing_setting = false;
+    }
+
+    /// See `access`: this process can be wrong about a permission the app does have.
+    fn update_access(&mut self, ctx: &Context) {
+        let missing = !self.selection_authorized && !selectionwatch::authorized();
+        let Some(answer) = self
+            .access
+            .poll(ctx, missing && self.settings.external_selection)
+        else {
+            return;
+        };
+        if !missing {
+            return;
+        }
+        if !answer.granted {
+            if answer.asked {
+                // macOS stays silent if the person has said no before, so always open the list.
+                mac::prompt_accessibility();
+                mac::open_accessibility_settings();
+                self.toast = Some(Toast {
+                    text: if mac::signing_is_adhoc() {
+                        "请打开「拾字」的开关；若已打开，请移除后重新添加"
+                    } else {
+                        "请在列表中打开「拾字」的开关"
+                    }
+                    .to_owned(),
+                    at: ctx.input(|i| i.time),
+                    ok: true,
+                });
+            }
+            return;
+        }
+        // Without being asked, only restart while nobody is using the app.
+        let in_use = self.float.is_some()
+            || self.assist.is_open()
+            || !self.menu_window_hidden && ctx.input(|i| i.focused);
+        if !answer.asked && in_use {
+            return;
+        }
+        if self.prefs.ai.finish_saving(&mut self.settings) {
+            self.settings.save();
+        }
+        if model::flush_settings() && crate::access::restart(answer.asked) {
+            self.quitting = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        } else if answer.asked {
+            self.toast = Some(Toast {
+                text: "已授权，请退出拾字再重新打开".to_owned(),
+                at: ctx.input(|i| i.time),
+                ok: false,
+            });
+        }
     }
 
     fn open_window(&mut self, ctx: &Context) {
@@ -2525,6 +2584,10 @@ impl eframe::App for PopBarApp {
         if self.quitting {
             return;
         }
+        if std::mem::take(&mut self.show_permission) {
+            self.go(Page::Settings(Section::Trigger));
+            self.open_window(ctx);
+        }
         // An off-screen status item is normal under AppKit. Its geometry
         // is not user input and must never change the activation policy.
         // While only the status item is visible, keep a low-frequency fallback
@@ -2557,6 +2620,7 @@ impl eframe::App for PopBarApp {
         let active = mac::foreground_pid().filter(|pid| *pid != std::process::id());
         self.update_external_bar(ctx, active, Instant::now());
         self.update_assist(ctx, Instant::now());
+        self.update_access(ctx);
         // A key can finish saving after the person has left the settings.
         if self.prefs.ai.poll(&mut self.settings) {
             self.settings.save();
@@ -2780,6 +2844,9 @@ impl eframe::App for PopBarApp {
                     at: now,
                     ok: true,
                 });
+            }
+            if response.request_access {
+                self.access.ask(&ctx);
             }
             if response.open_extensions_dir {
                 if let Err(err) = extensions::open_install_dir() {
@@ -3079,6 +3146,7 @@ mod tests {
                 spectrum: false,
                 section: None,
             }),
+            None,
         );
         // Skip native setup and watchers; run the actual interactive UI.
         app.screenshot = None;
@@ -3188,6 +3256,7 @@ mod tests {
                 spectrum: false,
                 section: None,
             }),
+            None,
         );
         app.screenshot = None;
         let mut frame = eframe::Frame::_new_kittest();
@@ -3254,6 +3323,7 @@ mod tests {
                 spectrum: false,
                 section: None,
             }),
+            None,
         );
         app.screenshot = None;
         app.restore_demo(&ctx);
@@ -3333,6 +3403,7 @@ mod tests {
                 spectrum: false,
                 section: None,
             }),
+            None,
         );
         app.screenshot_requested = true;
         let window = std::cell::Cell::new(Rect::from_min_size(
@@ -3504,6 +3575,7 @@ mod tests {
                 spectrum: false,
                 section: Some(Section::Trigger),
             }),
+            None,
         );
         app.screenshot = None;
         app.restore_demo(&ctx);

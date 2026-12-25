@@ -2517,7 +2517,7 @@ dependencies = [
 
 [[package]]
 name = "popbar"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "arboard",
  "core-foundation",

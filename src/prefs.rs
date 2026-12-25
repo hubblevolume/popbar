@@ -37,6 +37,7 @@ pub struct InlineResponse {
     pub add_extension: bool,
     pub refresh_extensions: bool,
     pub open_extensions_dir: bool,
+    pub request_access: bool,
 }
 
 #[derive(Default)]
@@ -240,11 +241,13 @@ pub fn page(
                     add_extension: add,
                     refresh_extensions: refresh,
                     open_extensions_dir: open_dir,
+                    request_access: false,
                 };
             }
             Section::Ai => out.changed = prefs.ai.show(ui, settings, pal),
             Section::Trigger => {
-                out.changed = trigger(ui, settings, selection_authorized, status_available, pal);
+                (out.changed, out.request_access) =
+                    trigger(ui, settings, selection_authorized, status_available, pal);
             }
             Section::Appearance => {
                 out.changed = appearance(ui, prefs, settings, extensions, pal);
@@ -815,8 +818,9 @@ fn trigger(
     authorized: bool,
     status_available: bool,
     pal: &Palette,
-) -> bool {
+) -> (bool, bool) {
     let mut changed = false;
+    let mut request = false;
     let adhoc = !authorized && crate::mac::signing_is_adhoc();
     card(ui, pal, 8, |ui| {
         row(
@@ -859,7 +863,7 @@ fn trigger(
                     })
                     .inner;
                 if req.on_disabled_hover_text("辅助功能已授权").clicked() {
-                    crate::mac::prompt_accessibility();
+                    request = true;
                 }
             },
         );
@@ -1014,7 +1018,7 @@ fn trigger(
             }
         }
     });
-    changed
+    (changed, request)
 }
 
 fn parse_percent(text: &str, min: u8) -> Option<u8> {

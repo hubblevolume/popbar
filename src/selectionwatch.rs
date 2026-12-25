@@ -271,6 +271,11 @@ impl Watcher {
 }
 
 pub fn authorized() -> bool {
+    // The preview build can act out the outdated answer that `access` recovers from.
+    #[cfg(feature = "preview-b")]
+    if std::env::var_os("SHIZI_PREVIEW_STALE_ACCESS").is_some() {
+        return std::env::args().any(|arg| arg == crate::access::STATUS_ARG);
+    }
     unsafe { AXIsProcessTrusted() != 0 }
 }
 
